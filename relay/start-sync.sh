@@ -25,10 +25,15 @@ if [[ -n "$detected" ]]; then
 else
     read -r -p "云服务器的 NetBird IP > " server
 fi
-read -r -p "房主电脑的 NetBird IP > " host
-read -r -p "其余队友的 NetBird IP（用英文逗号隔开）> " players
-if [[ -z "$server" || -z "$host" || -z "$players" ]]; then
-    echo "请填齐三项，云服务器本身也需要加入 NetBird 网络。" >&2
+read -r -p "固定房主的 NetBird IP [回车允许名单内任一玩家开房] > " host
+if [[ -z "$host" ]]; then
+    host=players
+    read -r -p "所有玩家的 NetBird IP（含可能开房的电脑，用英文逗号隔开）> " players
+else
+    read -r -p "其余队友的 NetBird IP（用英文逗号隔开）> " players
+fi
+if [[ -z "$server" || -z "$players" ]]; then
+    echo "请填写云服务器地址和玩家名单，云服务器本身也需要加入 NetBird 网络。" >&2
     exit 1
 fi
 echo "房主在 Mod 启动器选“中心服务器同步”，填 $server，测试后开房。队友用邀请链接或 $server:27077 加入。"

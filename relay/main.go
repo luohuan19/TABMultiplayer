@@ -41,20 +41,24 @@ func address(ip netip.Addr, port int) string {
 }
 
 type server struct {
-	hostIP     netip.Addr
-	players    map[netip.Addr]string
-	syncInputs bool
-	playerPort int
-	mu         sync.Mutex
-	current    *room
+	hostIP           netip.Addr
+	anyPlayerCanHost bool
+	players          map[netip.Addr]string
+	syncInputs       bool
+	playerPort       int
+	mu               sync.Mutex
+	current          *room
 }
 
 func newServer(host, players string) (*server, error) {
-	ip, err := privateIP(host)
-	if err != nil {
-		return nil, err
+	s := &server{players: make(map[netip.Addr]string), anyPlayerCanHost: host == "players"}
+	if !s.anyPlayerCanHost {
+		ip, err := privateIP(host)
+		if err != nil {
+			return nil, err
+		}
+		s.hostIP = ip
 	}
-	s := &server{hostIP: ip, players: make(map[netip.Addr]string)}
 	for i, value := range strings.Split(players, ",") {
 		p, err := privateIP(value)
 		if err != nil {
@@ -68,6 +72,15 @@ func newServer(host, players string) (*server, error) {
 	return s, nil
 }
 
+// In group mode the first allowed player to complete the link handshake
+// hosts this room. The serialized accept loop keeps the slot exclusive.
+func (s *server) mayHost(ip netip.Addr) bool {
+	if s.anyPlayerCanHost {
+		return s.players[ip] != ""
+	}
+	return ip == s.hostIP
+}
+
 func remote(conn net.Conn) netip.Addr {
 	return conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
 }
@@ -78,7 +91,7 @@ func (s *server) acceptHosts(l net.Listener) error {
 		if err != nil {
 			return err
 		}
-		if remote(conn) != s.hostIP {
+		if !s.mayHost(remote(conn)) {
 			conn.Close()
 			continue
 		}
@@ -203,7 +216,7 @@ func run(ctx context.Context, args []string) error {
 		args = []string{"host", "-server", ip}
 	}
 	if len(args) == 0 || (args[0] != "server" && args[0] != "host") {
-		return errors.New("usage: tabmp-relay server -bind IP -host-ip IP -players IP,IP,... | tabmp-relay host -server IP")
+		return errors.New("usage: tabmp-relay server -bind IP -host-ip IP|players -players IP,IP,... | tabmp-relay host -server IP")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	game := flags.Int("game-port", gamePort, "TABMP port (on this machine)")
@@ -213,7 +226,7 @@ func run(ctx context.Context, args []string) error {
 	if args[0] == "server" {
 		flags.BoolVar(&syncInputs, "sync", false, "coordinate confirmed idle inputs for TABMP 0.20.2 parties")
 		flags.StringVar(&bind, "bind", "", "server NetBird IPv4")
-		flags.StringVar(&host, "host-ip", "", "only this NetBird IPv4 may be the host")
+		flags.StringVar(&host, "host-ip", "", "host NetBird IPv4, or \"players\" to let any listed player host")
 		flags.StringVar(&players, "players", "", "allowed joiners' NetBird IPv4 addresses, comma separated")
 	} else {
 		flags.StringVar(&target, "server", "", "server NetBird IPv4")
@@ -255,7 +268,7 @@ func run(ctx context.Context, args []string) error {
 		hosts.Close()
 		return err
 	}
-	log.Printf("TABMP relay listening: join %s | host link %s | %d allowed player addresses | sync=%t", guests.Addr(), hosts.Addr(), len(s.players), s.syncInputs)
+	log.Printf("TABMP relay listening: join %s | host link %s | %d allowed player addresses | sync=%t | any-player-host=%t", guests.Addr(), hosts.Addr(), len(s.players), s.syncInputs, s.anyPlayerCanHost)
 	return s.serve(ctx, hosts, guests)
 }
 
