@@ -420,6 +420,17 @@ public static class PhysicsRebuild
 	/// <summary>The most queued physics actions run in one go (a guard against an action that queues itself again).</summary>
 	private const int QueueGuard = 20000000;
 
+	internal static bool HasPendingActions()
+	{
+		lock (DXPhysicWorld.Sync)
+		{
+			var manager = typeof(DXPhysicWorld).GetField("PostMethods", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null);
+			if (manager == null) return true;
+			var jobs = typeof(DXPostMethodManager).GetField("_PendingMethods", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(manager);
+			return !(jobs is ConcurrentQueue<Action> queue) || !queue.IsEmpty;
+		}
+	}
+
 	/// <summary>Runs the physics actions the engine queued (body creation etc.) now, so they don't run at a frame-dependent time.</summary>
 	public static void RunQueue(string where)
 	{

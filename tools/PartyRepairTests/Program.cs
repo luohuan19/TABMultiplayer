@@ -377,11 +377,13 @@ public sealed partial class Session
 	private static void Main()
 	{
 		CatchUpGuards();
+		CheckpointGuards();
 		SimulateCatchUp(3, 1, 15, 3);
 		SimulateCatchUp(5, 3, 60, 2);
 		SimulateCatchUp(6, 6, 300, 4);
 		SimulateCatchUp(6, 6, 300, 4, rounds: 2);
 		SimulateCatchUp(6, 6, 300, 4, startAt: 18000);
+		SimulateCatchUp(6, 6, 300, 4, startAt: 18000, rolling: true);
 		SimulateCatchUp(8, 9, 50, 3);
 		SimulateCatchUp(6, 6, 300, 1);
 		SimulateCatchUp(6, 6, 30, 4, broken: true);

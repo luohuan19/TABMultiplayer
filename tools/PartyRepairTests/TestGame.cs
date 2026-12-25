@@ -16,24 +16,36 @@ namespace TABMP.Net
 	{
 		internal readonly ConcurrentQueue<byte[]> Sent = new();
 		internal readonly ConcurrentQueue<byte[]> RecoveryMessages = new();
+		internal readonly ConcurrentQueue<string> Resyncs = new();
 		internal bool Connected = true;
 		public void Send(MsgType type, Action<BinaryWriter> write)
 		{
 			using var bytes = new MemoryStream();
 			using var writer = new BinaryWriter(bytes);
 			write(writer);
-			if (type == MsgType.DesyncDump) Sent.Enqueue(bytes.ToArray());
-			if (type == MsgType.CatchUp) RecoveryMessages.Enqueue(bytes.ToArray());
+			Send(type, bytes.ToArray());
+		}
+		public void Send(MsgType type, byte[] data)
+		{
+			if (type == MsgType.DesyncDump) Sent.Enqueue(data);
+			if (type == MsgType.CatchUp) RecoveryMessages.Enqueue(data);
+			if (type == MsgType.Resync)
+			{
+				using var reader = new BinaryReader(new MemoryStream(data));
+				Resyncs.Enqueue(reader.ReadString());
+			}
 		}
 	}
 }
 
 namespace TABMP.Sim
 {
+	using DXVision;
 	internal sealed class Colony { public int Wood = 100; }
 	internal sealed class World
 	{
 		public static World Active;
+		internal static string SaveFolder;
 		public readonly Colony Colony = new();
 		public ulong Position = 42;
 		public ulong OtherState;
@@ -78,6 +90,7 @@ namespace TABMP.Sim
 	}
 	internal static class StateSync
 	{
+		internal static bool IsPlain(Type type) => type == typeof(System.Drawing.Point);
 		internal static byte[] Capture()
 		{
 			World.Active.SnapshotCaptures++;
@@ -110,13 +123,31 @@ namespace TABMP.Sim
 		public static byte[] Capture() => Array.Empty<byte>();
 		public static string CompareAndApply(byte[] grid, bool apply) => "same";
 	}
-	internal static class Paths { public static int ClearCache() => ++World.Active.PathResets; public static void Clear() {} }
+	public static partial class Paths
+	{
+		private static readonly LinkedList<DXWorldGrid.PathFindingRequest> _cache = new();
+		public static int Pending;
+		public static int ClearCache() => ++World.Active.PathResets;
+		public static void Clear() => _cache.Clear();
+	}
 	internal static class LevelStats { public static void End() {} }
 	internal static class TraceDump { public static void Close() {} }
 	internal static class DrawTrace { public static void Close() {} }
-	internal static class Deferred { public static void Clear() {} }
-	internal static class Driver
+	internal static class Deferred { public static int Count; public static void Clear() {} }
+	internal static class PhysicsRebuild
 	{
+		public struct StaticRect {}
+		public static bool Busy;
+		public static bool HasPendingActions() => Busy;
+		public static List<StaticRect> StaticWalls() => new();
+		public static void ReconcileWalls(List<StaticRect> walls) {}
+	}
+	internal static class PhysicsStep { public static bool Pending; }
+	public static partial class Driver
+	{
+		internal static long DeferredRanFor, TicksRun, _physicsDoneFor = -1;
+		internal static int _physicsBeforeStage;
+		internal static double _baseGameTime;
 		public static bool InTick => false;
 		public static void SettlePhysics() {}
 		public static long RebuildPhysicsAt { set => World.Active.Rebuild = value; }
@@ -125,6 +156,7 @@ namespace TABMP.Sim
 	{
 		public static bool IsPrivate(ulong id) => false;
 		public static long NextId { get; set; }
+		internal static long Tick;
 		public static bool Active, DeterministicLoad;
 	}
 }
@@ -132,10 +164,27 @@ namespace TABMP.Sim
 namespace DXVision
 {
 	internal enum DXBodyType { Static = 1 }
+	internal static class DXPhysicWorld { public static double LastGameTimeUpdatePhysics; }
+	internal class DXWorldGrid
+	{
+		internal sealed class PathFindingRequest(int cellSize, System.Drawing.Point from, System.Drawing.Point to,
+			uint mask, bool near, object callback, object owner, int? max, bool cache)
+		{
+			public int CellSize = cellSize;
+			public System.Drawing.Point Origin = from, Destiny = to;
+			public uint Mask = mask;
+			public object UserData = owner, OnPathFound = callback;
+			public List<System.Drawing.Point> Path;
+		}
+	}
 	internal class DXGame
 	{
+		public double GameTime;
+		public static double LastGameTimeIAUpdate;
+		public long IAIteration;
+		public int IAIterationInt;
 		public bool Paused { get; set; }
-		public static DXGame Current => new();
+		public static DXGame Current { get; } = new();
 		public DXEntity GetEntityByID(ulong id) => new();
 	}
 	internal class DXPhysicBody
@@ -170,6 +219,12 @@ namespace TABMP.Game
 	internal static class G
 	{
 		public static FieldInfo F(string key) => null;
+		public static MethodInfo M(string key) => key == "Class39::method_25" ? typeof(G).GetMethod(nameof(Save)) : null;
+		public static void Save(string name, object callback, bool window, bool sync)
+		{
+			File.WriteAllText(Path.Combine(Sim.World.SaveFolder, name + ".zxsav"), name);
+			File.WriteAllText(Path.Combine(Sim.World.SaveFolder, name + ".zxcheck"), "check");
+		}
 		public static string NeutralTypeName(Type t) => t.Name;
 		public static string NeutralFieldName(FieldInfo f) => f.Name;
 		public static string ReadableFieldName(string name, string field) => field;
@@ -193,7 +248,13 @@ namespace TABMP.MP
 	}
 	internal static class EndGame { public static bool Active => false; public static void Reset() {} }
 	internal static class Fallen { public static void Reset() {} }
-	internal static class Mayors { public static void Reset() {} }
+	internal static class Mayors
+	{
+		internal static bool CanCheckpoint = true;
+		internal static int RoundForCheckpoint;
+		internal static void RestoreRound(int round) => RoundForCheckpoint = round;
+		public static void Reset() => RoundForCheckpoint = 0;
+	}
 	internal static class Ghosts { public static void Reset() {} }
 	internal static class SeamlessReload { public static bool Armed; }
 	internal static class SaveFilter { public static bool Enforce; }
@@ -211,7 +272,7 @@ namespace TABMP.MP
 			public Peer P = new();
 			public int Slot;
 			public string Label => Slot.ToString();
-			public bool InGame = true, CanRepairParty = true, CanRepairLevel = true;
+			public bool Welcomed = true, InGame = true, CanRepairParty = true, CanRepairLevel = true;
 			public bool CanCatchUp = true;
 			public Dictionary<long, ulong> Hashes = new();
 			public long Compared, FirstDesync = -1;
@@ -220,12 +281,13 @@ namespace TABMP.MP
 		private readonly List<PartyPeer> _pp = new();
 		private IEnumerable<PartyPeer> InGame => _pp.Where(p => p.InGame && p.P.Connected);
 		private readonly Peer _peer = new();
-		private (bool Repair, bool AutoResync, bool RepairNeighbours, bool BackgroundCatchUp, int ChecksumInterval)
-			Cfg = (true, true, false, false, 1);
+		private (bool Repair, bool AutoResync, bool RepairNeighbours, bool BackgroundCatchUp, int ChecksumInterval, bool RollingCheckpoints, bool TestCheckpoint)
+			Cfg = (true, true, false, false, 1, false, false);
+		private static string SaveDir() => Sim.World.SaveFolder;
 		private ulong _cSeed = 17;
 		private int _cDelay, _loadRetries, Me, _loads;
 		private long _cNextId;
-		private bool MixedBuilds, _expectingLoad;
+		private bool MixedBuilds, _expectingLoad, _levelShownPending, ApplyingRemotePause;
 		private string Status, _recDir = ".", _pendingLoad, _waitIntroFor;
 		private double _loadRequestedAt;
 		private IDisposable _w;
@@ -256,14 +318,20 @@ namespace TABMP.MP
 		private bool HostMode;
 		private bool IsClient => !HostMode;
 		private bool InLevel() => true;
-		private void PartyBroadcast(MsgType type, Action<BinaryWriter> write)
+		private bool _resync;
+		private long _savedAt;
+		private void End(string why)
 		{
-			foreach (var p in InGame) p.P.Send(type, write);
+			_lastResync = why;
+			ClearBackground();
+			RepairReset();
+			State = SessionState.Idle;
 		}
-		private void HostResync(string reason, PartyReload cause = PartyReload.Manual)
+		private void StartRecordingSave()
 		{
-			_partyStats?.Reload(Now, cause, reason);
-			_lastResync = reason; Resyncs++; State = SessionState.Saving; RepairReset();
+			if (!_resync) throw new Exception("Not a resync");
+			_savedAt = Lock.NextTick;
+			State = SessionState.Saving;
 		}
 		private void PartyDesyncDetected(PartyPeer p, long tick) => _reportSlot = p.Slot;
 		private void CoopNote(string text) {}

@@ -204,6 +204,8 @@ public sealed partial class Session
 	/// <summary>Key states in the previous frame (Ctrl+Shift+R and the test keys D, G, O), to react to presses only.</summary>
 	private bool _resyncKey;
 
+	private double _testResumeAt;
+
 	private bool _testKeyD, _testKeyG, _testKeyO, _testKeyH;
 
 	/// <summary>0.20.0: the game is closing (<see cref="Shutdown"/>).</summary>
@@ -805,50 +807,6 @@ public sealed partial class Session
 			Status = "Co-op: network start failed: " + ex.Message;
 			Log.Error("Co-op network start failed", ex);
 		}
-	}
-
-	/// <summary>
-	/// Host: sends its current game to the other player(s) again: tells them, ends the running lockstep and makes a new
-	/// start state from the current game (<see cref="StartRecordingSave"/>).
-	/// </summary>
-	private void HostResync(string why, PartyReload cause = PartyReload.Manual)
-	{
-		if (!HostMode || !InLevel() || EndGame.Active)
-		{
-			return;
-		}
-		if (State == SessionState.Saving || State == SessionState.Loading)
-		{
-			Log.Info("Co-op: resync (" + why + ") ignored: a start state is already being prepared");
-			return;
-		}
-		Resyncs++;
-		_partyStats?.Reload(Now, cause, why);
-		if (!_resyncClock.IsRunning) _resyncClock.Restart();
-		Log.Info($"Co-op: RESYNC #{Resyncs} ({why})" + ResyncT);
-		CoopNote("resync (" + why + "): the host's game is sent to the other player again");
-		ShowNotice("CO-OP RESYNC: " + why + " - sending the current game to the other player...", 15000);
-		SetLocalPaused(paused: true);
-		if (_peer != null && _peer.Connected)
-		{
-			_peer.Send(MsgType.Resync, delegate(BinaryWriter w)
-			{
-				w.Write(why);
-			});
-		}
-		if (Party)
-		{
-			PartyBroadcast(MsgType.Resync, delegate(BinaryWriter w)
-			{
-				w.Write(why);
-			}, null, welcomedToo: true);
-		}
-		if (State == SessionState.Running)
-		{
-			End("resync: " + why);
-		}
-		_resync = true;
-		StartRecordingSave();
 	}
 
 	/// <summary>Clears the per-game co-op state, keeping the connection, so the next game (or resync) can start.</summary>
@@ -1658,7 +1616,7 @@ public sealed partial class Session
 				HostResync(text4);
 				break;
 			}
-			if (CatchingUp) ParkLocalPlayer();
+			if (CatchingUp) EndLocalRecovery();
 			Log.Info("Co-op: the host resyncs: " + text4);
 			if (State == SessionState.Running)
 			{
@@ -2128,6 +2086,7 @@ public sealed partial class Session
 			return;
 		}
 		CoopCompared++;
+		CheckpointCompared(tick, value, value2);
 		if (value != value2 && CoopFirstDesync < 0)
 		{
 			CoopFirstDesync = tick;
@@ -2319,6 +2278,7 @@ public sealed partial class Session
 		if (IsClient && Cfg.TestWoodTick >= 0 && tick == Cfg.TestWoodTick)
 		{
 			TestWood(tick);
+			if (Cfg.BackgroundCatchUp) Cfg.TestWoodTick = -1;
 		}
 		if (_testNudge != 0)
 		{
@@ -2979,29 +2939,6 @@ public sealed partial class Session
 	}
 
 	/// <summary>
-	/// Sends a message to every player in the game (except <paramref name="skip"/>, usually its sender);
-	/// <paramref name="welcomedToo"/> includes the players connected but not in the current game.
-	/// </summary>
-	private void PartyBroadcast(MsgType t, Action<BinaryWriter> w, PartyPeer skip = null, bool welcomedToo = false)
-	{
-		byte[] payload;
-		using (MemoryStream memoryStream = new MemoryStream())
-		{
-			using BinaryWriter binaryWriter = new BinaryWriter(memoryStream);
-			w(binaryWriter);
-			binaryWriter.Flush();
-			payload = memoryStream.ToArray();
-		}
-		foreach (PartyPeer item in _pp)
-		{
-			if (item != skip && item.P.Connected && (item.InGame || (welcomedToo && item.Welcomed)))
-			{
-				item.P.Send(t, payload);
-			}
-		}
-	}
-
-	/// <summary>
 	/// Every frame on the host of a 3+ player game: accepts connections, handles messages and lost players, the planned
 	/// resync and the resync key, sends the start state when enough players are connected (all, or Ctrl+Shift+Enter
 	/// to start with those connected), begins when all have loaded, and pings.
@@ -3049,6 +2986,21 @@ public sealed partial class Session
 			}
 		}
 		HostRecoveryPump();
+		if (Cfg.TestCheckpoint && Cfg.Bot && _canCatchUp && State == SessionState.Running &&
+			Lock != null && Lock.NextTick >= 150 && !EndGame.Active)
+		{
+			if (_testResumeAt == 0 && !DXGame.Current.Paused)
+			{
+				_testResumeAt = Now + 7000;
+				DXGame.Current.Paused = true;
+				Log.Info("Rolling checkpoint test pause");
+			}
+			else if (_testResumeAt > 0 && Now >= _testResumeAt)
+			{
+				_testResumeAt = -1;
+				DXGame.Current.Paused = false;
+			}
+		}
 		RepairPump();
 		if (_resyncAt > 0.0 && Now >= _resyncAt)
 		{
@@ -3219,12 +3171,7 @@ public sealed partial class Session
 			// A player joining a running game gets in through a resync.
 			if (State == SessionState.Running && InLevel() && !EndGame.Active)
 			{
-				if (DeferMidgameJoin)
-				{
-					Log.Info("Background catch-up: deferred a mid-game join until manual resync");
-					ShowNotice(pp.Label + " connected. Ctrl+Shift+R to include waiting players.", 10000);
-				}
-				else HostResync(pp.Label + " joined", PartyReload.Joined);
+				HostResync(pp.Label + " joined", PartyReload.Joined);
 			}
 			break;
 		}
@@ -3493,6 +3440,12 @@ public sealed partial class Session
 			w.Write(_cDelay);
 		});
 		Status = "";
+		if (Cfg.Bot)
+		{
+			// Ordered after Begin on every connection. A headless test runner cannot press Space.
+			DXGame.Current.Paused = false;
+			return;
+		}
 		ShowNotice($"CO-OP HOST - {roster.Length} players are in. Press Space to unpause and play (anyone can pause).", 15000);
 	}
 
@@ -4465,9 +4418,13 @@ public sealed partial class Session
 			{
 				Log.Warn("Verbose detail differs from the recording's: trace hashes can't be compared (checksums still are)");
 			}
-			string path = SaveDir();
-			CopyStartFile(Path.Combine(_recDir, "session.zxsav"), Path.Combine(path, RecSave + ".zxsav"));
-			CopyStartFile(Path.Combine(_recDir, "session.zxcheck"), Path.Combine(path, RecSave + ".zxcheck"));
+			if (_restoring == null)
+			{
+				string path = SaveDir();
+				CopyStartFile(Path.Combine(_recDir, "session.zxsav"), Path.Combine(path, RecSave + ".zxsav"));
+				CopyStartFile(Path.Combine(_recDir, "session.zxcheck"), Path.Combine(path, RecSave + ".zxcheck"));
+			}
+			else _preloadsLeft = 0;
 		}
 		catch (Exception ex)
 		{
@@ -4481,7 +4438,7 @@ public sealed partial class Session
 		if (IsClient && InLevel())
 		{
 			Status = "Co-op: loading the host's game...";
-			LeaveLevelThenLoad(RecSave);
+			LeaveLevelThenLoad(ReplaySlot);
 		}
 		else
 		{
@@ -4494,7 +4451,7 @@ public sealed partial class Session
 	{
 		_expectingLoad = true;
 		_levelShownPending = false;
-		_pendingLoad = RecSave;
+		_pendingLoad = ReplaySlot;
 		_menuFrames = 0;
 		_pendingSince = -1.0;
 		_gpuWaitSince = -1.0;
@@ -4519,7 +4476,7 @@ public sealed partial class Session
 		Log.Warn($"No level 45 s after the load request - retrying (attempt {_loadRetries + 1})");
 		if (InLevel())
 		{
-			LeaveLevelThenLoad(RecSave);
+			LeaveLevelThenLoad(ReplaySlot);
 		}
 		else
 		{
@@ -4552,7 +4509,7 @@ public sealed partial class Session
 		Cheat.WaveName = Get("quickwave");
 		Cfg.QuickTechs = Get("quicktechs") != "0";
 		AdoptSimulationMode();
-		if (Cheat.Active && Get("resync") != "1")
+		if (_restoring == null && Cheat.Active && Get("resync") != "1")
 		{
 			Engine.WaitForGameLogic.Invoke(DXGame.Current, null);
 			Cheat.ApplyAtStart();
@@ -4581,7 +4538,8 @@ public sealed partial class Session
 		{
 			Engine.WaitForGameLogic.Invoke(DXGame.Current, null);
 			PhysicsRebuild.RunQueue("replay start");
-			using (BinaryReader binaryReader = new BinaryReader(File.OpenRead(Path.Combine(_recDir, "start.bin"))))
+			if (_restoring != null) ApplyCheckpoint();
+			else using (BinaryReader binaryReader = new BinaryReader(File.OpenRead(Path.Combine(_recDir, "start.bin"))))
 			{
 				int num = binaryReader.ReadInt32();
 				List<PhysicsRebuild.StaticRect> list = new List<PhysicsRebuild.StaticRect>();
@@ -4612,7 +4570,7 @@ public sealed partial class Session
 			}
 			_gridLoaded = GridHash();
 			string path = Path.Combine(_recDir, "grid.bin");
-			string text4 = (File.Exists(path) ? GridSync.CompareAndApply(File.ReadAllBytes(path), Cfg.GridFix) : "the recording has no grid.bin (recorded by TABMP before 0.2.5) - not compared");
+			string text4 = _restoring != null ? "restored from rolling checkpoint" : (File.Exists(path) ? GridSync.CompareAndApply(File.ReadAllBytes(path), Cfg.GridFix) : "the recording has no grid.bin (recorded by TABMP before 0.2.5) - not compared");
 			Log.Info("World grid vs the recording: " + text4);
 			_report.AppendLine("  world grid (hash after loading " + _gridLoaded + ", recording " + Get("gridhash") + "): " + text4);
 		}
@@ -4795,6 +4753,8 @@ public sealed partial class Session
 	/// </summary>
 	public static string RecSave => RunFiles.SaveName;
 
+	private string ReplaySlot => _restoring?.Save.Name ?? RecSave;
+
 	/// <summary>
 	/// 0.14.3: copies a start-state file into the save folder unless an identical file is already there. With two games
 	/// on one PC (e.g. GOG and Steam, which share the save folder) the host has just written that very file and is
@@ -4849,7 +4809,7 @@ public sealed partial class Session
 		_expectingLoad = true;
 		_levelShownPending = false;
 		// 0.11.4: the joining player's resync loads seamlessly too (it went round the main menu: about 6 s more)
-		if (InLevel() && (Recording || (IsClient && Coop && (_incomingResync || _replay != null))) && name == RecSave && Cfg.SeamlessReload && SeamlessReload.Available && RenderHealthy())
+		if (InLevel() && (Recording || (IsClient && Coop && (_incomingResync || _replay != null))) && name == ReplaySlot && Cfg.SeamlessReload && SeamlessReload.Available && RenderHealthy())
 		{
 			Log.Info("Reloading the start state from the level (seamless: no main menu)" + ResyncT);
 			_seamless = true;
@@ -5039,6 +4999,13 @@ public sealed partial class Session
 		Watch.Reset();
 		SimContext.SessionSeed = seed;
 		long num = SimContext.NextIdAfter(Engine.Entities(DXGame.Current));
+		// A rolling checkpoint stores the live counter. Allocation increments it
+		// before use, so a highest live ID equal to the counter is expected.
+		if (recovering != null && _restoring != null)
+		{
+			if (num - 1 > nextId) throw new InvalidDataException("Checkpoint would reuse a live ID");
+			num = nextId;
+		}
 		if (num > nextId)
 		{
 			Log.Warn($"Simulation ids in use up to {num - 1}, above the agreed next id {nextId}");

@@ -68,6 +68,11 @@ public static class Mayors
 	/// <summary>Votes needed to decide a round.</summary>
 	public static int Players => Session.Instance?.PlayerCount ?? 2;
 
+	internal static bool CanCheckpoint => !_roundOpen && _pendingResult == null && !_myShowPending &&
+		!SuppressPauseBroadcast && !_votes.Keys.Any(n => n > _round);
+	internal static int RoundForCheckpoint => _round;
+	internal static void RestoreRound(int round) => _round = round;
+
 	/// <summary>
 	/// True while the mayor window's own pause and unpause shouldn't be sent to the other player: each PC pauses for its
 	/// own window, so sending those would pause or unpause the partner.

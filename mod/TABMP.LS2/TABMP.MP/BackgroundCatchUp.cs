@@ -15,8 +15,7 @@ public sealed partial class Session
 
 	private int _recoveryRound;
 	private bool _canCatchUp;
-	private bool _waitForManualJoin;
-	private bool DeferMidgameJoin => _recovering != null || _waitForManualJoin;
+	private string _recoveryFailure;
 	private PartyPeer _candidate, _recovering;
 	private long _candidateTick;
 	private double _candidateSince;
@@ -39,10 +38,11 @@ public sealed partial class Session
 
 	private void ClearBackground()
 	{
+		ResetCheckpoints();
 		_candidate = _recovering = _observing = null;
 		_attempt = null;
 		_canCatchUp = false;
-		_waitForManualJoin = false;
+		_recoveryFailure = null;
 		_journal = null;
 		_replay = null;
 		_stoppingRound = 0;
@@ -59,6 +59,8 @@ public sealed partial class Session
 		if (IsClient)
 		{
 			_journal = new CatchUpJournal();
+			if (Cfg.RollingCheckpoints)
+				_checkpoints = new CheckpointWindow(Cfg.TestCheckpoint ? 100 : CheckpointWindow.Interval);
 			return;
 		}
 		_canCatchUp = Cfg.AutoResync && InGame.Count() >= 2 && InGame.All(p => p.CanCatchUp);
@@ -113,7 +115,11 @@ public sealed partial class Session
 	{
 		if (_recovering == p || _candidate == p) return true;
 		_observing = null;
-		if (_recovering != null) ParkPlayer("another player diverged");
+		if (_recovering != null)
+		{
+			RequestRecoveryReload("another player diverged");
+			return true;
+		}
 		if (_candidate != null)
 		{
 			_candidate = null;
@@ -151,20 +157,32 @@ public sealed partial class Session
 			SendRecovery(Recovery.Stop, _attempt.Round, p.Slot, _candidateTick, target: p);
 			Log.Warn($"Background catch-up: {p.Label} alone differed at tick {_candidateTick}");
 		}
-		if (_attempt == null) return;
-		if (_attempt.Expired(Now)) ParkPlayer("time limit");
+		if (_attempt == null || EndGame.Active) return;
+		if (_attempt.Mismatches >= CatchUpAttempt.MaxMismatches) RequestRecoveryReload("persistent mismatch after replay");
+		if (_attempt.Expired(Now)) RequestRecoveryReload("time limit");
 		// Pump precedes the host's CanRun. With one frame of delay the client
 		// cannot produce this commit until it executes ReturnAt - 1.
 		else if (_attempt.ReturnAt >= 0 && ls.NextTick >= _attempt.ReturnAt)
-			ParkPlayer("missed first commit deadline");
+			RequestRecoveryReload("missed first commit deadline");
+
+		// A mismatch can be detected by Deferred.RunDue during a tick. End this
+		// session only here, after draining messages and before the next Step.
+		if (_recoveryFailure == null || !InLevel() || !_recovering.P.Connected) return;
+		string reason = $"background catch-up failed for slot {_attempt.Slot} from tick {_attempt.Difference}: {_recoveryFailure}";
+		_partyStats?.BackgroundResult(Now - _attempt.Since, false);
+		_attempt = null;
+		_recovering = null;
+		_recoveryFailure = null;
+		HostResync(reason, PartyReload.Desync);
 	}
 
 	private void HostRecoveryMessage(Recovery op, long tick, ulong value)
 	{
+		if (_recoveryFailure != null) return;
 		var a = _attempt;
 		var ls = (LockstepN)Lock;
-		if (op == Recovery.Abort) { ParkPlayer("client could not replay"); return; }
-		if (a.Expired(Now)) { ParkPlayer("time limit"); return; }
+		if (op == Recovery.Abort) { RequestRecoveryReload("client could not replay"); return; }
+		if (a.Expired(Now)) { RequestRecoveryReload("time limit"); return; }
 		if (op == Recovery.Progress)
 		{
 			a.Progress(tick, ls.NextTick - 1, Now);
@@ -172,7 +190,7 @@ public sealed partial class Session
 		}
 		if (op == Recovery.Stopped && a.Cut < 0)
 		{
-			if (!a.Detach(ls, tick)) { ParkPlayer("commit boundary mismatch"); return; }
+			if (!a.Detach(ls, tick)) { RequestRecoveryReload("commit boundary mismatch"); return; }
 			_detachedAt = ls.NextTick;
 			SendRecovery(Recovery.Suspend, a.Round, a.Slot, a.Cut, (ulong)a.Difference);
 			CoopNote($"Background catch-up detached slot {a.Slot} through {tick}, host tick {_detachedAt}");
@@ -181,7 +199,7 @@ public sealed partial class Session
 		else if (op == Recovery.Proof && a.Prove(a.Slot, a.Round, tick, value, ls.NextTick - 1, _myHashes))
 		{
 			long first = a.Schedule(ls);
-			if (first < 0) { ParkPlayer("unsafe return tick"); return; }
+			if (first < 0) { RequestRecoveryReload("unsafe return tick"); return; }
 			SendRecovery(Recovery.Resume, a.Round, a.Slot, a.Cut, (ulong)first);
 			Log.Info($"Background catch-up verified slot {a.Slot} at {tick}, first new input {first}");
 		}
@@ -191,7 +209,9 @@ public sealed partial class Session
 	// detachment the host admits only the first commit at the agreed return tick.
 	private bool AdmitRecoveryInput(PartyPeer p, long tick)
 	{
-		if (p != _recovering || _attempt.Cut < 0) return true;
+		if (p != _recovering) return true;
+		if (_recoveryFailure != null) return false;
+		if (_attempt.Cut < 0) return true;
 		var a = _attempt;
 		if (a.ReturnAt < 0 || tick != a.ReturnAt || a.Expired(Now)) return false;
 		CoopNote($"Background catch-up returned slot {p.Slot} at {tick}, host advanced {Lock.NextTick - _detachedAt} ticks in {(Now - a.Since) / 1000:F1} s");
@@ -218,24 +238,12 @@ public sealed partial class Session
 		_canCatchUp = InGame.Count() >= 2 && InGame.All(x => x.CanCatchUp);
 	}
 
-	// Failed recovery exits the active roster. Keep the TCP connection for the
-	// next explicit host resync, so automatic reconnect cannot force a mass reload.
-	private void ParkPlayer(string why)
+	// Keep the original connection and roster for the ordinary host save.
+	private void RequestRecoveryReload(string why)
 	{
-		var p = _recovering;
-		var a = _attempt;
-		if (p == null) return;
-		_waitForManualJoin = true;
-		long through = LiveParty.Committed(p.Slot);
-		LiveParty.Drop(p.Slot, through);
-		p.InGame = false;
-		SendRecovery(Recovery.Abort, a.Round, p.Slot, through, target: p);
-		PartyBroadcast(MsgType.Drop, w => { w.Write((byte)p.Slot); w.Write(through); });
-		Log.Warn($"Background catch-up failed for slot {p.Slot}: {why}. Other players continue.");
-		_partyStats?.BackgroundResult(Now - a.Since, false);
-		ShowNotice(p.Label + " could not catch up. Manual resync can bring them back.", 10000);
-		_recovering = null;
-		_attempt = null;
+		if (_recoveryFailure != null) return;
+		_recoveryFailure = why;
+		Log.Warn($"Background catch-up failed for slot {_attempt.Slot}: {why}. Resyncing the party.");
 	}
 
 	private void RecoveryPeerLeft(PartyPeer p)
@@ -245,8 +253,10 @@ public sealed partial class Session
 		if (p.InGame) _canCatchUp = false;
 		if (_recovering == p)
 		{
-			_waitForManualJoin = true;
-			_partyStats?.BackgroundResult(Now - _attempt.Since, false);
+			// Reloading cannot include a disconnected player. The ordinary
+			// mid-game join handler resyncs everyone when they reconnect.
+			_recoveryFailure = null;
+			_partyStats?.BackgroundDisconnected(Now - _attempt.Since);
 			_recovering = null;
 			_attempt = null;
 		}

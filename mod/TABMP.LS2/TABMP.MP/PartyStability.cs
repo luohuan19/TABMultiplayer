@@ -35,7 +35,8 @@ internal sealed class PartyStability
 	internal int ManualReloads { get; private set; }
 	internal int Drops { get; private set; }
 	internal int Rejoined { get; private set; }
-	internal int Parked { get; private set; }
+	internal int BackgroundReloads { get; private set; }
+	internal int BackgroundDrops { get; private set; }
 	internal double BackgroundMs { get; private set; }
 	internal double PlayingMs => _elapsed[(int)Phase.Playing];
 	internal double WaitingMs => _elapsed[(int)Phase.Waiting];
@@ -122,9 +123,17 @@ internal sealed class PartyStability
 
 	internal void BackgroundResult(double elapsed, bool rejoined)
 	{
-		if (rejoined) Rejoined++; else Parked++;
+		if (rejoined) Rejoined++; else BackgroundReloads++;
 		BackgroundMs += Math.Max(0, elapsed);
-		_latest = rejoined ? "后台追帧完成，收到恢复后的首帧输入" : "追帧玩家暂离，其他人继续";
+		_latest = rejoined ? "后台追帧完成，收到恢复后的首帧输入" : "追帧失败，正在全员重同步";
+		Write();
+	}
+
+	internal void BackgroundDisconnected(double elapsed)
+	{
+		BackgroundDrops++;
+		BackgroundMs += Math.Max(0, elapsed);
+		_latest = "追帧玩家断线，重连后全员重同步";
 		Write();
 	}
 
@@ -149,7 +158,7 @@ internal sealed class PartyStability
 			$"失步重载 {DesyncReloads} 次    加入或重连重载 {JoinReloads} 次    手动重载 {ManualReloads} 次",
 			$"每小时失步重载 {rate}    免读档修复率 {success}",
 			$"发起比对 {Holds} 轮    原地恢复 {Recovered} 轮    其中自行恢复 {Transient} 轮",
-			$"后台追帧成功 {Rejoined} 次    暂离 {Parked} 次    追帧累计 {Seconds(BackgroundMs)} 秒（单独统计）",
+			$"后台追帧成功 {Rejoined} 次    转全员重载 {BackgroundReloads} 次    追帧断线 {BackgroundDrops} 次    追帧累计 {Seconds(BackgroundMs)} 秒（单独统计）",
 			$"成功修复 {PatchedPlayers} 台次    其中仅基地数值 {LevelOnly} 台次    其中内存快照重试 {Snapshots} 台次",
 			$"最近事件    {_latest}",
 			"",

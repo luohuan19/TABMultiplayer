@@ -13,7 +13,7 @@ namespace TABMP.Sim;
 /// the end of the tick (<see cref="Process"/>), in request order (high priority first), on the tick's thread, each with
 /// its own random stream. The engine's recent-path cache is replaced by the mod's own, which only changes inside ticks.
 /// </summary>
-public static class Paths
+public static partial class Paths
 {
 	private static readonly List<DXWorldGrid.PathFindingRequest> _high = new List<DXWorldGrid.PathFindingRequest>();
 

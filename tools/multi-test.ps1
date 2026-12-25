@@ -3,10 +3,11 @@
 #
 #   .\multi-test.ps1 [-Clients 4] [-Minutes 5] [-ModDir "<TABMP folder>"] [-GameDir "<game folder>"]
 #                    [-Interval 3] [-Map 1] [-Days 100] [-Infected 2] [-Seed 0] [-Port 27077]
-#                    [-Window 640x360] [-NoQuickStart] [-MapScale 1] [-Extra "--some-switch ..."] [-TestPartyRepair | -TestColonyRepair | -TestBackgroundCatchUp]
+#                    [-Window 640x360] [-NoQuickStart] [-MapScale 1] [-Extra "--some-switch ..."] [-TestPartyRepair | -TestColonyRepair | -TestBackgroundCatchUp | -TestRollingCheckpoint]
 # At tick 300, force one mismatch on C1 only. -TestPartyRepair moves one zombie.
 # -TestColonyRepair changes wood and expects a correction without an entity dump.
 # -TestBackgroundCatchUp expects C1 alone to reload, replay and rejoin while others keep playing.
+# -TestRollingCheckpoint also requires C1 to save during a 7 s bot pause and use that checkpoint.
 #
 # -ModDir is the TABMP folder (the one with the launcher exe); default: the current folder. -GameDir picks the game
 # for every instance (default: the mod folder's own TABMP_gamedir.txt). Each instance gets its own log
@@ -34,19 +35,21 @@ param(
     [string]$Extra = "",
     [switch]$TestPartyRepair,
     [switch]$TestColonyRepair,
-    [switch]$TestBackgroundCatchUp
+    [switch]$TestBackgroundCatchUp,
+    [switch]$TestRollingCheckpoint
 )
 
 $ErrorActionPreference = "Stop"
 $exe = Join-Path $ModDir "They Are Billions Unofficial Multiplayer Mod.exe"
 if (-not (Test-Path $exe)) { throw "The launcher isn't in $ModDir (use -ModDir)." }
 if ($Clients -lt 1 -or $Clients -gt 7) { throw "-Clients must be 1 to 7 (8 players at most)." }
+if ($TestRollingCheckpoint) { $TestBackgroundCatchUp = $true }
 $testRepair = $TestPartyRepair -or $TestColonyRepair
 if (($TestPartyRepair -and $TestColonyRepair) -or ($TestBackgroundCatchUp -and $testRepair)) {
     throw "Choose one recovery test per run."
 }
 $testRecovery = $testRepair -or $TestBackgroundCatchUp
-if ($testRecovery -and ($Clients -lt 2 -or $Extra -match "--background-catchup|--test-(desync|wood)|--no-repair(\s|$)|--no-auto-resync|--colonies")) {
+if ($testRecovery -and ($Clients -lt 2 -or $Extra -match "--background-catchup|--rolling-checkpoints|--test-(checkpoint|desync|wood)|--no-repair(\s|$)|--no-auto-resync|--colonies")) {
     throw "Use at least two clients, one shared colony, automatic repair and no other forced mismatch."
 }
 $players = $Clients + 1
@@ -69,6 +72,8 @@ function Start-Instance([string]$name, [string[]]$roleArgs, [int]$index) {
         "--window", $Window, "--window-pos", (Pos $index), "--instance", $name, "--auto")
     if ($testRecovery) { $a += @("--colonies", "1") }
     if ($TestBackgroundCatchUp) { $a += "--background-catchup" }
+    if ($TestRollingCheckpoint -and $index -le 1) { $a += "--test-checkpoint" }
+    if ($TestRollingCheckpoint -and $index -eq 1) { $a += "--rolling-checkpoints" }
     if (($TestColonyRepair -or $TestBackgroundCatchUp) -and $index -eq 1) { $a += @("--test-wood", "300") }
     if ($TestPartyRepair -and $index -eq 1) { $a += @("--test-desync", "300") }
     if ($GameDir -ne "") { $a += @("--game-dir", "`"$GameDir`"") }
@@ -123,7 +128,20 @@ foreach ($n in $names) {
         $expectedClient = [int]($n -eq "C1")
         $expectedHost = [int]($n -eq "H")
         $injected = @($t | Select-String "Test key: \+10 wood after tick 300 ").Count
-        $loading = @($t | Select-String "Background catch-up loading cached start").Count
+        $loading = @($t | Select-String "Background catch-up loading (cached start|rolling checkpoint)").Count
+        if ($TestRollingCheckpoint) {
+            $testPause = @($t | Select-String "Rolling checkpoint test pause").Count
+            $captured = @($t | Select-String "Rolling checkpoint captured at ").Count
+            $confirmed = @($t | Select-String "Rolling checkpoint confirmed at ").Count
+            $restored = @($t | Select-String "Rolling checkpoint restored at ").Count
+            $replayed = @($t | Select-String "Rolling checkpoint replay verified through ").Count
+            $lines += "      pauses: $testPause, captured: $captured, confirmed: $confirmed, restored: $restored, verified: $replayed"
+            if ($testPause -ne $expectedHost -or $captured -ne $expectedClient -or $confirmed -ne $expectedClient -or
+                $restored -ne $expectedClient -or $replayed -ne $expectedClient) {
+                $lines += "      Expected only C1 to save, reload and verify the rolling checkpoint."
+                $problems++
+            }
+        }
         $live = @($t | Select-String "Background catch-up live at ").Count
         $returned = @($t | Select-String "Background catch-up returned slot \d+ at \d+, host advanced [1-9]\d* ticks").Count
         $continued = @($t | Select-String "Background catch-up stable after 120 ticks").Count

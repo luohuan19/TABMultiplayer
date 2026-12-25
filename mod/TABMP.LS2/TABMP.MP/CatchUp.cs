@@ -17,11 +17,26 @@ internal sealed class CatchUpJournal
 	private readonly Dictionary<long, List<NetCommand>>[] _records =
 		{ new Dictionary<long, List<NetCommand>>(), new Dictionary<long, List<NetCommand>>(), new Dictionary<long, List<NetCommand>>() };
 	private readonly int _limit;
+	internal long Start { get; private set; }
 	internal long End { get; private set; }
 	internal bool Complete { get; private set; } = true;
 	internal int Bytes { get; private set; }
 
 	internal CatchUpJournal(int limit = MaxBytes) { _limit = limit; }
+
+	internal void DiscardBefore(long tick)
+	{
+		if (!Complete || tick <= Start || tick > End) return;
+		foreach (var records in _records)
+		{
+			foreach (long n in records.Keys.Where(k => k < tick).ToArray())
+			{
+				foreach (var c in records[n]) Bytes -= c.Data.Length + 192;
+				records.Remove(n);
+			}
+		}
+		Start = tick;
+	}
 
 	internal void Invalidate()
 	{
@@ -40,7 +55,7 @@ internal sealed class CatchUpJournal
 
 	internal void Between(long tick, int phase, NetCommand c)
 	{
-		if (tick < 0 || (phase != 1 && phase != 2)) { Invalidate(); return; }
+		if (tick < Start || (phase != 1 && phase != 2)) { Invalidate(); return; }
 		Record(tick, phase, c);
 	}
 
@@ -76,15 +91,16 @@ internal sealed class CatchUpReplay : ILockstep
 	internal long Confirmed { get; private set; } = -1;
 	public long NextTick { get; private set; }
 
-	internal CatchUpReplay(LockstepN live, CatchUpJournal past, int round, long firstDifference)
+	internal CatchUpReplay(LockstepN live, CatchUpJournal past, int round, long firstDifference, long start = 0)
 	{
 		if (!past.Complete || past.End != live.NextTick || live.IsIn(live.Me) || live.Me == 0 ||
-			round <= 0 || firstDifference < 0 || firstDifference >= past.End)
+			round <= 0 || start < past.Start || start > firstDifference || firstDifference >= past.End)
 			throw new InvalidDataException("No continuous history for this player");
 		Live = live;
 		_past = past;
 		_round = round;
 		_firstDifference = firstDifference;
+		NextTick = start;
 	}
 
 	// The host sends its checksum after all the inputs and between-tick events for that tick.
@@ -152,6 +168,7 @@ internal sealed class CatchUpAttempt
 {
 	internal const int RequiredMatches = 8;
 	internal const int MaxLag = 12;
+	internal const int MaxMismatches = 90;
 	internal const double TimeoutMs = 120000;
 	internal const double HardLimitMs = 600000;
 	private double _deadline;
@@ -163,6 +180,7 @@ internal sealed class CatchUpAttempt
 	internal long ReturnAt { get; private set; } = -1;
 	internal long LastProof { get; private set; } = -1;
 	internal int Matches { get; private set; }
+	internal int Mismatches { get; private set; }
 
 	internal CatchUpAttempt(int round, int slot, long difference, double now)
 	{
@@ -201,11 +219,18 @@ internal sealed class CatchUpAttempt
 			tick < Cut || tick > hostTick) return false;
 		bool consecutive = tick == LastProof + 1;
 		LastProof = tick;
-		if (hostTick - tick > MaxLag || !hashes.TryGetValue(tick, out ulong actual) || actual != value)
+		if (hostTick - tick > MaxLag || !hashes.TryGetValue(tick, out ulong actual))
 		{
+			Matches = Mismatches = 0;
+			return false;
+		}
+		if (actual != value)
+		{
+			Mismatches = consecutive ? Mismatches + 1 : 1;
 			Matches = 0;
 			return false;
 		}
+		Mismatches = 0;
 		Matches = consecutive ? Matches + 1 : 1;
 		return Matches >= RequiredMatches;
 	}

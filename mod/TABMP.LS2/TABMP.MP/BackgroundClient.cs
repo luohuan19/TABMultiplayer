@@ -24,14 +24,14 @@ public sealed partial class Session
 			ls.HoldAt = ls.NextTick;
 			SetLocalPaused(true);
 			if (_journal == null || !_journal.Complete || _journal.End != ls.NextTick ||
-				_recDir == null || !StartFiles.All(f => File.Exists(Path.Combine(_recDir, f))))
+				_recDir == null)
 				throw new InvalidDataException("Local start or command history unavailable");
 			SendRecovery(Recovery.Stopped, round, Me, ls.Committed(Me));
 			return;
 		}
 		if (op == Recovery.Abort && slot == Me && round == _recoveryRound)
 		{
-			ParkLocalPlayer();
+			EndLocalRecovery();
 			return;
 		}
 		if (op == Recovery.Suspend)
@@ -45,7 +45,11 @@ public sealed partial class Session
 				return;
 			}
 			ls.HoldAt = long.MaxValue;
-			_replay = new CatchUpReplay(ls, _journal, round, checked((long)value));
+			long difference = checked((long)value);
+			_restoring = _checkpoints?.Select(_cSeed, difference, _journal);
+			if (_restoring == null && !StartFiles.All(f => File.Exists(Path.Combine(_recDir, f))))
+				throw new InvalidDataException("Cached start unavailable");
+			_replay = new CatchUpReplay(ls, _journal, round, difference, _restoring?.NextTick ?? 0);
 			if (_lastHostTick >= 0) _replay.Confirm(_lastHostTick);
 			StartLocalRecovery();
 			return;
@@ -65,7 +69,8 @@ public sealed partial class Session
 
 	private void StartLocalRecovery()
 	{
-		Log.Info($"Background catch-up loading cached start, host tick {_lastHostTick}, journal {_journal.Bytes} bytes");
+		string source = _restoring == null ? "cached start" : $"rolling checkpoint at {_restoring.NextTick}";
+		Log.Info($"Background catch-up loading {source}, host tick {_lastHostTick}, journal {_journal.Bytes} bytes");
 		ShowNotice("Restoring this PC. Other players are still playing.", 15000);
 		Driver.SettlePhysics();
 		Engine.WaitForGameLogic.Invoke(DXGame.Current, null);
@@ -85,7 +90,7 @@ public sealed partial class Session
 		DesyncReset();
 		Lock = _replay;
 		_loadRetries = 0;
-		// Only this client's original, already received start files. No new host save or seed.
+		// Use the same original session header and seed for either local save.
 		StartReplayLoad();
 		if (State != SessionState.Loading) throw new InvalidDataException("Could not load local start");
 	}
@@ -98,9 +103,11 @@ public sealed partial class Session
 		_theirHashes.Clear();
 		_myBuckets.Clear();
 		Driver.RebuildPhysicsAt = -1;
+		nextId = _restoring?.NextId ?? nextId;
 		BeginLockstep(seed, nextId, delay, paused: false, replay: false, recovering: _replay);
 		if (SimContext.NextId != nextId || Ownership.On || Colonies.On)
 			throw new InvalidDataException("Changed simulation IDs or colony mode");
+		if (_restoring != null) RestoreCheckpointClock();
 		Status = "";
 		Log.Info("Background catch-up replay started");
 	}
@@ -110,6 +117,11 @@ public sealed partial class Session
 	private void ClientRecoveryPump()
 	{
 		if (_replay == null) return;
+		if (_badCheckpoint != null || !_journal.Complete)
+		{
+			FailClientRecovery(_badCheckpoint ?? "journal overflow during recovery");
+			return;
+		}
 		if (State == SessionState.Idle) { FailClientRecovery("local load failed"); return; }
 		if (State != SessionState.Running) return;
 		if (Now >= _progressAt)
@@ -142,7 +154,7 @@ public sealed partial class Session
 
 	private void ReplayChecksum(long tick, ulong hash)
 	{
-		if (tick <= _lastLocalTick || !_replay.NearLive(tick)) return;
+		if (!CheckEarlyReplay(tick, hash) || tick <= _lastLocalTick || !_replay.NearLive(tick)) return;
 		_lastLocalTick = tick;
 		if (_returnAt < 0) SendRecovery(Recovery.Proof, _stoppingRound, Me, tick, hash);
 	}
@@ -151,19 +163,19 @@ public sealed partial class Session
 	{
 		Log.Warn("Background catch-up stopped: " + reason);
 		SendRecovery(Recovery.Abort, _stoppingRound, Me, -1);
-		ParkLocalPlayer();
+		EndLocalRecovery();
 	}
 
-	private void ParkLocalPlayer()
+	private void EndLocalRecovery()
 	{
 		if (InLevel()) SetLocalPaused(true);
-		_expectingLoad = false;
+		_expectingLoad = _levelShownPending = false;
 		_pendingLoad = _waitIntroFor = null;
 		_loadRequestedAt = -1;
 		SimContext.DeterministicLoad = false;
 		SeamlessReload.Armed = false;
 		SaveFilter.Enforce = false;
-		CoopAbort("the other player kept playing without this client");
-		ShowNotice("Could not catch up. Wait for the host to manually resync or start a new game.", 30000);
+		CoopAbort("resync: waiting for the current host save");
+		ShowNotice("Restoring the current host save for all players.", 30000);
 	}
 }

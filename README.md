@@ -1,6 +1,6 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
-**0.20.2-catchup.1** · [后台追帧安装与测试](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
+**0.20.2-catchup.2** · [后台追帧安装与测试](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
 
 This experimental branch of [Tanaille/TABMultiplayer](https://github.com/Tanaille/TABMultiplayer)
 adds opt-in background replay for one desynced client in a shared colony. The other players can keep playing.
@@ -37,8 +37,9 @@ This mod adds co-op multiplayer functionality to They Are Billions.
 ## Installing and playing
 
 1. Follow [Building from source](#building-from-source) in this checkout. Give each player a copy of
-   `dist\TABMP-0.20.2-catchup.1.zip` to extract into a fresh folder.
-2. Run **Start-Background-Catchup.cmd** on every PC to opt in for this session. For ordinary party repair,
+   `dist\TABMP-0.20.2-catchup.2.zip` to extract into a fresh folder.
+2. Run **Start-Rolling-Checkpoints.cmd** on every PC to try local saves during existing pauses.
+   **Start-Background-Catchup.cmd** enables catch-up from the shared start only. For ordinary party repair,
    start **They Are Billions Unofficial Multiplayer Mod.exe** directly. The first time it launches, it finds the game by itself or, failing that, lets
    you specify where it is installed.
 3. **Host:** pick Host, configure the map settings in **Game setup**, then copy the invite link and send it to the other player(s). Start a game.
@@ -56,10 +57,11 @@ forwarding. Consult your router/firewall manual for help configuring port forwar
 ### Background catch-up
 
 Use a shared colony, 3–8 players, matching game builds, per-tick checksums, repair and automatic resync.
-If exactly one client's checksum differs, that client reloads its local copy of the last shared start and
-replays buffered orders while the host and other clients keep playing. It must replay faster than the
-live game and match eight consecutive host checksums near the current tick. A client that cannot rejoin
-waits for a manual resync (Ctrl+Shift+R on the host) or the next game. See the
+If exactly one client's checksum differs, that client reloads its most recent confirmed checkpoint or
+the shared start and replays buffered orders while the host and other clients keep playing. It must
+replay faster than the live game and match eight consecutive host checksums near the current tick.
+If recovery fails, the host automatically resyncs everyone from the current host save. A disconnected
+client can rejoin through a resync when it reconnects. Ctrl+Shift+R requests a manual resync. See the
 [test guide](docs/background-catchup.zh-CN.md) for time limits and logs.
 
 ### Default party repair

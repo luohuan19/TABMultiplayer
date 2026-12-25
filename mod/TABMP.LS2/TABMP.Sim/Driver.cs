@@ -22,7 +22,7 @@ namespace TABMP.Sim;
 /// then the state checksum. Because the order, the time and every random number are fixed, every PC computes the
 /// same state.
 /// </summary>
-public static class Driver
+public static partial class Driver
 {
 	/// <summary>30 ticks per second of game time.</summary>
 	public const double TickMs = 33.333333333333336;
@@ -534,6 +534,7 @@ public static class Driver
 		DeferredRanFor = i;
 		if (g.Paused)
 		{
+			s.TryPausedCheckpoint(i);
 			_accumulatorStart = -1.0;
 			Stalled = false;
 			return false;

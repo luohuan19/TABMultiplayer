@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using TABMP.Net;
+using TABMP.Sim;
+using DXVision;
 
 namespace TABMP.MP;
 
@@ -54,14 +56,22 @@ public sealed partial class Session
 	}
 
 	private static void SimulateCatchUp(int size, int delay, int loadingTicks, int rate, bool broken = false,
-		int rounds = 1, int startAt = 320)
+		int rounds = 1, int startAt = 320, bool rolling = false)
 	{
+		using var storage = new TemporaryReport();
+		World.SaveFolder = Path.GetDirectoryName(storage.LogFile);
 		int isolate = startAt;
 		int slot = size - 2;
 		var games = NewParty(size, delay);
 		var host = games[0];
 		var client = games[slot];
 		var sender = host._pp[slot - 1];
+		if (rolling)
+		{
+			client.Cfg.RollingCheckpoints = true;
+			client.BeginBackground();
+			World.Active = client._world;
+		}
 		var history = new List<string>();
 		var expectedEvents = new List<string>();
 		var seenEvents = new List<string>();
@@ -81,6 +91,21 @@ public sealed partial class Session
 		{
 			host.Now += 1000.0 / 30;
 			client.Now = host.Now;
+			if (rolling && tick > 0 && tick < isolate && tick % CheckpointWindow.Interval == 0)
+			{
+				client._world.Position = hostState;
+				Mayors.RoundForCheckpoint = 3;
+				SimContext.Tick = tick - 1;
+				Driver.DeferredRanFor = tick;
+				DXGame.Current.Paused = true;
+				client.TryPausedCheckpoint(tick);
+				host.Now += 1100;
+				client.Now = host.Now;
+				client.TryPausedCheckpoint(tick);
+				DXGame.Current.Paused = false;
+				Check(client._checkpoints.Due == tick + CheckpointWindow.Interval, "Missed a pause");
+				Check(Directory.GetFiles(World.SaveFolder).Length == 0, "Leaked temporary save");
+			}
 			if (tick == isolate)
 			{
 				// Force the single discrepancy before all healthy confirmations have arrived.
@@ -99,26 +124,46 @@ public sealed partial class Session
 			if (tick == isolate + loadingTicks)
 			{
 				TABMP.Sim.World.Active = client._world;
+				if (rolling)
+				{
+					Check(client._restoring?.NextTick == 16200 && client._journal.Start == 10800 &&
+						client._journal.Read(2, 1) == null, "Wrong checkpoint or history boundary");
+					var point = client._restoring;
+					string savePath = Path.Combine(World.SaveFolder, point.Save.Name);
+					Check(File.ReadAllText(savePath + ".zxsav") == point.Save.Name &&
+						File.ReadAllText(savePath + ".zxcheck") == "check", "Checkpoint save used the wrong name");
+					client._world.Position = 0;
+					client._world.Colony.Wood = 110;
+					client.ApplyCheckpoint();
+					replayState = client._world.Position;
+					Check(replayState == host._myHashes[16199] && client._world.Colony.Wood == 100, "Wrong saved boundary");
+				}
 				client.StartReplayTicks(client._cSeed, client._cNextId, delay);
+				if (rolling) Check(Mayors.RoundForCheckpoint == 3 && client._world.Rebuild == 16200, "Lost clock or mayor round");
 				Check(client.Lock is CatchUpReplay, "Fresh lockstep created for client");
 			}
 			client.ClientRecoveryPump();
 			host.HostRecoveryPump();
 			Traffic();
 			if (host._attempt?.ReturnAt >= 0) first = host._attempt.ReturnAt;
-			if (host._partyStats.Parked > 0)
+			if (host._partyStats.BackgroundReloads > 0)
 			{
-				Check(client.State == SessionState.Idle && (broken || rate <= 1) && host.Resyncs == 0 && host.DeferMidgameJoin,
-					"Unexpected removal or mass resync");
-				Check(games.Where(g => g != client).All(g => g.Lock.CanRun(tick)), "Failed replay blocked the party");
-				Console.WriteLine($"PASS {size} players, {(broken ? "bad hashes" : "replay no faster than live")}, others advanced {tick-isolate} ticks, no resync");
+				host.HostRecoveryPump();
+				Check((broken || rate <= 1) && host.Resyncs == 1 && host._partyStats.DesyncReloads == 1 &&
+					host.State == SessionState.Saving && host.InGame.Count() == size - 1 && sender.InGame,
+					"Expected exactly one full resync including the recovering player");
+				Check(host._lastResync.Contains(broken ? "persistent mismatch" : "time limit"), "Wrong fallback reason");
+				Check(host._savedAt == tick && host.InGame.All(p => p.P.Resyncs.Count == 1 &&
+					p.P.Resyncs.Single().Contains("background catch-up failed")), "Resync did not use current host tick or reach all clients");
+				Check(broken ? tick - isolate < 600 : tick - isolate >= 3600, "Unexpected time to resync");
+				Console.WriteLine($"PASS {size} players, {(broken ? "bad hashes" : "replay no faster than live")}, others advanced {tick-isolate} ticks, one full resync");
 				return;
 			}
 			if (tick == 2 || tick == isolate + 1 || tick == isolate + loadingTicks + 2)
 			{
 				foreach (int phase in new[] { 1, 2 })
 				{
-					expectedEvents.Add($"{tick}/{phase}");
+					if (!rolling || tick >= 16200) expectedEvents.Add($"{tick}/{phase}");
 					if (client._replay == null) client._journal.Between(tick, phase, Event(tick, phase));
 					else client._replay.ReceiveBetween(tick, phase, Event(tick, phase));
 				}
@@ -162,6 +207,11 @@ public sealed partial class Session
 					other.LiveParty.ReceiveFrom(game.Me, future, commands);
 			}
 			host._myHashes[tick] = hostState;
+			if (rolling && tick < isolate)
+			{
+				client._myHashes[tick] = hostState;
+				client.CheckpointCompared(tick, hostState, hostState);
+			}
 			client._lastHostTick = tick;
 			if (first >= 0 && tick >= first && !client.CatchingUp)
 			{
@@ -177,7 +227,7 @@ public sealed partial class Session
 				for (int i = 0; i < rate && replay.CanRun(replay.NextTick); i++)
 				{
 					long n = replay.NextTick;
-					if (n > 0) client.ReplayChecksum(n - 1, broken ? replayState ^ 1 : replayState);
+					if (n > (rolling ? 16200 : 0)) client.ReplayChecksum(n - 1, broken ? replayState ^ 1 : replayState);
 					replay.Queue(99, Array.Empty<byte>(), n);
 					Check(replay.CommitFor(n).tick < 0, "Playback sent gameplay input");
 					for (int phase = 1; phase <= 2; phase++)
@@ -213,8 +263,14 @@ public sealed partial class Session
 					continue;
 				}
 				Check(client._loads == rounds, "Wrong number of attempts");
-				if (startAt == 18000) Check(returned - isolate > 3600, "Did not exercise extended recovery");
-				Console.WriteLine($"PASS {size} players, delay {delay}, isolated at {isolate}, simulated loading {loadingTicks} ticks, rate {rate}x, replayed {replayed}, host advanced {returned-isolate}, first input {first}, no stalls");
+				if (rolling)
+				{
+					Check(returned - isolate < 1200 && client._restoring == null && client._badCheckpoint == null &&
+						Directory.GetFiles(World.SaveFolder).Length == 0, "Did not verify or clean up checkpoint");
+					Console.Write("PASS rolling checkpoint 16200, ");
+				}
+				else if (startAt == 18000) Check(returned - isolate > 3600, "Did not exercise extended recovery");
+				Console.WriteLine($"{(rolling ? "" : "PASS ")}{size} players, delay {delay}, isolated at {isolate}, simulated loading {loadingTicks} ticks, rate {rate}x, replayed {replayed}, host advanced {returned-isolate}, first input {first}, no stalls");
 				return;
 			}
 		}
@@ -310,12 +366,55 @@ public sealed partial class Session
 		foreach (var p in host._pp.Skip(1)) p.Hashes[0] = 17;
 		host.Mismatch(1, 0);
 		host.HostRecoveryPump();
-		Check(host.DeferMidgameJoin, "Join would interrupt recovery");
+		Check(host._recovering == peer, "Recovery did not start");
+		host.HostRecoveryMessage(Recovery.Abort, -1, 0);
+		peer.P.Connected = false;
 		host.RecoveryPeerLeft(peer);
-		Check(host._recovering == null && host.DeferMidgameJoin && host._partyStats.Parked == 1,
-			"Disconnected player could automatically restart the party");
-		host.ClearBackground();
-		Check(!host.DeferMidgameJoin, "Next map inherited recovery state");
-		Console.WriteLine("PASS reconnect during replay waits for explicit resync, next session resets");
+		host.HostRecoveryPump();
+		Check(host._recovering == null && host._recoveryFailure == null && host._partyStats.BackgroundDrops == 1 &&
+			host.Resyncs == 0, "Reloaded without a disconnected player");
+		Console.WriteLine("PASS disconnect cancels pending resync, ordinary reconnect path available");
+
+		foreach (string cause in new[] { "abort", "second mismatch", "no stop", "wrong boundary", "late return" })
+		{
+			games = NewParty(6, 6);
+			host = games[0];
+			host._myHashes[0] = 17;
+			foreach (var p in host._pp.Skip(1)) p.Hashes[0] = 17;
+			host.Mismatch(1, 0);
+			host.HostRecoveryPump();
+			switch (cause)
+			{
+				case "abort":
+					// Invalidate the real journal on the client and deliver Stop.
+					games[1]._journal.Invalidate();
+					Deliver(host._pp[0].P, games[1]);
+					Deliver(games[1]._peer, host, host._pp[0]);
+					Check(games[1].State == SessionState.Idle && host._recoveryFailure != null, "Missing history ignored");
+					host.HostRecoveryMessage(Recovery.Abort, -1, 0);
+					break;
+				case "second mismatch": host.Mismatch(2, 0); break;
+				case "no stop": host.Now += 3001; break;
+				case "wrong boundary": host.HostRecoveryMessage(Recovery.Stopped, 6, 0); break;
+				case "late return":
+					host.HostRecoveryMessage(Recovery.Stopped, 5, 0);
+					for (int i = 0; i < 14; i++)
+					{
+						host.LiveParty.Take(i);
+						host.LiveParty.CommitFor(i);
+						host._myHashes[i] = 9;
+						host.HostRecoveryMessage(Recovery.Proof, i, 9);
+					}
+					Check(host._attempt.ReturnAt > 0, "No return scheduled");
+					host.LiveParty.Take(host._attempt.ReturnAt - 1);
+					break;
+			}
+			Check(host.Resyncs == 0 && host._repairR == -1, "Restarted inside a network or driver callback");
+			host.HostRecoveryPump();
+			host.HostRecoveryPump();
+			Check(host.Resyncs == 1 && host._partyStats.BackgroundReloads == 1 && host._partyStats.DesyncReloads == 1 &&
+				host.InGame.Count() == 5 && host.InGame.All(p => p.P.Resyncs.Count == 1) && host._partyStats.Drops == 0, "Failure lost a player or duplicated resync");
+			Console.WriteLine("PASS single party resync after " + cause);
+		}
 	}
 }
