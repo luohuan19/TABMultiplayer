@@ -78,6 +78,36 @@ internal static class RelaySmoke
 						host.Send(MsgType.Pong, BitConverter.GetBytes(1234L));
 						Wait(() => client.TryReceive(out var t, out var data) && t == MsgType.Pong &&
 							BitConverter.ToInt64(data) == 1234L, "host pong");
+						// Exercise read-ahead with back-to-back inputs, a payload larger than
+						// the read buffer and a zero-length message on the same socket.
+						var large = new byte[32769];
+						large[0] = 55;
+						large[32768] = 56;
+						host.Send(MsgType.File, large);
+						host.Send(MsgType.SyncEnd, Array.Empty<byte>());
+						for (int i = 0; i < 60; i++)
+						{
+							host.SendFrame(PartyFrame.Input(0, i, new()));
+							host.SendFrame(PartyFrame.Checksum(i, (ulong)i));
+						}
+						byte[] Next(MsgType expected)
+						{
+							MsgType type = default;
+							byte[] data = null;
+							Wait(() => client.TryReceive(out type, out data), "host input burst");
+							if (type != expected) throw new Exception("Expected " + expected + ", got " + type);
+							return data;
+						}
+						if (!Next(MsgType.File).AsSpan().SequenceEqual(large) || Next(MsgType.SyncEnd).Length != 0)
+							throw new Exception("Corrupted file or boundary");
+						for (int i = 0; i < 60; i++)
+						{
+							var input = Next(MsgType.InputN);
+							var check = Next(MsgType.Checksum);
+							if (PartyFrame.ReadInput(input, out int slot, out long tick).Count != 0 || slot != 0 || tick != i ||
+								BitConverter.ToInt64(check, 0) != i || BitConverter.ToUInt64(check, 8) != (ulong)i)
+								throw new Exception("Out-of-order stream at tick " + i);
+						}
 					}
 				}
 				Stop();

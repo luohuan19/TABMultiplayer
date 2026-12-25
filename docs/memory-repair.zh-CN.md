@@ -1,11 +1,11 @@
 # 优先内存修复
 
-`0.20.2-catchup.6` 是本地实验版。适合 5～6 人共享基地、愿意让全队短暂停在同一帧以减少读档的房间。支持 3～8 人。**单位修复时所有人都会短暂停顿，只有失步电脑接收补丁。** 这个模式跳过单人读档追帧，修复失败时由房主按当前进度全员重同步。
+`0.20.2-catchup.7` 是本地实验版。适合 5～6 人共享基地、愿意让全队短暂停在同一帧以减少读档的房间。支持 3～8 人。**单位修复时所有人都会短暂停顿，只有失步电脑接收补丁。** 这个模式跳过单人读档追帧，修复失败时由房主按当前进度全员重同步。
 
 ## 启动
 
 1. 在安装了游戏、.NET SDK 和 Go 1.21 或更高版本的 Windows 电脑上解压实验源码。用存档副本测试。将下方的路径换成含 `TheyAreBillions.exe` 的目录，在源码根目录运行构建命令。
-2. 全员将生成的 `dist\TABMP-0.20.2-catchup.6.zip` 解压到各自的新目录，双击 **`They Are Billions Unofficial Multiplayer Mod.exe`**。左侧“失步处理”选择“优先内存修复”。房主选择 3～8 人，在“开局设置”中取消勾选“各自拥有独立基地”。所有人使用相同游戏版本，保留默认的每帧校验、修复和自动重同步。自动重同步默认开启，无需寻找复选框。
+2. 全员将生成的 `dist\TABMP-0.20.2-catchup.7.zip` 解压到各自的新目录，双击 **`They Are Billions Unofficial Multiplayer Mod.exe`**。左侧“失步处理”选择“优先内存修复”。房主选择 3～8 人，在“开局设置”中取消勾选“各自拥有独立基地”。所有人使用相同游戏版本，保留默认的每帧校验、修复和自动重同步。自动重同步默认开启，无需寻找复选框。
 3. 房主开始游戏后，在 `logs\<地图_时间>\host\TABMP.log` 中确认出现 `Memory repair armed`。如果有人选择了其他模式、使用旧版或配置不兼容，房主可能回到常规修复，5 秒预算仅适用于已启用的新模式。
 4. 可用原有 NetBird 直连，或在“网络模式”选择“中心服务器同步”。[服务端部署](../relay/README.md)使用 Mod 包内的 `server/TABMP-server.zip`。只更新云端无法启用游戏端修复。
 
@@ -54,7 +54,7 @@
 ~~~powershell
 dotnet run --project .\tools\PartyRepairTests
 $game = "C:\Program Files (x86)\Steam\steamapps\common\They Are Billions"
-$mod = ".\dist\TABMP-0.20.2-catchup.6"
+$mod = ".\dist\TABMP-0.20.2-catchup.7"
 .\tools\multi-test.ps1 -TestMemoryRepair -GameDir $game -ModDir $mod -Clients 5 -Minutes 3
 .\tools\multi-test.ps1 -TestMemorySnapshot -GameDir $game -ModDir $mod -Clients 5 -Minutes 3
 ~~~

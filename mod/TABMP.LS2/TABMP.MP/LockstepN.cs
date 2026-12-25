@@ -141,16 +141,21 @@ public sealed class LockstepN : ILockstep
 
 	public bool WaitingForPartner(long tick)
 	{
+		return WaitingMask(tick) != 0;
+	}
+
+	/// <summary>Which slots are missing an actual input, independent of a repair hold.</summary>
+	internal int WaitingMask(long tick)
+	{
 		lock (_lock)
 		{
+			int mask = 0;
 			for (int i = 0; i < 8; i++)
 			{
 				if (i != Me && !Ready(i, tick))
-				{
-					return true;
-				}
+					mask |= 1 << i;
 			}
-			return false;
+			return mask;
 		}
 	}
 
@@ -175,13 +180,10 @@ public sealed class LockstepN : ILockstep
 			{
 				return (tick: -1L, cmds: null);
 			}
-			for (long num2 = _committed[Me] + 1; num2 < num; num2++)
-			{
-				_inputs[Me][num2] = new List<NetCommand>();
-			}
+			// Readiness is tracked by _committed. Only actual commands need storage.
 			List<NetCommand> list = new List<NetCommand>(_pending);
 			_pending.Clear();
-			_inputs[Me][num] = list;
+			if (list.Count != 0) _inputs[Me][num] = list;
 			_committed[Me] = num;
 			return (tick: num, cmds: list);
 		}
@@ -209,7 +211,7 @@ public sealed class LockstepN : ILockstep
 			{
 				cmd.Player = (byte)player;
 			}
-			_inputs[player][tick] = cmds;
+			if (cmds.Count != 0) _inputs[player][tick] = cmds;
 			_committed[player] = tick;
 		}
 	}
@@ -263,10 +265,9 @@ public sealed class LockstepN : ILockstep
 		{
 			for (int i = 0; i < 8; i++)
 			{
-				if (_in[i] && tick <= _until[i] && _inputs[i].TryGetValue(tick, out var value) && value.Any((NetCommand c) => c.Kind == kind))
-				{
-					return true;
-				}
+				if (!_in[i] || tick > _until[i] || !_inputs[i].TryGetValue(tick, out var commands)) continue;
+				foreach (var command in commands)
+					if (command.Kind == kind) return true;
 			}
 			return false;
 		}
@@ -289,6 +290,7 @@ public sealed class LockstepN : ILockstep
 				}
 			}
 			NextTick = tick + 1;
+			if (list.Count <= 1) return list;
 			return (from c in list
 				orderby c.IssueTime, c.Player, c.Seq
 				select c).ToList();

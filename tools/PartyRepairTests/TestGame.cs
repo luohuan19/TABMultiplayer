@@ -19,6 +19,8 @@ namespace TABMP.Net
 		internal readonly ConcurrentQueue<byte[]> QuickMessages = new();
 		internal readonly ConcurrentQueue<string> Resyncs = new();
 		internal bool Connected = true;
+		internal byte[] LastFrame;
+		internal void SendFrame(byte[] frame) => LastFrame = frame;
 		public void Send(MsgType type, Action<BinaryWriter> write)
 		{
 			using var bytes = new MemoryStream();
@@ -107,6 +109,7 @@ namespace TABMP.Sim
 	}
 	internal static class DeepState
 	{
+		public static void Write(BinaryWriter writer, object value) => writer.Write(Bytes(value));
 		public static byte[] Bytes(object value) => System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(value);
 	}
 	internal static class StateSync
@@ -373,7 +376,7 @@ namespace TABMP.MP
 		private double _loadRequestedAt;
 		private IDisposable _w;
 		private readonly string[] StartFiles = Array.Empty<string>();
-		private readonly Dictionary<long,ulong> _theirHashes = new(), _myBuckets = new();
+		private readonly Dictionary<long,ulong> _theirHashes = new();
 		private void SetLocalPaused(bool paused) {}
 		private void StartReplayLoad() { _loads++; State = SessionState.Loading; }
 		private void BeginLockstep(ulong seed, long nextId, int delay, bool paused, bool replay, CatchUpReplay recovering)

@@ -464,6 +464,8 @@ public static partial class Driver
 					break;
 				}
 			}
+			if (@lock is LockstepN party && instance.IsHost)
+				instance.ObservePartyFrame(party, g.Paused, Stalled);
 		}
 	}
 

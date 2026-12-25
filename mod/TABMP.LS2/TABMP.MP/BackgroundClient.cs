@@ -144,7 +144,6 @@ public sealed partial class Session
 			throw new InvalidDataException("Cached session header differs from Begin");
 		_myHashes.Clear();
 		_theirHashes.Clear();
-		_myBuckets.Clear();
 		Driver.RebuildPhysicsAt = -1;
 		nextId = _restoring?.NextId ?? nextId;
 		BeginLockstep(seed, nextId, delay, paused: false, replay: false, recovering: _replay);

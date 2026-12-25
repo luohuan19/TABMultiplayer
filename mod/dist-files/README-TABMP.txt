@@ -9,12 +9,15 @@ The mod contains none of the game's code or files: it uses the game installed on
 Start "They Are Billions Unofficial Multiplayer Mod.exe".
 The launcher defaults to Simplified Chinese. Use the Language selector on the left for English.
 See README-zh-CN.txt for the Chinese quick start.
-Local experimental build 0.20.2-catchup.6
+Local experimental build 0.20.2-catchup.7
 Base stability fork               https://github.com/luohuan19/TABMultiplayer/tree/develop
 Original project                  https://github.com/Tanaille/TABMultiplayer
 
 Use a copy of your save. Choose Desync recovery in the launcher on every PC. The EXE remembers manual
 choices. The Start-*.cmd shortcuts only preselect a mode for one launch.
+For a performance baseline, choose Standard repair. With 3–8 players the default input delay is fixed
+at 3 ticks (100 ms). Compare Direct / LAN with Central server using the same players, save and delay.
+The new host helper works with the existing catchup.6 server. Only the two-player mode adjusts delay automatically.
 For a shared colony, select Memory repair on every PC to try
 quick colony correction, a common hold for unit repair, then one in-memory snapshot if needed.
 The host budgets five seconds for the hold. Failure triggers a full resync from the current host save.

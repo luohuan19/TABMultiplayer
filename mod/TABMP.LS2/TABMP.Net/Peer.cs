@@ -244,7 +244,9 @@ public sealed class Peer : IDisposable
 	{
 		try
 		{
-			BinaryReader binaryReader = new BinaryReader(_stream);
+			// Read ahead on the receive thread only. Consecutive length, type and
+			// payload reads can share a single socket read. Sends remain unbuffered.
+			BinaryReader binaryReader = new BinaryReader(new BufferedStream(_stream, 8192));
 			while (!_disposed)
 			{
 				int num = binaryReader.ReadInt32();
@@ -307,6 +309,13 @@ public sealed class Peer : IDisposable
 		BitConverter.GetBytes(payload.Length + 1).CopyTo(array, 0);
 		array[4] = (byte)type;
 		Buffer.BlockCopy(payload, 0, array, 5, payload.Length);
+		SendFrame(array);
+	}
+
+	/// <summary>Writes an already framed message without modifying or retaining it.</summary>
+	internal void SendFrame(byte[] array)
+	{
+		if (!Connected) return;
 		try
 		{
 			lock (_send)

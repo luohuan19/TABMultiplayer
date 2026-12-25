@@ -1,6 +1,6 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
-**0.20.2-catchup.6** · [简体中文使用说明](mod/dist-files/README-zh-CN.txt) · [优先内存修复](docs/memory-repair.zh-CN.md) · [后台追帧](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
+**0.20.2-catchup.7** · [简体中文使用说明](mod/dist-files/README-zh-CN.txt) · [优先内存修复](docs/memory-repair.zh-CN.md) · [后台追帧](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
 
 This experimental branch of [Tanaille/TABMultiplayer](https://github.com/Tanaille/TABMultiplayer)
 offers a choice between a short synchronized repair and single-client background replay.
@@ -36,10 +36,10 @@ This mod adds co-op multiplayer functionality to They Are Billions.
 
 ## Installing and playing
 
-中文版直接双击 `They Are Billions Unofficial Multiplayer Mod.exe`。5～6 人共享基地时，所有人可在左侧“失步处理”中选择“优先内存修复”。初次试用请用存档副本。选择“网络模式 → 中心服务器同步”可通过 NetBird 联机。房主从“打开服务端目录”取得 `server/TABMP-server.zip`，在云主机部署一次后，用启动器测试连接并开房。详见[中心服务器说明](relay/README.md)。
+中文版直接双击 `They Are Billions Unofficial Multiplayer Mod.exe`。5～6 人共享基地时，建议先用“常规修复”和 3 帧输入延迟做对照。初次试用请用存档副本。选择“网络模式 → 中心服务器同步”可通过 NetBird 联机。房主从“打开服务端目录”取得 `server/TABMP-server.zip`，在云主机部署一次后，用启动器测试连接并开房。详见[中心服务器说明](relay/README.md)。
 
 1. Follow [Building from source](#building-from-source) in this checkout. Give each player a copy of
-   `dist\TABMP-0.20.2-catchup.6.zip` to extract into a fresh folder.
+   `dist\TABMP-0.20.2-catchup.7.zip` to extract into a fresh folder.
 2. Open **They Are Billions Unofficial Multiplayer Mod.exe**. The launcher defaults to Simplified Chinese.
    Switch to English in **语言 / Language** on the left. Each PC remembers its language.
    Under **Desync recovery**, choose **Memory repair** on every PC to try a short synchronized hold for unit repairs.
@@ -86,6 +86,10 @@ The host waits for all clients to verify. Repeated corrections are limited per p
 The host falls back to a full save transfer on failure or if anyone runs the
 original 0.20.2 build. This works both directly and through the optional relay.
 The host records interruptions and recovery counts in `logs\<map_time>\host\TABMP.stability.txt`.
+The host report separates sustained input waits, affected player slots and host frame gaps while playing.
+To investigate stutter, compare Direct / LAN and Central server with the same players, save and 3-tick input delay
+(100 ms). Automatic delay adjustment applies to two players only. The new helper forwards ready inputs immediately
+and works with the catchup.6 relay server.
 See the [setup and test guide in Chinese](docs/party-repair.zh-CN.md).
 
 ### Optional party relay for a private NetBird network
@@ -138,7 +142,7 @@ After a Windows build, include the bundled processes in the launcher test by set
 in a fresh PowerShell session. This uses loopback only and exercises lobby status, ping, reconnect and shutdown.
 
 ```powershell
-$env:TABMP_TEST_RELAY_DIR = (Resolve-Path '.\dist\TABMP-0.20.2-catchup.6').Path
+$env:TABMP_TEST_RELAY_DIR = (Resolve-Path '.\dist\TABMP-0.20.2-catchup.7').Path
 dotnet run --project .\tools\LauncherTests
 ```
 

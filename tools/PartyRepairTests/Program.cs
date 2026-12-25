@@ -340,17 +340,17 @@ public sealed partial class Session
 		using var temp = new TemporaryReport();
 		var stats = new PartyStability(temp.LogFile, "0.20.2-stability.1");
 		stats.Begin(500, 6, 6);
-		stats.Frame(2000, false, false); // 1.5 seconds intentionally paused
-		stats.Frame(4000, false, true);
+		stats.Frame(2000, false, 0); // 1.5 seconds intentionally paused
+		stats.Frame(4000, false, 1 << 1);
 		stats.Hold(4500, 61);
-		stats.Frame(5000, false, true); // held game cannot double-count as a network wait
+		stats.Frame(5000, false, 1 << 1); // held game cannot double-count as a network wait
 		stats.Repaired(5100, 65, 1, 1, 0);
-		stats.Frame(5100, false, false);
+		stats.Frame(5100, false, 0);
 		stats.Hold(6100, 96);
 		stats.Reload(6700, PartyReload.Desync, "missing entity");
-		stats.Frame(10100, true, false);
+		stats.Frame(10100, true, 0);
 		stats.Begin(10700, 6, 6);
-		stats.Frame(11000, false, false);
+		stats.Frame(11000, false, 0);
 		stats.Drop();
 		stats.Reload(12000, PartyReload.Joined, "private player name");
 		stats.Begin(14000, 6, 6);
@@ -385,6 +385,7 @@ public sealed partial class Session
 
 	private static void Main()
 	{
+		PartyTrafficTests();
 		MemoryGuards();
 		MemoryCase("position", 5);
 		MemoryCase("position", 8);

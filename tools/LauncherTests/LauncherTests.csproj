@@ -11,6 +11,7 @@
     <Compile Include="$(Mod)/../TABMP.Net/RelayEndpoint.cs;$(Mod)/../TABMP.Net/RelayHost.cs" />
     <Compile Include="$(Mod)/Log.cs;$(Mod)/../TABMP.Net/Secure.cs;$(Mod)/../TABMP.Net/StatusServer.cs" />
     <Compile Include="$(Mod)/../TABMP.Net/PeerListener.cs;$(Mod)/../TABMP.Net/Peer.cs;$(Mod)/../TABMP.Net/MsgType.cs" />
+    <Compile Include="$(Mod)/../TABMP.Net/PartyFrame.cs;$(Mod)/../TABMP.Net/NetCommand.cs" />
     <Compile Include="$(Launcher)/LauncherSettings.cs;$(Launcher)/LauncherText.cs" />
   </ItemGroup>
 </Project>

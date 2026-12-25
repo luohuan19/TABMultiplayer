@@ -100,8 +100,9 @@ func (r *room) writeLink() error {
 		}
 		batch := []packet{m}
 		if r.host && cacheable(m) {
-			// A short window gathers simultaneous copies from the local
-			// sockets. Large files and later copies also use the FIFO.
+			// Coalesce only messages already waiting on the local sockets.
+			// Never sleep on the path of a live tick. Later copies still
+			// use the same FIFO reference as before.
 			if len(m.data) <= 64<<10 {
 				batch = r.batch(batch)
 			}
@@ -120,8 +121,6 @@ func (r *room) writeLink() error {
 }
 
 func (r *room) batch(list []packet) []packet {
-	timer := time.NewTimer(time.Millisecond)
-	defer timer.Stop()
 	for len(list) < 128 {
 		select {
 		case m := <-r.sendQ:
@@ -129,9 +128,9 @@ func (r *room) batch(list []packet) []packet {
 			if !cacheable(m) || len(m.data) > 64<<10 {
 				return list
 			}
-		case <-timer.C:
-			return list
 		case <-r.done:
+			return list
+		default:
 			return list
 		}
 	}
@@ -315,8 +314,11 @@ func (p *peer) readLoop() {
 		}
 		return
 	}
+	// Read the prefix and payload of small inputs in one socket read when
+	// available. This is read-ahead only, not a minimum packet size.
+	in := bufio.NewReaderSize(p.conn, 8192)
 	for {
-		b, err := readFrame(p.conn, maxFrame)
+		b, err := readFrame(in, maxFrame)
 		if err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				log.Printf("Stream %d: %v", p.id, err)

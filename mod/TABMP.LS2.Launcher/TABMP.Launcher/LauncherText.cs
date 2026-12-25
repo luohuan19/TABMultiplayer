@@ -89,13 +89,13 @@ internal static class LauncherText
 		? "其他玩家通过此 TCP 端口连接。需要在路由器上转发时，只需转发这一个端口。"
 		: "The port the other players connect to - the only one to forward on your router (TCP).";
 	public static string Connection => UiText.Chinese ? "输入延迟" : "Connection";
-	public static string AutoDelay => UiText.Chinese ? "自动调整" : "Automatic input delay";
+	public static string AutoDelay => UiText.Chinese ? "默认（双人自动）" : "Default (auto for 2)";
 	public static string LanDelay => UiText.Chinese ? "局域网（100 毫秒）" : "LAN (100 ms input delay)";
 	public static string InternetDelay => UiText.Chinese ? "互联网（200 毫秒）" : "Internet (200 ms)";
 	public static string FarDelay => UiText.Chinese ? "远距离（300 毫秒）" : "Long distance (300 ms)";
 	public static string DelayHint => UiText.Chinese
-		? "指令发出后，所有电脑等待这段时间再执行。\n自动模式下，每台电脑根据连接状况以 33 毫秒为步长调整，范围为 67～400 毫秒。\n固定延迟较大时，远距离联机通常更平稳。"
-		: "How long commands wait before they run on every PC. Automatic: each PC adjusts its own, in 33 ms steps (67-400 ms), to the connection. The fixed ones: larger is smoother when the players are far apart.";
+		? "双人模式默认自动调整。3～8 人模式默认固定为 3 帧（约 100 毫秒）。\n增大延迟可以缓冲网络波动，也会让指令更晚执行。"
+		: "The default adjusts automatically with 2 players. For 3–8 players it stays at 3 ticks (about 100 ms).\nA larger delay can absorb network jitter but makes commands take effect later.";
 	public static string HostPassword => UiText.Chinese ? "房间密码（可留空）" : "Game password (optional)";
 	public static string PasswordHint => UiText.Chinese
 		? "只有输入相同密码的玩家才能加入。连接时双方会验证密码，密码本身不通过握手发送。\n留空时，知道地址的 TABMP 玩家都可以加入。"

@@ -1,11 +1,40 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"math/rand"
 	"net"
 	"testing"
 )
+
+// No sockets or simulated network latency. The next input is submitted only
+// after the previous one is visible to the other end of the host link.
+func BenchmarkHostInput(b *testing.B) {
+	local, cloud := net.Pipe()
+	r := newRoom(local, "local game")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = r.writeLink()
+	}()
+	defer func() {
+		r.close()
+		cloud.Close()
+		<-done
+	}()
+	rd := bufio.NewReader(cloud)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		data := emptyCommit(0, uint64(i))
+		r.send(single(frame, 1, data))
+		got, err := readPacket(rd, false)
+		if err != nil || got.kind != frame || !bytes.Equal(got.data, data) {
+			b.Fatalf("host input %d: %v", i, err)
+		}
+	}
+}
 
 func TestBroadcastPreservesEachStream(t *testing.T) {
 	var enc, dec cache

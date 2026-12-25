@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using TABMP.Net;
 using TABMP.Sim;
 
 namespace TABMP.MP;
@@ -58,6 +59,16 @@ public sealed partial class Session
 			if (!_sampleWarning) Log.Warn("Unit sample unavailable: " + (e.InnerException ?? e).Message);
 			_sampleWarning = true;
 		}
+	}
+
+	private void SendChecksumWithProbe(long tick, ulong hash)
+	{
+		_peer?.Send(MsgType.Checksum, w =>
+		{
+			w.Write(tick);
+			w.Write(hash);
+			WriteProbe(w, tick);
+		});
 	}
 
 	private void WriteProbe(BinaryWriter w, long tick)

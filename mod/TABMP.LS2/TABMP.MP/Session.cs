@@ -135,9 +135,6 @@ public sealed partial class Session
 
 	private readonly Dictionary<long, ulong> _theirHashes = new Dictionary<long, ulong>();
 
-	/// <summary>This game's checksum buckets for the last 60 ticks (to see what part of the state differs first).</summary>
-	private readonly Dictionary<long, ulong[]> _myBuckets = new Dictionary<long, ulong[]>();
-
 	/// <summary>The first tick whose checksums differed, or -1 while in sync.</summary>
 	public long CoopFirstDesync = -1L;
 
@@ -1023,7 +1020,7 @@ public sealed partial class Session
 			{
 				try
 				{
-					CoopHandle(type, new BinaryReader(new MemoryStream(data)));
+					CoopHandle(type, data);
 				}
 				catch (Exception e)
 				{
@@ -1284,8 +1281,10 @@ public sealed partial class Session
 	}
 
 	/// <summary>Handles one co-op message (2-player game, both sides; the party code handles 3+ player messages).</summary>
-	private void CoopHandle(MsgType type, BinaryReader r)
+	private void CoopHandle(MsgType type, byte[] payload)
 	{
+		if (type == MsgType.InputN) { ReceivePartyInput(payload); return; }
+		var r = new BinaryReader(new MemoryStream(payload));
 		switch (type)
 		{
 		// Host: the client's protocol, TABMP version, engine MD5 and name; it is refused if any differs.
@@ -1486,20 +1485,6 @@ public sealed partial class Session
 		case MsgType.CatchUp:
 			OnRecovery(r);
 			break;
-		case MsgType.InputN:
-		{
-			int player3 = r.ReadByte();
-			long tick2 = r.ReadInt64();
-			List<NetCommand> cmds2 = NetCommand.ReadList(r);
-			var live = LiveParty;
-			if (live != null && live.IsIn(player3) && tick2 > live.Committed(player3) + 1)
-			{
-				_journal?.Invalidate();
-				if (CatchingUp) { FailClientRecovery("input gap"); break; }
-			}
-			live?.ReceiveFrom(player3, tick2, cmds2);
-			break;
-		}
 		case MsgType.Roster:
 		{
 			int num11 = r.ReadInt32();
@@ -1903,7 +1888,6 @@ public sealed partial class Session
 	{
 		_myHashes.Clear();
 		_theirHashes.Clear();
-		_myBuckets.Clear();
 		CoopFirstDesync = -1L;
 		_compareFrom = 0L;
 		RepairReset();
@@ -1929,25 +1913,7 @@ public sealed partial class Session
 	{
 		if (Party)
 		{
-			int me = Me;
-			if (HostMode)
-			{
-				PartyBroadcast(MsgType.InputN, delegate(BinaryWriter w)
-				{
-					w.Write((byte)me);
-					w.Write(tick);
-					NetCommand.WriteList(w, cmds);
-				});
-			}
-			else
-			{
-				_peer?.Send(MsgType.InputN, delegate(BinaryWriter w)
-				{
-					w.Write((byte)me);
-					w.Write(tick);
-					NetCommand.WriteList(w, cmds);
-				});
-			}
+			SendPartyInput(tick, cmds);
 		}
 		else
 		{
@@ -2073,21 +2039,13 @@ public sealed partial class Session
 	}
 
 	/// <summary>A tick's checksum here: keeps it, sends it to the other player(s) and compares. Old ticks are dropped.</summary>
-	private void CoopChecksum(long tick, ulong hash, ulong[] buckets)
+	private void CoopChecksum(long tick, ulong hash)
 	{
 		_myHashes[tick] = hash;
 		SampleUnits(tick);
-		if (CoopFirstDesync < 0)
-		{
-			_myBuckets[tick] = buckets;
-		}
 		if (Party && HostMode)
 		{
-			PartyBroadcast(MsgType.Checksum, delegate(BinaryWriter w)
-			{
-				w.Write(tick);
-				w.Write(hash);
-			});
+			BroadcastTick(PartyFrame.Checksum(tick, hash));
 			foreach (PartyPeer item in _pp)
 			{
 				PartyCompare(item, tick);
@@ -2095,12 +2053,8 @@ public sealed partial class Session
 		}
 		else
 		{
-			_peer?.Send(MsgType.Checksum, delegate(BinaryWriter w)
-			{
-				w.Write(tick);
-				w.Write(hash);
-				WriteProbe(w, tick);
-			});
+			if (!_memoryArmed) _peer?.SendFrame(PartyFrame.Checksum(tick, hash));
+			else SendChecksumWithProbe(tick, hash);
 			CoopCompare(tick);
 		}
 		if (tick % 300 == 0L)
@@ -2113,10 +2067,6 @@ public sealed partial class Session
 					dictionary.Remove(item2);
 				}
 			}
-		}
-		foreach (long item3 in _myBuckets.Keys.Where((long k) => k < tick - 60).ToList())
-		{
-			_myBuckets.Remove(item3);
 		}
 	}
 
@@ -3018,12 +2968,7 @@ public sealed partial class Session
 		{
 			return;
 		}
-		if (_partyStats != null)
-		{
-			bool paused = DXGame.Current == null || DXGame.Current.Paused;
-			bool waiting = Driver.Stalled && Lock is LockstepN ls && ls.WaitingForPartner(ls.NextTick);
-			_partyStats.Frame(Now, paused, waiting);
-		}
+		if (_partyStats?.Reloading == true) _partyStats.Frame(Now, true, 0);
 		Peer result;
 		while (_pl.Accepted.TryDequeue(out result))
 		{
@@ -3041,7 +2986,7 @@ public sealed partial class Session
 			{
 				try
 				{
-					PartyHandle(item, type, new BinaryReader(new MemoryStream(data)));
+					PartyHandle(item, type, data);
 				}
 				catch (Exception e)
 				{
@@ -3108,7 +3053,7 @@ public sealed partial class Session
 		{
 			SetLocalPaused(paused: true);
 		}
-		List<PartyPeer> list = _pp.Where((PartyPeer p) => p.Welcomed && p.P.Connected).ToList();
+		var list = _coopWait > 0 ? _pp.Where(p => p.Welcomed && p.P.Connected).ToList() : null;
 		if (_coopWait == 1)
 		{
 			int num = Cfg.Players - 1;
@@ -3153,8 +3098,9 @@ public sealed partial class Session
 		{
 			return;
 		}
-		foreach (PartyPeer item4 in InGame)
+		foreach (PartyPeer item4 in _pp)
 		{
+			if (!item4.InGame || !item4.P.Connected) continue;
 			if (Now - item4.LastPing > 2000.0)
 			{
 				item4.LastPing = Now;
@@ -3175,10 +3121,12 @@ public sealed partial class Session
 	/// Handles one message from a player in a 3+ player game. The host relays what the others need (inputs, pauses,
 	/// ghosts, pings, votes) since the players are only connected to the host.
 	/// </summary>
-	private void PartyHandle(PartyPeer pp, MsgType type, BinaryReader r)
+	private void PartyHandle(PartyPeer pp, MsgType type, byte[] payload)
 	{
+		if (type == MsgType.InputN) { RelayPartyInput(pp, payload); return; }
+		var r = new BinaryReader(new MemoryStream(payload));
 		if (type == MsgType.CatchUp) { OnRecovery(r, pp); return; }
-		if (pp == _recovering && type != MsgType.InputN && type != MsgType.Ping &&
+		if (pp == _recovering && type != MsgType.Ping &&
 			type != MsgType.Pong && type != MsgType.Bye && type != MsgType.GameLog) return;
 		if (State == SessionState.Running && !pp.InGame && pp.Welcomed &&
 			type != MsgType.Ping && type != MsgType.Pong && type != MsgType.Bye && type != MsgType.GameLog) return;
@@ -3258,24 +3206,6 @@ public sealed partial class Session
 			pp.Loaded = true;
 			Log.Info("Co-op: " + pp.Label + " has loaded the start state");
 			break;
-		case MsgType.InputN:
-		{
-			r.ReadByte();
-			long tick = r.ReadInt64();
-			List<NetCommand> cmds = NetCommand.ReadList(r);
-			if (pp.InGame && AdmitRecoveryInput(pp, tick))
-			{
-				(Lock as LockstepN)?.ReceiveFrom(pp.Slot, tick, cmds);
-				int slot2 = pp.Slot;
-				PartyBroadcast(MsgType.InputN, delegate(BinaryWriter w)
-				{
-					w.Write((byte)slot2);
-					w.Write(tick);
-					NetCommand.WriteList(w, cmds);
-				}, pp);
-			}
-			break;
-		}
 		case MsgType.PauseState:
 		{
 			bool paused = r.ReadBoolean();
@@ -5408,7 +5338,7 @@ public sealed partial class Session
 		}
 		if (Coop)
 		{
-			CoopChecksum(tick, hash, buckets);
+			CoopChecksum(tick, hash);
 		}
 		if (Coop)
 		{

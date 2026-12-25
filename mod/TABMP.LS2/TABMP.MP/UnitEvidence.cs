@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq.Expressions;
 using System.Reflection;
 using DXVision;
 using TABMP.Game;
@@ -23,26 +24,44 @@ internal sealed class UnitEvidence
 	{
 		internal static readonly Type Life = G.T("ZX.Components.CLife");
 		internal static readonly Type Commandable = G.T("ZX.Components.CCommandable");
-		internal static readonly FieldInfo[] Damage = {
-			G.F("ZX.Components.CLife::int_0"), G.F("ZX.Components.CLife::int_1"),
-			G.F("ZX.Components.CLife::int_2"), G.F("ZX.Components.CLife::int_3")
+		// A living entity contributes four ints. Avoid reflection and boxing on every sample.
+		private static Func<object, int> LifeField(string name)
+		{
+			var field = G.F("ZX.Components.CLife::" + name);
+			try
+			{
+				var obj = Expression.Parameter(typeof(object));
+				var read = Expression.Field(Expression.Convert(obj, field.DeclaringType), field);
+				return Expression.Lambda<Func<object, int>>(read, obj).Compile();
+			}
+			catch (Exception) { return obj => (int)field.GetValue(obj); }
+		}
+
+		internal static readonly Func<object, int>[] Damage = {
+			LifeField("int_0"), LifeField("int_1"), LifeField("int_2"), LifeField("int_3")
 		};
 		internal static readonly FieldInfo Order = G.F("ZX.Components.CCommandable::zxcommand_0");
 		internal static readonly FieldInfo Target = G.F("ZX.Components.CCommandable::zxcommandTarget_0");
 		internal static readonly PropertyInfo Orders = G.P("ZX.Components.CCommandable", "OrdersQueued");
 	}
 
-	private static ulong AddObject(ulong h, object value)
+	// Reuse one writer within this scan only. Hash exactly the bytes DeepState.Bytes
+	// would have returned, never spare capacity or stale bytes from a longer value.
+	private static ulong AddObject(ulong h, object value, BinaryWriter writer)
 	{
 		if (value == null) return Mix(h, 0);
-		// Same identity encoding as StateSync (commands by ID, entity refs by ID).
-		var bytes = DeepState.Bytes(value);
-		h = Mix(h, (ulong)bytes.Length);
-		foreach (byte b in bytes) h = Mix(h, b);
+		var stream = (MemoryStream)writer.BaseStream;
+		stream.SetLength(0);
+		DeepState.Write(writer, value);
+		writer.Flush();
+		int length = (int)stream.Length;
+		var bytes = stream.GetBuffer();
+		h = Mix(h, (ulong)length);
+		for (int i = 0; i < length; i++) h = Mix(h, bytes[i]);
 		return h;
 	}
 
-	private static ulong Signature(Checksum.Row row)
+	private static ulong Signature(Checksum.Row row, BinaryWriter writer)
 	{
 		var entity = DXGame.Current.GetEntityByID(row.Id);
 		if (entity == null || entity.Disposed || entity.ID != row.Id)
@@ -56,19 +75,19 @@ internal sealed class UnitEvidence
 			if (Members.Life.IsInstanceOfType(component))
 			{
 				h = Mix(h, 1);
-				foreach (var f in Members.Damage) h = Mix(h, unchecked((uint)(int)f.GetValue(component)));
+				foreach (var f in Members.Damage) h = Mix(h, unchecked((uint)f(component)));
 			}
 			else if (Members.Commandable.IsInstanceOfType(component))
 			{
 				h = Mix(h, 2);
-				h = AddObject(h, Members.Order.GetValue(component));
-				h = AddObject(h, Members.Target.GetValue(component));
+				h = AddObject(h, Members.Order.GetValue(component), writer);
+				h = AddObject(h, Members.Target.GetValue(component), writer);
 				if (Members.Orders.GetValue(component) is IList orders)
 				{
 					lock (orders)
 					{
 						h = Mix(h, (ulong)orders.Count);
-						if (orders.Count != 0) h = AddObject(h, orders);
+						if (orders.Count != 0) h = AddObject(h, orders, writer);
 					}
 				}
 				else h = Mix(h, 0);
@@ -83,11 +102,12 @@ internal sealed class UnitEvidence
 	// Rotate over the checksum's already ordered rows. No all-unit reflection scan on live ticks.
 	internal static ulong Sample(Checksum.Snapshot snapshot, long tick)
 	{
+		using var writer = new BinaryWriter(new MemoryStream());
 		ulong h = Offset;
 		for (int i = (int)(tick % Stripes); i < snapshot.Count; i += Stripes)
 		{
 			var row = snapshot.Buf[i];
-			h = AddRow(h, row, Signature(row));
+			h = AddRow(h, row, Signature(row, writer));
 		}
 		return h;
 	}
@@ -100,12 +120,13 @@ internal sealed class UnitEvidence
 	{
 		if (snapshot.Count > Limit) throw new InvalidDataException("too many units for short repair");
 		_rows = new (ulong, int, ulong)[snapshot.Count];
+		using var writer = new BinaryWriter(new MemoryStream());
 		ulong h = Offset;
 		for (int i = 0; i < snapshot.Count; i++)
 		{
 			var row = snapshot.Buf[i];
 			if (i > 0 && row.Id <= _rows[i - 1].id) throw new InvalidDataException("unit IDs not ordered");
-			ulong signature = Signature(row);
+			ulong signature = Signature(row, writer);
 			_rows[i] = (row.Id, row.Type, signature);
 			h = AddRow(h, row, signature);
 		}

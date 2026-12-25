@@ -20,6 +20,13 @@ internal sealed class PartyStability
 	private Phase _phase;
 	private double _last;
 	private int _players, _delay;
+	private int _missingMask;
+	private double _currentWait;
+	private readonly double[] _missingMs = new double[LockstepN.MaxPlayers];
+	internal int LongWaits { get; private set; }
+	internal double LongestWaitMs { get; private set; }
+	internal int LongFrameGaps { get; private set; }
+	internal double LongestFrameGapMs { get; private set; }
 	private double _nextReport;
 	private string _latest = "等待开局";
 	private bool _writeFailed;
@@ -57,7 +64,17 @@ internal sealed class PartyStability
 
 	private void Change(double now, Phase next)
 	{
-		_elapsed[(int)_phase] += Math.Max(0, now - _last);
+		double elapsed = Math.Max(0, now - _last);
+		_elapsed[(int)_phase] += elapsed;
+		if (_phase == Phase.Waiting)
+		{
+			if (_currentWait < 50 && _currentWait + elapsed >= 50) LongWaits++;
+			_currentWait += elapsed;
+			LongestWaitMs = Math.Max(LongestWaitMs, _currentWait);
+			for (int i = 1; i < _missingMs.Length; i++)
+				if ((_missingMask & (1 << i)) != 0) _missingMs[i] += elapsed;
+		}
+		if (next != Phase.Waiting) _currentWait = 0;
 		_last = now;
 		_phase = next;
 	}
@@ -72,13 +89,21 @@ internal sealed class PartyStability
 		Write();
 	}
 
-	internal void Frame(double now, bool paused, bool waiting)
+	internal void Frame(double now, bool paused, int missingMask)
 	{
 		if (_phase == Phase.Ended) return;
 		// A repair followed by a reload must never also count as a wait for player input.
 		Phase next = _phase == Phase.Repair || Reloading ? _phase :
-			paused ? Phase.Paused : waiting ? Phase.Waiting : Phase.Playing;
+			paused ? Phase.Paused : missingMask != 0 ? Phase.Waiting : Phase.Playing;
+		// Sample consecutive normal game frames separately from missing input.
+		// A gap can include rendering or scheduling time, not just simulation.
+		if (_phase == Phase.Playing && next == Phase.Playing)
+		{
+			if (now - _last >= 50) LongFrameGaps++;
+			LongestFrameGapMs = Math.Max(LongestFrameGapMs, now - _last);
+		}
 		Change(now, next);
+		_missingMask = missingMask;
 		if (now >= _nextReport) Write();
 	}
 
@@ -160,6 +185,10 @@ internal sealed class PartyStability
 	internal string Report()
 	{
 		string Seconds(double ms) => (ms / 1000).ToString("0.00", CultureInfo.InvariantCulture);
+		var missing = new StringBuilder();
+		for (int i = 1; i < _missingMs.Length; i++)
+			if (_missingMs[i] > 0) missing.Append($" P{i + 1} {Seconds(_missingMs[i])} 秒");
+		if (missing.Length == 0) missing.Append(" 无");
 		string rate = PlayingMs > 0 ? (DesyncReloads * 3600000.0 / PlayingMs).ToString("0.00", CultureInfo.InvariantCulture) : "暂无数据";
 		int attempts = Recovered - Transient + Rejoined + DesyncReloads;
 		string success = attempts == 0 ? "暂无数据" :
@@ -168,6 +197,9 @@ internal sealed class PartyStability
 		{
 			$"TABMP {_build}    房主联机统计    最近开局 {_players} 人    输入延迟 {_delay} 帧",
 			$"有效游戏 {Seconds(PlayingMs)} 秒    等待玩家 {Seconds(WaitingMs)} 秒    玩家离开 {Drops} 次",
+			$"连续等待输入 ≥50 毫秒 {LongWaits} 次    最长 {LongestWaitMs:0} 毫秒",
+			$"缺少输入的席位（可重叠）   {missing}",
+			$"未等输入时房主画面帧间隔 ≥50 毫秒 {LongFrameGaps} 次    最长 {LongestFrameGapMs:0} 毫秒",
 			$"修复等待 {Seconds(RepairMs)} 秒    整档重载 {Seconds(ReloadMs)} 秒    合计中断 {Seconds(InterruptedMs)} 秒",
 			$"失步重载 {DesyncReloads} 次    加入或重连重载 {JoinReloads} 次    手动重载 {ManualReloads} 次",
 			$"每小时失步重载 {rate}    免读档修复率 {success}",
@@ -179,6 +211,7 @@ internal sealed class PartyStability
 			$"最近事件    {_latest}",
 			"",
 			"同一地图跨读档累计。等待、修复、重载互不重复，主动暂停不计入有效游戏时间。",
+			"按房主每帧采样。缺少输入可能来自网络或队友电脑。画面帧间隔包含模拟、绘制和系统调度时间。",
 			"免读档修复率统计常规纠正和免读档回归占比。单机读档回归与失步全员重载计入分母。排除常规自行恢复、加入和手动重载。",
 			"本表只统计房主观察到的等待。当前文件会定期更新，逐次记录见同目录 TABMP 日志。"
 		});

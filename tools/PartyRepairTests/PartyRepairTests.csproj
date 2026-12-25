@@ -10,6 +10,7 @@
     <Compile Include="$(Mod)/TABMP.MP/Repair.cs;$(Mod)/TABMP.MP/PartyRepair.cs;$(Mod)/TABMP.MP/SessionState.cs" />
     <Compile Include="$(Mod)/TABMP.Net/NetCommand.cs;$(Mod)/TABMP.Net/MsgType.cs" />
     <Compile Include="$(Mod)/TABMP.MP/PartyStability.cs" />
+    <Compile Include="$(Mod)/TABMP.MP/PartyTraffic.cs;$(Mod)/TABMP.Net/PartyFrame.cs" />
     <Compile Include="$(Mod)/TABMP.MP/CatchUp.cs;$(Mod)/TABMP.MP/BackgroundCatchUp.cs;$(Mod)/TABMP.MP/BackgroundClient.cs;$(Mod)/TABMP.MP/QuickRepair.cs;$(Mod)/TABMP.MP/MemoryRepair.cs;$(Mod)/TABMP.MP/UnitEvidence.cs;$(Mod)/TABMP.MP/HostResync.cs;$(Mod)/TABMP.MP/RollingCheckpoint.cs;$(Mod)/TABMP.MP/RollingClient.cs;$(Mod)/TABMP.Sim/CheckpointClock.cs;$(Mod)/TABMP.Sim/CheckpointPaths.cs" />
   </ItemGroup>
 </Project>

@@ -29,6 +29,8 @@ public static class Overlay
 
 	private static int _frame;
 
+	private static double _nextInfo;
+
 	private static float _infoW;
 
 	private static float _noticeW;
@@ -207,7 +209,14 @@ public static class Overlay
 			{
 				Create();
 			}
-			Put(g, _info, ref _lastInfo, BuildText(), _infoW, 8f * _scale, 6f * _scale, Shown);
+			// Creating the text image can be expensive on high-refresh displays.
+			// Keep notices and the player list responsive when the info line is hidden.
+			bool show = Shown;
+			if (!show || string.IsNullOrEmpty(_lastInfo) || Driver.WallMs >= _nextInfo)
+			{
+				Put(g, _info, ref _lastInfo, show ? BuildText() : "", _infoW, 8f * _scale, 6f * _scale, show);
+				_nextInfo = Driver.WallMs + 250;
+			}
 			Put(g, _notice, ref _lastNotice, NoticeText(), _noticeW, ((float)DXScene.ScreenArea.Width - _noticeW) / 2f, 4f * _scale, visible: true);
 			Session instance = Session.Instance;
 			string text = ((_listShown && instance != null && instance.Coop) ? instance.PlayerListText() : "");
