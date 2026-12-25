@@ -510,7 +510,9 @@ public static class StateSync
 	}
 
 	/// <summary>Captures the shared units' state (only those in <paramref name="only"/> if given). The game logic must be stopped.</summary>
-	public static byte[] Capture(ICollection<ulong> only)
+	public static byte[] Capture(ICollection<ulong> only) => Capture(only, null);
+
+	internal static byte[] Capture(ICollection<ulong> only, Func<bool> expired)
 	{
 		using MemoryStream memoryStream = new MemoryStream();
 		using (GZipStream output = new GZipStream(memoryStream, CompressionLevel.Fastest, leaveOpen: true))
@@ -527,6 +529,7 @@ public static class StateSync
 			var parts = new (byte[] head, byte[] deep)[list.Count];
 			Action<int> one = delegate(int k)
 			{
+				if (expired != null && expired()) throw new TimeoutException("memory snapshot capture timed out");
 				DXEntity item = list[k];
 				DeepState.Owner = item;
 				List<(object, FieldInfo, string)> list2 = Fields(item);
@@ -595,6 +598,7 @@ public static class StateSync
 			}
 			for (int k = 0; k < list.Count; k++)
 			{
+				if (expired != null && expired()) throw new TimeoutException("memory snapshot compression timed out");
 				binaryWriter.Write(parts[k].head);
 				WriteBody(binaryWriter, list[k]);
 				binaryWriter.Write(parts[k].deep);

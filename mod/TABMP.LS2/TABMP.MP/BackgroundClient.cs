@@ -90,6 +90,10 @@ public sealed partial class Session
 
 	private void LoadForRecovery(LockstepN ls, long difference)
 	{
+		// In memory-first mode a failed quick attempt already has a suspended
+		// source. Do not change the roster again or start an unbounded local replay.
+		if (_memoryArmed)
+			throw new InvalidDataException("quick check failed in memory mode: " + (_quick?.Failure ?? "busy boundary"));
 		if (_quick != null)
 		{
 			Log.Info($"Quick repair skipped at {_quick.At}: {_quick.Failure ?? "busy boundary"}");

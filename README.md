@@ -1,10 +1,10 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
-**0.20.2-catchup.3** · [免读档快修与后台追帧](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
+**0.20.2-catchup.4** · [优先内存修复](docs/memory-repair.zh-CN.md) · [后台追帧](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
 
 This experimental branch of [Tanaille/TABMultiplayer](https://github.com/Tanaille/TABMultiplayer)
-can correct a shared colony's public numbers on a single out-of-sync PC without reloading the map.
-If verification fails, that PC can load a local save and replay while the other players keep playing.
+offers a choice between a short synchronized repair and single-client background replay.
+In memory mode the host sends unit corrections to affected clients, with one snapshot retry before a full resync.
 The prototype has passed simulations and still needs testing in the game. Use a copy of your save.
 Build it once on Windows and share the same zip with the group.
 The optional relay builds separately on Linux.
@@ -27,8 +27,7 @@ This mod adds co-op multiplayer functionality to They Are Billions.
   3 to 8 players is an experimental mode.
 - **Hosting and joining:** generate an invite link to share, auto UPnP port forwarding, a firewall check, and hosting or joining
   from the launcher or the game's own main menu.
-- **Staying in sync:** if the games ever drift apart, the host repairs the difference in place within a few seconds.
-  If that fails, it saves the game state and sends it to the others again.
+- **Staying in sync.** The host attempts to repair a difference and can send its current save to everyone if recovery fails.
 - **Seeing your partner:** their order markers, building placements ("ghosts") and map pings in their colour.
 - **Larger maps:** up to twice the normal map's area, with options for how many zombies they get and of which
   types (see [docs/map-size-and-zombies.md](docs/map-size-and-zombies.md)).
@@ -38,10 +37,10 @@ This mod adds co-op multiplayer functionality to They Are Billions.
 ## Installing and playing
 
 1. Follow [Building from source](#building-from-source) in this checkout. Give each player a copy of
-   `dist\TABMP-0.20.2-catchup.3.zip` to extract into a fresh folder.
-2. Run **Start-Rolling-Checkpoints.cmd** on every PC for in-memory repair and local saves during existing pauses.
-   **Start-Background-Catchup.cmd** also tries in-memory repair, then replays from the shared start if needed.
-   For ordinary party repair,
+   `dist\TABMP-0.20.2-catchup.4.zip` to extract into a fresh folder.
+2. Run **Start-Memory-Repair.cmd** on every PC to try unit repair with a common hold and no local save replay.
+   To try individual replay instead, use **Start-Rolling-Checkpoints.cmd** for saves during existing pauses or
+   **Start-Background-Catchup.cmd** for replay from the shared start. For ordinary party repair,
    start **They Are Billions Unofficial Multiplayer Mod.exe** directly. The first time it launches, it finds the game by itself or, failing that, lets
    you specify where it is installed.
 3. **Host:** pick Host, configure the map settings in **Game setup**, then copy the invite link and send it to the other player(s). Start a game.
@@ -56,10 +55,18 @@ forwarding. Consult your router/firewall manual for help configuring port forwar
 
 `README-TABMP.txt` in the release has the version history, and `COMMAND-LINE.txt` lists the command-line options.
 
+### Memory repair
+
+For 3–8 players on matching game builds sharing one colony, keep repair, per-tick checksums and automatic resync
+enabled. A single numbers-only discrepancy can be corrected while others play. For unit drift the host stops
+everyone at the same tick, checks compact unit summaries, sends targeted state and verifies every client.
+The host budgets five seconds for this process, including a possible snapshot retry. A blocking engine call
+or full resync can take longer. See the [Windows test and timing guide](docs/memory-repair.zh-CN.md).
+
 ### Background catch-up
 
 Use a shared colony, 3–8 players, matching game builds, per-tick checksums, repair and automatic resync.
-If exactly one client's checksum differs, that client reloads its most recent confirmed checkpoint or
+If exactly one client's checksum differs and quick repair fails, that client reloads its most recent confirmed checkpoint or
 the shared start and replays buffered orders while the host and other clients keep playing. It must
 replay faster than the live game and match eight consecutive host checksums near the current tick.
 If recovery fails, the host automatically resyncs everyone from the current host save. A disconnected

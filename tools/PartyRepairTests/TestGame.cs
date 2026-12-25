@@ -55,6 +55,11 @@ namespace TABMP.Sim
 		public static World Active;
 		internal static string SaveFolder;
 		public readonly Colony Colony = new();
+		public readonly Life Life = new();
+		public readonly Commandable Orders = new();
+		public int UnitType = 99;
+		public ulong Grid;
+		public bool Extended, IgnoreOrders, Oversized;
 		public ulong Position = 42;
 		public ulong OtherState;
 		public bool Missing, IgnorePatch;
@@ -86,7 +91,7 @@ namespace TABMP.Sim
 				Globals = new long[] { SimContext.NextId, w.Colony.Lumber, w.Colony.Doubled },
 				EntityHash = w.Position + (w.Missing ? 123UL : 0),
 				Hash = w.Position + ((ulong)(w.Colony.Wood - 100) << 32) + w.OtherState + (w.Missing ? 123UL : 0),
-				Rows = new[] { new Row { Id = w.Missing ? 3UL : 1UL, Type = 99, X = BitConverter.SingleToUInt32Bits(w.Position), Y = 0 } }
+				Rows = new[] { new Row { Id = w.Missing ? 3UL : 1UL, Type = w.UnitType, X = BitConverter.SingleToUInt32Bits(w.Position), Y = 0 } }
 			};
 		}
 	}
@@ -100,23 +105,65 @@ namespace TABMP.Sim
 		internal static byte[] Pack(Dictionary<ulong,string> dump) => System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(dump);
 		internal static Dictionary<ulong,string> Unpack(byte[] data) => System.Text.Json.JsonSerializer.Deserialize<Dictionary<ulong,string>>(data);
 	}
+	internal static class DeepState
+	{
+		public static byte[] Bytes(object value) => System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(value);
+	}
 	internal static class StateSync
 	{
 		internal static bool IsPlain(Type type) => type == typeof(System.Drawing.Point);
+		private static byte[] Unit(bool full)
+		{
+			var w = World.Active;
+			using var b = new MemoryStream();
+			using var writer = new BinaryWriter(b);
+			writer.Write(w.Position);
+			writer.Write(w.Life.int_0);
+			writer.Write(w.Orders.zxcommand_0);
+			writer.Write(w.Orders.zxcommandTarget_0);
+			writer.Write(w.Orders.OrdersQueued.Count);
+			foreach (var order in w.Orders.OrdersQueued) writer.Write(order);
+			if (full) writer.Write(w.OtherState);
+			return b.ToArray();
+		}
 		internal static byte[] Capture()
 		{
 			World.Active.SnapshotCaptures++;
+			if (World.Active.Oversized) return new byte[13 * 1024 * 1024];
+			if (World.Active.Extended) return Unit(true);
 			return BitConverter.GetBytes(World.Active.Position)
 				.Concat(BitConverter.GetBytes(World.Active.OtherState)).ToArray();
 		}
-		internal static byte[] Capture(HashSet<ulong> ids)
+		internal static byte[] Capture(HashSet<ulong> ids, Func<bool> expired = null)
 		{
+			if (expired?.Invoke() == true) throw new TimeoutException();
+			if (ids == null) return Capture();
 			if (ids.Count == 0) return Array.Empty<byte>();
 			if (!ids.SetEquals(new ulong[] { 1 })) throw new Exception("Patch includes unchanged units");
-			return BitConverter.GetBytes(World.Active.Position);
+			return World.Active.Extended ? Unit(false) : BitConverter.GetBytes(World.Active.Position);
 		}
 		internal static string Apply(byte[] data, bool complete, out int missing, out int extra)
 		{
+			if (World.Active.Extended)
+			{
+				var w = World.Active;
+				missing = 0;
+				extra = complete && w.ExtraOnSnapshot ? 1 : 0;
+				w.Applied++;
+				if (complete) w.SnapshotApplies++;
+				if (data.Length == 0 || w.IgnorePatch) return "unchanged";
+				using var r = new BinaryReader(new MemoryStream(data));
+				w.Position = r.ReadUInt64();
+				w.Life.int_0 = r.ReadInt32();
+				int command = r.ReadInt32();
+				if (!w.IgnoreOrders || complete) w.Orders.zxcommand_0 = command;
+				w.Orders.zxcommandTarget_0 = r.ReadInt32();
+				w.Orders.OrdersQueued.Clear();
+				int size = r.ReadInt32();
+				for (int i = 0; i < size; i++) w.Orders.OrdersQueued.Add(r.ReadInt32());
+				if (complete) w.OtherState = r.ReadUInt64();
+				return "applied";
+			}
 			if (complete)
 			{
 				if (data.Length != 16) throw new Exception("Incomplete snapshot");
@@ -132,8 +179,14 @@ namespace TABMP.Sim
 	}
 	internal static class GridSync
 	{
-		public static byte[] Capture() => Array.Empty<byte>();
-		public static string CompareAndApply(byte[] grid, bool apply) => "same";
+		public static ulong Hash() => World.Active.Grid;
+		public static ulong ResourceHash() => 0;
+		public static byte[] Capture() => BitConverter.GetBytes(World.Active.Grid);
+		public static string CompareAndApply(byte[] grid, bool apply)
+		{
+			if (apply && grid.Length == 8) World.Active.Grid = BitConverter.ToUInt64(grid);
+			return "same";
+		}
 	}
 	public static partial class Paths
 	{
@@ -197,17 +250,27 @@ namespace DXVision
 		public int IAIterationInt;
 		public bool Paused { get; set; }
 		public static DXGame Current { get; } = new();
-		public DXEntity GetEntityByID(ulong id) => new();
+		public DXEntity GetEntityByID(ulong id) => new() { ID = id };
 	}
 	internal class DXPhysicBody
 	{
 		public IntPtr Handle => IntPtr.Zero;
 		public void TeleportTo(System.Drawing.PointF p) {}
 	}
+	internal class Life
+	{
+		public int int_0 = 100, int_1, int_2, int_3;
+	}
+	internal class Commandable
+	{
+		public int zxcommand_0 = 2, zxcommandTarget_0 = 3;
+		public List<int> OrdersQueued { get; } = new() { 5 };
+	}
 	internal class DXEntity
 	{
 		public bool Disposed => false;
-		public ulong ID => 0;
+		public ulong ID;
+		public List<object> Components => new() { TABMP.Sim.World.Active.Life, TABMP.Sim.World.Active.Orders };
 		public DXBodyType PhysicalType => 0;
 		public DXPhysicBody Body => null;
 		public System.Drawing.PointF Position
@@ -230,7 +293,11 @@ namespace TABMP.Game
 	}
 	internal static class G
 	{
-		public static FieldInfo F(string key) => null;
+		public static Type T(string name) => name switch {
+			"ZX.Components.CLife" => typeof(Life), "ZX.Components.CCommandable" => typeof(Commandable), _ => null
+		};
+		public static PropertyInfo P(string name, string prop) => T(name).GetProperty(prop);
+		public static FieldInfo F(string key) => T(key.Split("::")[0])?.GetField(key.Split("::")[1]);
 		public static MethodInfo M(string key) => key == "Class39::method_25" ? typeof(G).GetMethod(nameof(Save)) : null;
 		public static void Save(string name, object callback, bool window, bool sync)
 		{
@@ -285,7 +352,8 @@ namespace TABMP.MP
 			public int Slot;
 			public string Label => Slot.ToString();
 			public bool Welcomed = true, InGame = true, CanRepairParty = true, CanRepairLevel = true;
-			public bool CanCatchUp = true, CanQuickRepair;
+			public bool CanCatchUp = true, CanQuickRepair, CanMemoryRepair;
+			public ProbeHistory Probes;
 			public Dictionary<long, ulong> Hashes = new();
 			public long Compared, FirstDesync = -1;
 		}
@@ -293,8 +361,8 @@ namespace TABMP.MP
 		private readonly List<PartyPeer> _pp = new();
 		private IEnumerable<PartyPeer> InGame => _pp.Where(p => p.InGame && p.P.Connected);
 		private readonly Peer _peer = new();
-		private (bool Repair, bool AutoResync, bool RepairNeighbours, bool BackgroundCatchUp, int ChecksumInterval, bool RollingCheckpoints, bool TestCheckpoint, bool NoQuickRepair)
-			Cfg = (true, true, false, false, 1, false, false, false);
+		private (bool Repair, bool AutoResync, bool RepairNeighbours, bool BackgroundCatchUp, int ChecksumInterval, bool RollingCheckpoints, bool TestCheckpoint, bool NoQuickRepair, bool MemoryRepair, bool TestMemoryRetry)
+			Cfg = (true, true, false, false, 1, false, false, false, false, false);
 		private static string SaveDir() => Sim.World.SaveFolder;
 		private ulong _cSeed = 17;
 		private int _cDelay, _loadRetries, Me, _loads;

@@ -261,10 +261,10 @@ public sealed class Config
 	public int TestWoodTick = -1;
 
 	/// <summary>Experimental shared-colony replay. Opt in on every player.</summary>
-	public bool BackgroundCatchUp, NoQuickRepair;
+	public bool BackgroundCatchUp, NoQuickRepair, MemoryRepair;
 
 	/// <summary>Experimental local saves during existing pauses. The test pause is bot-only.</summary>
-	public bool RollingCheckpoints, TestCheckpoint;
+	public bool RollingCheckpoints, TestCheckpoint, TestMemoryRetry;
 
 	/// <summary>0.11.2: after a resync the game resumes by itself 3 s after both players are in.</summary>
 	public bool ResyncResume = true;
@@ -475,7 +475,9 @@ public sealed class Config
 		if (k == "parallelcapture") { ParallelCapture = v != "0"; return; }
 		if (k == "repair") { Repair = v != "0"; return; }
 		if (k == "rollingcheckpoints") { RollingCheckpoints = v == "1"; return; }
+		if (k == "testmemoryretry") { TestMemoryRetry = v == "1"; return; }
 		if (k == "testcheckpoint") { TestCheckpoint = v == "1"; return; }
+		if (k == "memoryrepair") { MemoryRepair = v == "1"; return; }
 		if (k == "noquickrepair") { NoQuickRepair = v == "1"; return; }
 		if (k == "backgroundcatchup") { BackgroundCatchUp = v == "1"; return; }
 		if (k == "testwoodtick")
@@ -1186,8 +1188,10 @@ public sealed class Config
 		A("testwoodtick", TestWoodTick);
 		A("backgroundcatchup", BackgroundCatchUp ? 1 : 0);
 		A("noquickrepair", NoQuickRepair ? 1 : 0);
+		A("memoryrepair", MemoryRepair ? 1 : 0);
 		A("rollingcheckpoints", RollingCheckpoints ? 1 : 0);
 		A("testcheckpoint", TestCheckpoint ? 1 : 0);
+		A("testmemoryretry", TestMemoryRetry ? 1 : 0);
 		A("resyncresume", ResyncResume ? 1 : 0);
 		A("parallelcapture", ParallelCapture ? 1 : 0);
 		A("repair", Repair ? 1 : 0);

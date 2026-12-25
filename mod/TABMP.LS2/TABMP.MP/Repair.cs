@@ -460,11 +460,13 @@ public sealed partial class Session
 		byte[] state = ReadPart(), level = ReadPart(), grid = ReadPart();
 		if (r.BaseStream.Position != r.BaseStream.Length)
 			throw new InvalidDataException("Unexpected trailing repair data");
+		if (_memoryRound && (level.Length < 8 || BitConverter.ToInt64(level, 0) != _heldNextId ||
+			SimContext.NextId != _heldNextId)) throw new InvalidDataException("memory repair cannot change the ID counter");
 		string s1 = StateSync.Apply(state, complete, out int missing, out int extra);
 		if (Party && missing > 0) throw new InvalidDataException($"{missing} units missing here");
 		if (complete && extra > 0) throw new InvalidDataException($"{extra} units only here");
 		string s2 = ApplyLevel(level);
-		string s3 = GridSync.CompareAndApply(grid, apply: true);
+		string s3 = _memoryRound && !complete && grid.Length == 0 ? "matched at hold" : GridSync.CompareAndApply(grid, apply: true);
 		summary = $"units: {s1}; level: {s2}; grid: {s3}";
 		if (missing > 0) summary = $"{missing} units missing here; " + summary;
 		return Checksum.Take(_repairR - 1).Hash;
@@ -585,7 +587,7 @@ public sealed partial class Session
 		int added = 0;
 		foreach (DXEntity e in Engine.Entities(g))
 		{
-			if (e == null || e.Disposed || have.Contains(e.ID) || SimContext.IsPrivate(e.ID) || !Hud.ZXEntityType.IsInstanceOfType(e) || !_repairMine.ContainsKey(e.ID))
+			if (e == null || e.Disposed || have.Contains(e.ID) || SimContext.IsPrivate(e.ID) || !Hud.ZXEntityType.IsInstanceOfType(e) || (!_memoryRound && !_repairMine.ContainsKey(e.ID)))
 			{
 				continue;
 			}

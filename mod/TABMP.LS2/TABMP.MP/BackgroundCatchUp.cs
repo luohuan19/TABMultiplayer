@@ -39,6 +39,7 @@ public sealed partial class Session
 	private void ClearBackground()
 	{
 		ResetCheckpoints();
+		ResetMemoryMode();
 		_quick = null;
 		_candidate = _recovering = _observing = null;
 		_attempt = null;
@@ -57,10 +58,12 @@ public sealed partial class Session
 		ClearBackground();
 		if (!Party || !Cfg.BackgroundCatchUp || !Cfg.Repair || Cfg.ChecksumInterval != 1 ||
 			Ownership.On || Colonies.On || MixedBuilds) return;
+		BeginMemoryMode();
+		if (Cfg.MemoryRepair && !_memoryArmed) return;
 		if (IsClient)
 		{
 			_journal = new CatchUpJournal();
-			if (Cfg.RollingCheckpoints)
+			if (Cfg.RollingCheckpoints && !_memoryArmed)
 				_checkpoints = new CheckpointWindow(Cfg.TestCheckpoint ? 100 : CheckpointWindow.Interval);
 			return;
 		}
@@ -161,6 +164,11 @@ public sealed partial class Session
 			Log.Warn($"Background catch-up: {p.Label} alone differed at tick {_candidateTick}");
 		}
 		if (_attempt == null || EndGame.Active) return;
+		if (_memoryArmed && _quick != null)
+		{
+			if (DXVision.DXGame.Current.Paused) _quick.Since = Now;
+			else if (Now - _quick.Since >= MemoryLimitMs) RequestRecoveryReload("quick verification exceeded 5 s");
+		}
 		if (_attempt.Mismatches >= CatchUpAttempt.MaxMismatches) RequestRecoveryReload("persistent mismatch after replay");
 		if (_attempt.Expired(Now)) RequestRecoveryReload("time limit");
 		// Pump precedes the host's CanRun. With one frame of delay the client

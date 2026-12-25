@@ -57,7 +57,8 @@ public sealed partial class Session
 		/// <summary>Advertised in Hello. Older 0.20.2 clients have no party repair extension.</summary>
 		public bool CanRepairParty;
 		public bool CanRepairLevel;
-		public bool CanCatchUp, CanQuickRepair;
+		public bool CanCatchUp, CanQuickRepair, CanMemoryRepair;
+		public ProbeHistory Probes;
 
 		/// <summary>The connection the save was sent to early (the rest goes to the same connection only).</summary>
 		public Peer Early;
@@ -990,7 +991,7 @@ public sealed partial class Session
 						w.Write(LevelRepairCapability);
 						if (Cfg.BackgroundCatchUp && Cfg.ChecksumInterval == 1)
 						{
-							w.Write(BackgroundCapability);
+							w.Write(Cfg.MemoryRepair ? MemoryCapability : BackgroundCapability);
 							if (!Cfg.NoQuickRepair) w.Write(QuickCapability);
 						}
 					}
@@ -1316,8 +1317,10 @@ public sealed partial class Session
 			{
 				NotePeerEngine(Secure.Str(r), "the host");
 			}
-			_hostOffersQuick = _clientParty && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
-				&& r.ReadInt32() == QuickCapability;
+			int offer = _clientParty && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
+				? r.ReadInt32() : 0;
+			_hostOffersMemory = offer == MemoryCapability && Cfg.MemoryRepair;
+			_hostOffersQuick = offer == QuickCapability || _hostOffersMemory;
 			_names[0] = PlayerName(text2);
 			_names[(!_clientParty) ? 1 : _slot] = MyName;
 			if (!num4)
@@ -2042,6 +2045,7 @@ public sealed partial class Session
 	private void CoopChecksum(long tick, ulong hash, ulong[] buckets)
 	{
 		_myHashes[tick] = hash;
+		SampleUnits(tick);
 		if (CoopFirstDesync < 0)
 		{
 			_myBuckets[tick] = buckets;
@@ -2064,6 +2068,7 @@ public sealed partial class Session
 			{
 				w.Write(tick);
 				w.Write(hash);
+				WriteProbe(w, tick);
 			});
 			CoopCompare(tick);
 		}
@@ -2106,7 +2111,8 @@ public sealed partial class Session
 			_resyncClock.Restart();
 			// Avoid a full entity dump on the ordered input stream for a single-client repair.
 			// A regular party hold requests its own fresh data if needed.
-			if (IsClient && _journal != null && _hostOffersQuick && !Cfg.NoQuickRepair && _repairR < 0)
+			if (_memoryRound) return;
+			if (IsClient && _journal != null && _hostOffersQuick && (_memoryArmed || !Cfg.NoQuickRepair) && _repairR < 0)
 			{
 				ShowNotice("Checking sync with host...", 1500);
 				return;
@@ -2290,6 +2296,7 @@ public sealed partial class Session
 		if (IsClient && Cfg.TestDesync >= 0 && tick == Cfg.TestDesync)
 		{
 			TestNudge(tick);
+			if (Cfg.MemoryRepair) Cfg.TestDesync = -1;
 		}
 		if (IsClient && Cfg.TestWoodTick >= 0 && tick == Cfg.TestWoodTick)
 		{
@@ -3142,8 +3149,10 @@ public sealed partial class Session
 				&& r.ReadInt32() == PartyRepairCapability;
 			pp.CanRepairLevel = pp.CanRepairParty && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
 				&& r.ReadInt32() == LevelRepairCapability;
-			pp.CanCatchUp = pp.CanRepairLevel && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
-				&& r.ReadInt32() == BackgroundCapability;
+			int mode = pp.CanRepairLevel && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
+				? r.ReadInt32() : 0;
+			pp.CanMemoryRepair = mode == MemoryCapability;
+			pp.CanCatchUp = Cfg.MemoryRepair ? pp.CanMemoryRepair : mode == BackgroundCapability;
 			pp.CanQuickRepair = pp.CanCatchUp && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
 				&& r.ReadInt32() == QuickCapability;
 			string reason = ((num2 != 10) ? $"protocol {num2} (host {10})" : ((text != (TABMP.ModInfo.Version)) ? ("TABMP " + text + (" (host " + TABMP.ModInfo.Version + ")")) : EngineRefusal(text2)));
@@ -3172,8 +3181,11 @@ public sealed partial class Session
 				w.Write(Math.Max(slot, 1));
 				w.Write(value: true);
 				w.Write(EngineTag());   // 0.14.0
-				if (pp.CanQuickRepair && Cfg.BackgroundCatchUp && Cfg.AutoResync && Cfg.Repair &&
-					!Cfg.NoQuickRepair && Cfg.ChecksumInterval == 1) w.Write(QuickCapability);
+				if (pp.CanCatchUp && Cfg.BackgroundCatchUp && Cfg.AutoResync && Cfg.Repair && Cfg.ChecksumInterval == 1)
+				{
+					if (Cfg.MemoryRepair) w.Write(MemoryCapability);
+					else if (pp.CanQuickRepair && !Cfg.NoQuickRepair) w.Write(QuickCapability);
+				}
 			});
 			if (reason != null)
 			{
@@ -3239,6 +3251,7 @@ public sealed partial class Session
 			long num = r.ReadInt64();
 			ulong value = r.ReadUInt64();
 			pp.Hashes[num] = value;
+			ReceiveProbe(pp, num, r);
 			PartyCompare(pp, num);
 			break;
 		}
@@ -5106,7 +5119,13 @@ public sealed partial class Session
 	/// <summary>The commands that run in tick <paramref name="n"/>: written to the recording.</summary>
 	public void OnTickCommands(long n, List<NetCommand> cmds)
 	{
-		if (_replay == null) _journal?.Tick(n, cmds);
+		if (_replay == null && _journal != null)
+		{
+			_journal.Tick(n, cmds);
+			// Memory mode never reconstructs an old scene. Keep only recent commands
+			// and unconsumed between-tick events for a live numbers-only correction.
+			if (_memoryArmed && n % 300 == 299) _journal.DiscardBefore(n + 1);
+		}
 		if (Recording)
 		{
 			_w?.Commands(n, 0, cmds);

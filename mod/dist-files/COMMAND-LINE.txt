@@ -229,10 +229,14 @@ RECORDING NAMES
                               straight from the level.
   --serial-capture            Test (A/B): the start state's unit capture (game start and every resync) runs on one core,
                               as before 0.11.2, instead of all cores but one.
+  --memory-repair             All PCs, shared colony, matching game builds. Keep numbers-only quick repair.
+                              Hold at one tick for unit patches and a possible in-memory snapshot.
+                              5 s host budget. On failure resync everyone, without local save replay.
+  --test-memory-retry         --auto --bot --memory-repair test only. Skip the first patch and request a snapshot.
   --background-catchup        Experimental 3-8 player shared colony. Enable on every PC for this launch only.
                               A single client tries to correct colony numbers in memory, then reloads locally
                               if needed. The host resyncs the party if replay fails. Use a copy of your save.
-  --no-quick-repair           Skip the in-memory attempt for this launch. On the host this applies to all clients.
+  --no-quick-repair           Skip the individual numbers-only attempt this launch. On the host this applies to all clients.
   --rolling-checkpoints       Also enable local checkpoints during existing pauses, at least 5,400 ticks apart.
   --test-checkpoint           Bot test only with --auto. Short first interval and a seven second host pause.
   --test-wood N               Test on a shared colony. Adds 10 wood on this joining client only after tick N.

@@ -120,6 +120,25 @@ func TestCloudSync(t *testing.T) {
 				put(t, hosts[i], start)
 				expect(t, clients[i], start)
 			}
+			// The optional memory repair extension carries 16 extra bytes on
+			// client checksums. Row data and patches must stay on one stream,
+			// ordered ahead of the next input, without disabling idle forwarding.
+			probe := gameFrame(checksum, make([]byte, 32))
+			for i := 1; i < n; i++ {
+				put(t, clients[i], probe)
+				expect(t, hosts[i], probe)
+			}
+			repair := func(op byte, payload int) []byte {
+				body := le.AppendUint64([]byte{10}, 6)
+				body = le.AppendUint32(body, uint32(payload+5))
+				body = append(le.AppendUint32(body, 1), op)
+				return gameFrame(23, append(body, make([]byte, payload)...))
+			}
+			rows, patch := repair(16, 8+9000*20), repair(17, 96*1024)
+			put(t, clients[1], rows)
+			expect(t, hosts[1], rows)
+			put(t, hosts[1], patch)
+			expect(t, clients[1], patch)
 			var early uint64
 			const ticks = syncWindow + 6
 			for tick := uint64(6); tick < 6+ticks; tick++ {

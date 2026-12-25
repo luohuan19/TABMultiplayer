@@ -62,19 +62,30 @@ public sealed partial class Session
 				pp.Hashes.Remove(item);
 			}
 		}
-		if (value == value2)
+		bool comparable = CanCompareUnits(pp, tick, out bool unitDiff);
+		if (value == value2 && !unitDiff)
 		{
+			ObserveMemoryRepair(pp, tick, comparable);
 			ObserveReturn(pp, tick);
 			return;
 		}
+		if (_memoryStable.Count > 0) _memoryStable.Clear();
 		if (pp.FirstDesync >= 0) return;
-		if (DeferForCatchUp(pp, tick)) return;
+		// Detach only for a single, confirmed numbers-only difference. Changing a
+		// unit requires a common physics boundary while every source is still live.
+		if (_memoryArmed && _recovering == null &&
+			(unitDiff || !comparable || !pp.CanQuickRepair || Cfg.NoQuickRepair))
+		{
+			_candidate = null;
+			_observing = null;
+		}
+		else if (DeferForCatchUp(pp, tick)) return;
 		pp.FirstDesync = tick;
 		if (CoopFirstDesync < 0)
 		{
 			CoopFirstDesync = tick;
 			QuietAutoDelay();
-			PartyDesyncDetected(pp, tick);
+			if (!_memoryArmed) PartyDesyncDetected(pp, tick);
 		}
 		string text = $"DESYNC: {pp.Label}'s state first differs from the host's at tick {tick}";
 		CoopNote(text);
@@ -102,11 +113,12 @@ public sealed partial class Session
 		}
 		foreach (var p in peers) _repairPeers.Add(p, RepairPhase.Waiting);
 		_partyRound++;
+		_memoryRound = _memoryArmed && peers.All(p => p.CanMemoryRepair);
 		// Hold goes down each peer's ordered connection BEFORE the host's first commit for R.
 		// No peer can already have run R. Commits queued while reaching R stay in LockstepN.
 		HoldPartyAt(ls, ls.Committed(ls.Me) + 1);
 		_partyStats?.Hold(Now, tick);
-		SendPartyRepair(RepHold, new byte[] { RepRetry });
+		SendPartyRepair(RepHold, _memoryRound ? new byte[] { RepRetry, RepUnits } : new byte[] { RepRetry });
 		Log.Info($"Co-op: REPAIR: party of {peers.Count + 1} holding after tick {_repairR - 1} (desync at tick {tick})");
 		return true;
 	}
@@ -118,7 +130,8 @@ public sealed partial class Session
 		_dumpTick = -1L;
 		_reportDone = true;
 		if (!_resyncClock.IsRunning) _resyncClock.Restart();
-		ShowNotice("CO-OP: comparing all players and repairing...", 12000);
+		if (_memoryRound) ShowNotice("Checking units with host...", 5000);
+		else ShowNotice("CO-OP: comparing all players and repairing...", 12000);
 	}
 
 	private void ResetPartyRepair()
@@ -133,6 +146,8 @@ public sealed partial class Session
 		_correctedPeers.Clear();
 		_retryOffered = false;
 		_partySnapshot = null;
+		_memoryRound = false;
+		_units = null;
 	}
 
 	// Legacy clients receive the original eight bytes. A shared colony can first
@@ -147,6 +162,7 @@ public sealed partial class Session
 		_heldEntities = snapshot.EntityHash;
 		_heldCount = snapshot.Count;
 		_heldNextId = SimContext.NextId;
+		if (_memoryRound) { SendUnitCheck(snapshot); return; }
 		byte[] basic = BitConverter.GetBytes(snapshot.Hash);
 		using var stream = new MemoryStream();
 		using var w = new BinaryWriter(stream);
@@ -198,7 +214,7 @@ public sealed partial class Session
 			return;
 		}
 		Peer peer = HostMode ? to.P : _peer;
-		if (op == RepData || op == RepTheirs || op == RepSnapshot)
+		if (op == RepData || op == RepTheirs || op == RepSnapshot || op == RepRows || op == RepPatch || op == RepFull)
 		{
 			Task.Run(() => peer.Send(MsgType.DesyncDump, Write));
 		}
@@ -239,8 +255,7 @@ public sealed partial class Session
 				}
 				else if (_repairPeers.Values.All(p => p == RepairPhase.Verified))
 				{
-					if (Checksum.Take(_repairR - 1).Hash != _heldHash.Value)
-						throw new InvalidDataException("the host's state changed during the hold");
+					CheckHeldHost(Checksum.Take(_repairR - 1));
 					string summary = $"{_correctedPeers.Count} of {_repairPeers.Count} clients corrected in {(Now - _repairStarted) / 1000.0:F1} s";
 					SendPartyRepair(RepDone, Encoding.UTF8.GetBytes(summary));
 					FinishPartyRepair(summary);
@@ -249,6 +264,7 @@ public sealed partial class Session
 			else if (_heldHash.HasValue && _clientPhase == RepairPhase.Waiting)
 			{
 				var snap = Checksum.Take(_repairR - 1);
+				if (_memoryRound) { VerifyOrRequest(snap, RepairPhase.Waiting); return; }
 				if (snap.Hash == _heldHash.Value)
 				{
 					_clientPhase = RepairPhase.Verified;
@@ -270,7 +286,7 @@ public sealed partial class Session
 	}
 
 	// Only a real phase transition can extend the inactivity deadline.
-	private bool PartyRepairExpired() =>
+	private bool PartyRepairExpired() => _memoryRound ? Now - _repairStarted >= MemoryLimitMs :
 		Now - _partyProgress > RepairTimeoutMs || Now - _repairStarted > PartyMaxHoldMs;
 
 	private void OnPartyRepair(PartyPeer sender, long from, int round, byte op, byte[] data)
@@ -279,6 +295,7 @@ public sealed partial class Session
 		if (IsClient && Cfg.Repair && op == RepHold && _repairR < 0 && round > _partyRound && from >= ls.NextTick)
 		{
 			_partyRound = round;
+			_memoryRound = _memoryArmed && data.Length == 2 && data[0] == RepRetry && data[1] == RepUnits;
 			HoldPartyAt(ls, from);
 			_retryOffered = data.Length == 1 && data[0] == RepRetry;
 			Log.Info($"Co-op: REPAIR: party holding after tick {from - 1}");
@@ -292,6 +309,7 @@ public sealed partial class Session
 				if (sender == null || !_repairPeers.TryGetValue(sender, out var phase)) return;
 				if (op == RepAbort) throw new InvalidDataException(sender.Label + " could not apply the repair");
 				if (!_heldHash.HasValue || !AtHold() || phase == RepairPhase.Verified || PartyRepairExpired()) return;
+				if (_memoryRound) { OnMemoryHost(sender, phase, op, data); return; }
 				if (op == RepAskLevel && phase == RepairPhase.Waiting && data.Length == 0 && OfferLevel(sender))
 				{
 					_levelNumbers ??= LevelBytes(includeActivity: false);
@@ -334,6 +352,11 @@ public sealed partial class Session
 					_repairPeers[sender] = RepairPhase.Verified;
 					_partyProgress = Now;
 				}
+				return;
+			}
+			if (_memoryRound && op != RepDone && op != RepAbort)
+			{
+				OnMemoryClient(op, data);
 				return;
 			}
 			if (op == RepCheck && !_heldHash.HasValue && (data.Length == 8 || data.Length == 28))
@@ -399,6 +422,15 @@ public sealed partial class Session
 	{
 		if (HostMode)
 		{
+			if (_memoryRound)
+			{
+				Log.Info($"Memory repair verified at {_repairR - 1}: {_correctedPeers.Count} corrected, {_snapshotsSent} snapshots, {Now - _repairStarted:F0} ms");
+				_memoryVerifiedFrom = _repairR;
+				_memoryStable.Clear();
+				foreach (var p in _repairPeers.Keys) _memoryStable[p] = _repairR - 1;
+				_partyStats?.MemoryVerified(Now - _repairStarted);
+				_canCatchUp = Cfg.AutoResync && InGame.Count() >= 2 && InGame.All(p => p.CanCatchUp);
+			}
 			_partyStats?.Repaired(Now, _repairR - 1, _correctedPeers.Count, _levelOnly, _snapshotsSent);
 			Log.Info($"Party repair verified at tick {_repairR - 1}: corrected={_correctedPeers.Count} level={_levelOnly} snapshots={_snapshotsSent}");
 		}

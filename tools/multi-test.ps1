@@ -3,8 +3,10 @@
 #
 #   .\multi-test.ps1 [-Clients 4] [-Minutes 5] [-ModDir "<TABMP folder>"] [-GameDir "<game folder>"]
 #                    [-Interval 3] [-Map 1] [-Days 100] [-Infected 2] [-Seed 0] [-Port 27077]
-#                    [-Window 640x360] [-NoQuickStart] [-MapScale 1] [-Extra "--some-switch ..."] [-TestPartyRepair | -TestColonyRepair | -TestQuickRepair | -TestBackgroundCatchUp | -TestRollingCheckpoint]
+#                    [-Window 640x360] [-NoQuickStart] [-MapScale 1] [-Extra "--some-switch ..."] [-TestMemoryRepair | -TestMemorySnapshot | -TestPartyRepair | -TestColonyRepair | -TestQuickRepair | -TestBackgroundCatchUp | -TestRollingCheckpoint]
 # At tick 300, force one mismatch on C1 only. -TestPartyRepair moves one zombie.
+# -TestMemoryRepair moves a zombie and requires the compact unit patch, then 120 stable ticks.
+# -TestMemorySnapshot asks C1 to skip the first patch and request the full in-memory snapshot.
 # -TestColonyRepair changes wood and expects a correction without an entity dump.
 # -TestQuickRepair requires one in-memory correction, continued host ticks and zero reloads.
 # -TestBackgroundCatchUp expects C1 alone to reload, replay and rejoin while others keep playing.
@@ -34,6 +36,8 @@ param(
     [switch]$NoQuickStart,
     [double]$MapScale = 1,
     [string]$Extra = "",
+    [switch]$TestMemoryRepair,
+    [switch]$TestMemorySnapshot,
     [switch]$TestPartyRepair,
     [switch]$TestColonyRepair,
     [switch]$TestQuickRepair,
@@ -45,15 +49,13 @@ $ErrorActionPreference = "Stop"
 $exe = Join-Path $ModDir "They Are Billions Unofficial Multiplayer Mod.exe"
 if (-not (Test-Path $exe)) { throw "The launcher isn't in $ModDir (use -ModDir)." }
 if ($Clients -lt 1 -or $Clients -gt 7) { throw "-Clients must be 1 to 7 (8 players at most)." }
-if (($TestQuickRepair -and ($TestRollingCheckpoint -or $TestBackgroundCatchUp)) -or
-    ($TestRollingCheckpoint -and $TestBackgroundCatchUp)) { throw "Choose one recovery test per run." }
+$tests = @($TestMemoryRepair, $TestMemorySnapshot, $TestQuickRepair, $TestBackgroundCatchUp, $TestRollingCheckpoint, $TestPartyRepair, $TestColonyRepair)
+if (@($tests | Where-Object { [bool]$_ }).Count -gt 1) { throw "Choose one recovery test per run." }
+$testMemory = $TestMemoryRepair -or $TestMemorySnapshot
 if ($TestRollingCheckpoint -or $TestQuickRepair) { $TestBackgroundCatchUp = $true }
 $testRepair = $TestPartyRepair -or $TestColonyRepair
-if (($TestPartyRepair -and $TestColonyRepair) -or ($TestBackgroundCatchUp -and $testRepair)) {
-    throw "Choose one recovery test per run."
-}
-$testRecovery = $testRepair -or $TestBackgroundCatchUp
-if ($testRecovery -and ($Clients -lt 2 -or $Extra -match "--no-quick-repair|--background-catchup|--rolling-checkpoints|--test-(checkpoint|desync|wood)|--no-repair(\s|$)|--no-auto-resync|--colonies")) {
+$testRecovery = $testRepair -or $TestBackgroundCatchUp -or $testMemory
+if ($testRecovery -and ($Clients -lt 2 -or $Extra -match "--memory-repair|--test-memory-retry|--no-quick-repair|--background-catchup|--rolling-checkpoints|--test-(checkpoint|desync|wood)|--no-repair(\s|$)|--no-auto-resync|--colonies")) {
     throw "Use at least two clients, one shared colony, automatic repair and no other forced mismatch."
 }
 $players = $Clients + 1
@@ -75,12 +77,14 @@ function Start-Instance([string]$name, [string[]]$roleArgs, [int]$index) {
     $a = @($roleArgs) + @("--bot", "--bot-minutes", "$Minutes", "--bot-interval", "$Interval",
         "--window", $Window, "--window-pos", (Pos $index), "--instance", $name, "--auto")
     if ($testRecovery) { $a += @("--colonies", "1") }
+    if ($testMemory) { $a += "--memory-repair" }
+    if ($TestMemorySnapshot -and $index -eq 1) { $a += "--test-memory-retry" }
     if ($TestBackgroundCatchUp) { $a += "--background-catchup" }
     if ($TestBackgroundCatchUp -and !$TestQuickRepair) { $a += "--no-quick-repair" }
     if ($TestRollingCheckpoint -and $index -le 1) { $a += "--test-checkpoint" }
     if ($TestRollingCheckpoint -and $index -eq 1) { $a += "--rolling-checkpoints" }
     if (($TestColonyRepair -or $TestBackgroundCatchUp) -and $index -eq 1) { $a += @("--test-wood", "300") }
-    if ($TestPartyRepair -and $index -eq 1) { $a += @("--test-desync", "300") }
+    if (($TestPartyRepair -or $testMemory) -and $index -eq 1) { $a += @("--test-desync", "300") }
     if ($GameDir -ne "") { $a += @("--game-dir", "`"$GameDir`"") }
     if ($Extra -ne "") { $a += $Extra.Split(" ", [StringSplitOptions]::RemoveEmptyEntries) }
     Write-Host "Starting $name : $($a -join ' ')"
@@ -129,7 +133,27 @@ foreach ($n in $names) {
     $lines += ("  {0}: sessions {1} (all matched {2}), desyncs {3}, repairs {4}, resyncs {5}, errors {6}, connection drops {7}" -f $n, $ends.Count, $matched, $desync, $repair, $resync, $errors, $lost)
     if ($bot) { $lines += "      " + ($bot -replace "^.*Bot: ", "bot: ") } else { $lines += "      bot: didn't finish (closed by the script, or never began)"; $problems++ }
     foreach ($e in ($t | Select-String "\[ERR\]" | Select-Object -First 3)) { $lines += "      " + $e.Line }
-    if ($TestBackgroundCatchUp) {
+    if ($testMemory) {
+        $expectedClient = [int]($n -eq "C1")
+        $expectedHost = [int]($n -eq "H")
+        $armed = @($t | Select-String "Memory repair armed:").Count
+        $injected = @($t | Select-String "Test desync: moved zombie .* after tick 300 ").Count
+        $patches = @($t | Select-String "Memory repair patch applied:").Count
+        $full = @($t | Select-String "Memory repair snapshot applied:").Count
+        $requested = @($t | Select-String "Memory repair test requested snapshot").Count
+        $numFull = [int]$TestMemorySnapshot.IsPresent
+        $verified = @($t | Select-String "Memory repair verified at \d+: 1 corrected, $numFull snapshots, \d+ ms").Count
+        $stable = @($t | Select-String "Memory repair stable for 120 ticks").Count
+        $failed = @($t | Select-String "Party repair failed|Unit sample unavailable|Background catch-up (loading|detached)|LockstepN: player \d+ input gap").Count
+        $lines += "      armed: $armed, moved: $injected, patches: $patches, snapshots: $full, verified: $verified, stable: $stable"
+        foreach ($record in ($t | Select-String "Memory repair verified at ")) { $lines += "      " + $record.Line }
+        if ($armed -ne 1 -or $repair -ne 1 -or $injected -ne $expectedClient -or $failed -ne 0 -or
+            $verified -ne $expectedHost -or $stable -ne $expectedHost -or $errors -ne 0 -or $resync -ne 0 -or
+            $patches -ne ($expectedClient * (1 - $numFull)) -or $full -ne ($expectedClient * $numFull) -or $requested -ne $full) {
+            $lines += "      Expected one verified in-memory repair, no detachment, no loading."
+            $problems++
+        }
+    } elseif ($TestBackgroundCatchUp) {
         $expectedClient = [int]($n -eq "C1")
         $expectedHost = [int]($n -eq "H")
         $injected = @($t | Select-String "Test key: \+10 wood after tick 300 ").Count

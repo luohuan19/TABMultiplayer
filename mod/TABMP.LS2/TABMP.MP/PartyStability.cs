@@ -35,6 +35,8 @@ internal sealed class PartyStability
 	internal int ManualReloads { get; private set; }
 	internal int Drops { get; private set; }
 	internal int Rejoined { get; private set; }
+	internal int MemoryRepairs { get; private set; }
+	internal double LongestMemoryMs { get; private set; }
 	internal int QuickReturns { get; private set; }
 	internal int QuickFallbacks { get; private set; }
 	internal int BackgroundReloads { get; private set; }
@@ -123,6 +125,12 @@ internal sealed class PartyStability
 
 	internal void Drop() => Drops++;
 
+	internal void MemoryVerified(double elapsed)
+	{
+		MemoryRepairs++;
+		LongestMemoryMs = Math.Max(LongestMemoryMs, elapsed);
+	}
+
 	internal void QuickFallback() => QuickFallbacks++;
 
 	internal void BackgroundResult(double elapsed, bool rejoined, bool quick = false)
@@ -163,6 +171,7 @@ internal sealed class PartyStability
 			$"修复等待 {Seconds(RepairMs)} 秒    整档重载 {Seconds(ReloadMs)} 秒    合计中断 {Seconds(InterruptedMs)} 秒",
 			$"失步重载 {DesyncReloads} 次    加入或重连重载 {JoinReloads} 次    手动重载 {ManualReloads} 次",
 			$"每小时失步重载 {rate}    免读档修复率 {success}",
+			$"同帧内存复核通过 {MemoryRepairs} 轮    成功轮次最长用时 {Seconds(LongestMemoryMs)} 秒（含抵达校验帧）",
 			$"发起比对 {Holds} 轮    原地恢复 {Recovered} 轮    其中自行恢复 {Transient} 轮",
 			$"后台追帧成功 {Rejoined} 次    转全员重载 {BackgroundReloads} 次    追帧断线 {BackgroundDrops} 次    追帧累计 {Seconds(BackgroundMs)} 秒（单独统计）",
 			$"后台恢复中，免读档回归 {QuickReturns} 次    快修转单机读档 {QuickFallbacks} 次",

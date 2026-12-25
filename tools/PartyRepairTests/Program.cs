@@ -385,6 +385,11 @@ public sealed partial class Session
 
 	private static void Main()
 	{
+		MemoryGuards();
+		MemoryCase("position", 5);
+		MemoryCase("position", 8);
+		foreach (string kind in new[] { "position", "health", "orders", "target", "queue", "grid", "no evidence",
+			"second pass", "forced retry", "two snapshots", "ID", "type", "oversized", "extra", "bad snapshot" }) MemoryCase(kind);
 		CatchUpGuards();
 		CheckpointGuards();
 		foreach (string fault in new[] { "delayed", "transient", "position", "missing unit", "next id", "schema",
