@@ -2,6 +2,8 @@
 
 适用于 TABMP 0.20.2、协议 10 的 3～8 人合作模式。一台云主机运行一个房间。房主和队友继续使用同一版游戏 Mod。无需向云端复制游戏、存档目录或房间密码。
 
+**后台追帧实验版** 使用配套的 `TABMP-relay-catchup.1.zip` 时，解压和启动方式相同。所有电脑都需用 `0.20.2-catchup.1` 游戏包内的 `Start-Background-Catchup.cmd` 启动。追帧通知到达后，云端切回普通转发，停止按旧名单提前分发空操作。下次全员重新同步时可以再次启用提前分发。详见实验源码的 `docs/background-catchup.zh-CN.md`。
+
 | 位置 | 运行程序 | 连接目标 |
 | --- | --- | --- |
 | 上海云主机 | `tabmp-relay-linux-amd64` 或 `tabmp-relay-linux-arm64` | 在自己的 NetBird IPv4 上监听两个 TCP 端口 |

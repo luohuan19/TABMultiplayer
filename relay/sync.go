@@ -19,6 +19,7 @@ const (
 	byeMsg       = 31
 	rosterMsg    = 38
 	dropMsg      = 39
+	catchUpMsg   = 43
 	syncWindow   = 128
 )
 
@@ -204,7 +205,7 @@ func (s *frameSync) fromHost(p *peer, m packet) bool {
 		if p.seat.compatible && p.seat.slot == 0 {
 			p.seat.slot = welcomeSlot(b[5:])
 		}
-	case syncStartMsg, resyncMsg, byeMsg, dropMsg:
+	case syncStartMsg, resyncMsg, byeMsg, dropMsg, catchUpMsg:
 		s.fallback("session boundary")
 		p.seat.roster = 0
 	case rosterMsg:

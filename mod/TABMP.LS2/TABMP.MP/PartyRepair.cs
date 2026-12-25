@@ -62,10 +62,13 @@ public sealed partial class Session
 				pp.Hashes.Remove(item);
 			}
 		}
-		if (value == value2 || pp.FirstDesync >= 0)
+		if (value == value2)
 		{
+			ObserveReturn(pp, tick);
 			return;
 		}
+		if (pp.FirstDesync >= 0) return;
+		if (DeferForCatchUp(pp, tick)) return;
 		pp.FirstDesync = tick;
 		if (CoopFirstDesync < 0)
 		{

@@ -378,7 +378,15 @@ public static class Mayors
 		Session instance = Session.Instance;
 		if (instance != null && instance.HostMode && _roundOpen && _latest != null && !_decided.Contains(_round) && _votes.TryGetValue(_round, out var value) && value.Count >= Players)
 		{
-			var tally = (from x in value.Values
+			// A voter may have started catching up after casting a vote. Count only the active roster.
+			var votes = value.Values.AsEnumerable();
+			if (instance.Lock is LockstepN party)
+			{
+				var active = party.Players;
+				if (active.Any(p => !value.ContainsKey(p))) return;
+				votes = active.Select(p => value[p]);
+			}
+			var tally = (from x in votes
 				group x by x into g
 				select new
 				{
@@ -431,6 +439,7 @@ public static class Mayors
 		{
 			return true;
 		}
+		if (Session.Instance.CatchingUp) return false;
 		if (Session.Instance.Coop && Colonies.On)
 		{
 			ColonyChoice(__instance, __0);

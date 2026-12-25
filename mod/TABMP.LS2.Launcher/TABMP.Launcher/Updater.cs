@@ -91,6 +91,11 @@ internal static class Updater
 	public static Release Latest(out string why)
 	{
 		why = null;
+		if (ModInfo.Edition.StartsWith("catchup.", StringComparison.Ordinal))
+		{
+			why = "updates disabled for experimental builds";
+			return null;
+		}
 		try
 		{
 			string input;

@@ -25,6 +25,7 @@ public sealed class LockstepN : ILockstep
 
 	/// <summary>Per player: the last tick to wait for their commands (long.MaxValue while they are in; set when they drop).</summary>
 	private readonly long[] _until = new long[8];
+	private readonly bool[] _suspended = new bool[8];
 
 	private readonly Dictionary<long, List<NetCommand>>[] _inputs = new Dictionary<long, List<NetCommand>>[8];
 
@@ -97,6 +98,7 @@ public sealed class LockstepN : ILockstep
 	{
 		lock (_lock)
 		{
+			if (_suspended[Me]) return;
 			_pending.Add(new NetCommand
 			{
 				Player = (byte)Me,
@@ -167,6 +169,7 @@ public sealed class LockstepN : ILockstep
 	{
 		lock (_lock)
 		{
+			if (_suspended[Me]) return (-1L, null);
 			long num = tick + Delay;
 			if (num <= _committed[Me])
 			{
@@ -194,7 +197,7 @@ public sealed class LockstepN : ILockstep
 	{
 		lock (_lock)
 		{
-			if (player < 0 || player >= 8 || player == Me || !_in[player] || tick <= _committed[player])
+			if (player < 0 || player >= 8 || player == Me || !_in[player] || tick > _until[player] || tick <= _committed[player])
 			{
 				return;
 			}
@@ -211,13 +214,43 @@ public sealed class LockstepN : ILockstep
 		}
 	}
 
+	/// <summary>Freeze a source at its last ordered commit. Keep all already committed commands.</summary>
+	internal bool Suspend(int player, long through)
+	{
+		lock (_lock)
+		{
+			if (player <= 0 || player >= MaxPlayers || !_in[player] || _until[player] != long.MaxValue ||
+				through != _committed[player] || through < NextTick - 1) return false;
+			_until[player] = through;
+			_suspended[player] = true;
+			// Unsubmitted clicks on the diverged map must never appear after a long replay.
+			if (Me == player) _pending.Clear();
+			return true;
+		}
+	}
+
+	/// <summary>The host announces the first new commit. Nobody supplies commands for the inactive interval.</summary>
+	internal bool Rejoin(int player, long through, long first)
+	{
+		lock (_lock)
+		{
+			if (player <= 0 || player >= MaxPlayers || !_suspended[player] || _until[player] != through ||
+				_committed[player] != through || first <= through || first < NextTick + Delay) return false;
+			_committed[player] = first - 1;
+			_until[player] = long.MaxValue;
+			_suspended[player] = false;
+			return true;
+		}
+	}
+
 	/// <summary>A player left: their commands are needed up to <paramref name="afterTick"/> only.</summary>
 	public void Drop(int player, long afterTick)
 	{
 		lock (_lock)
 		{
-			if (player >= 0 && player < 8 && _in[player] && _until[player] == long.MaxValue)
+			if (player >= 0 && player < 8 && _in[player] && (_until[player] == long.MaxValue || _suspended[player]))
 			{
+				_suspended[player] = false;
 				_until[player] = afterTick;
 				Log.Info($"LockstepN: player {player + 1} dropped after tick {afterTick} (committed {_committed[player]}, next tick {NextTick})");
 			}

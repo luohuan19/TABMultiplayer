@@ -24,8 +24,8 @@ if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
 $info = Get-Content 'mod\TABMP.LS2\TABMP\ModInfo.cs' -Raw
 $ver = [regex]::Match($info, 'Version = "([^"]+)"').Groups[1].Value
 if (-not $ver) { Fail "couldn't read the version from ModInfo.cs" }
-$edition = [regex]::Match($info, 'Edition = "(stability\.\d+)"').Groups[1].Value
-if (-not $edition) { Fail "couldn't read the stability build number" }
+$edition = [regex]::Match($info, 'Edition = "((?:stability|catchup)\.\d+)"').Groups[1].Value
+if (-not $edition) { Fail "couldn't read the development build number" }
 $ver = "$ver-$edition"
 Write-Host "TABMP $ver"
 

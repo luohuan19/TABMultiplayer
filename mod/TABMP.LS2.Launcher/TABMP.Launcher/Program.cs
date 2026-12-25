@@ -163,6 +163,7 @@ internal static class Program
 		Config config = Config.Load(text11);
 		// Never inject a test mismatch from a previous launch.
 		config.TestDesync = config.TestWoodTick = -1;
+		config.BackgroundCatchUp = false;
 		// --auto: the command line alone decides the test settings; the ones saved by the launcher are reset to their defaults.
 		if (args.Any((string x) => x.Equals("--auto", StringComparison.OrdinalIgnoreCase)))
 		{
@@ -384,6 +385,9 @@ internal static class Program
 				break;
 			case "--test-desync":
 				config.TestDesync = int.Parse(next());
+				break;
+			case "--background-catchup":
+				config.BackgroundCatchUp = true;
 				break;
 			case "--test-wood":
 				config.TestWoodTick = int.Parse(next());

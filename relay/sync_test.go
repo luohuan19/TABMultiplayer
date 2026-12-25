@@ -24,6 +24,74 @@ func beginGame(delay uint32) []byte {
 	return gameFrame(begin, le.AppendUint32(make([]byte, 16), delay))
 }
 
+// A player can remain connected while it no longer commits. Don't let an
+// old sync window optimistically send InputN across the ownership change.
+func TestBackgroundCatchUp(t *testing.T) {
+	p := startPartyMode(t, true)
+	players, hosts := make([]net.Conn, 6), make([]net.Conn, 6)
+	for i := 1; i < 6; i++ {
+		players[i], hosts[i] = p.join(t, i)
+	}
+	for i := 1; i < 6; i++ {
+		start := append(lineup(6), beginGame(6)...)
+		put(t, hosts[i], start)
+		expect(t, players[i], start)
+	}
+	active := func() bool {
+		s := p.cloud.clock
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.round != nil && s.round.active
+	}
+	if !active() {
+		t.Fatal("sync inactive at start")
+	}
+	recovery := func(op byte, tick, value uint64) []byte {
+		b := le.AppendUint32(make([]byte, 8), 1)
+		b = le.AppendUint64(append(b, op, 3), tick)
+		return gameFrame(catchUpMsg, le.AppendUint64(b, value))
+	}
+	stop := recovery(1, 2, 0)
+	put(t, hosts[3], stop)
+	expect(t, players[3], stop)
+	if active() {
+		t.Fatal("old sync window survived catch-up")
+	}
+	reply := recovery(2, 7, 0)
+	put(t, players[3], reply)
+	expect(t, hosts[3], reply)
+	broadcast := func(data []byte) {
+		for i := 1; i < 6; i++ {
+			put(t, hosts[i], data)
+		}
+		for i := 1; i < 6; i++ {
+			expect(t, players[i], data)
+		}
+	}
+	broadcast(recovery(3, 7, 2))
+	var traffic []byte
+	for tick := uint64(8); tick < 258; tick++ {
+		traffic = append(traffic, msgInput(0, tick)...)
+		traffic = append(traffic, msgHash(tick, tick+99)...)
+	}
+	broadcast(traffic)
+	progress := recovery(7, 150, 0)
+	put(t, players[3], progress)
+	expect(t, hosts[3], progress)
+	for tick := uint64(250); tick < 258; tick++ {
+		proof := recovery(4, tick, tick+99)
+		put(t, players[3], proof)
+		expect(t, hosts[3], proof)
+	}
+	broadcast(recovery(5, 7, 282))
+	first := msgInput(3, 282)
+	put(t, players[3], first)
+	expect(t, hosts[3], first)
+	if active() || p.cloud.stats.earlyCopies.Load() != 0 {
+		t.Fatal("catch-up frames reactivated a stale roster")
+	}
+}
+
 // The host withholds the normal idle echoes until the clients have read
 // complete input sets. A pure relay would time out at the first tick.
 func TestCloudSync(t *testing.T) {

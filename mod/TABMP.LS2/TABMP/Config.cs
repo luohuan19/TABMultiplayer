@@ -260,6 +260,9 @@ public sealed class Config
 	/// <summary>Joining test client only. Change the shared wood count once after this tick.</summary>
 	public int TestWoodTick = -1;
 
+	/// <summary>Experimental shared-colony replay. Opt in on every player.</summary>
+	public bool BackgroundCatchUp;
+
 	/// <summary>0.11.2: after a resync the game resumes by itself 3 s after both players are in.</summary>
 	public bool ResyncResume = true;
 
@@ -468,6 +471,7 @@ public sealed class Config
 		if (k == "resyncresume") { ResyncResume = v != "0"; return; }
 		if (k == "parallelcapture") { ParallelCapture = v != "0"; return; }
 		if (k == "repair") { Repair = v != "0"; return; }
+		if (k == "backgroundcatchup") { BackgroundCatchUp = v == "1"; return; }
 		if (k == "testwoodtick")
 		{
 			if (int.TryParse(v, out var woodTick)) TestWoodTick = woodTick;
@@ -1174,6 +1178,7 @@ public sealed class Config
 		A("showghosts", ShowGhosts ? 1 : 0);
 		A("testdesync", TestDesync);
 		A("testwoodtick", TestWoodTick);
+		A("backgroundcatchup", BackgroundCatchUp ? 1 : 0);
 		A("resyncresume", ResyncResume ? 1 : 0);
 		A("parallelcapture", ParallelCapture ? 1 : 0);
 		A("repair", Repair ? 1 : 0);

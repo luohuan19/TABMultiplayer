@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
 VER=$(grep -oP 'Version = "\K[^"]+' mod/TABMP.LS2/TABMP/ModInfo.cs)
-EDITION=$(grep -oP 'Edition = "\Kstability\.\d+' mod/TABMP.LS2/TABMP/ModInfo.cs)
+EDITION=$(grep -oP 'Edition = "\K(?:stability|catchup)\.\d+' mod/TABMP.LS2/TABMP/ModInfo.cs)
 VER="$VER-$EDITION"
 OUT=dist/TABMP-$VER
 rm -rf "./$OUT"; mkdir -p "$OUT"

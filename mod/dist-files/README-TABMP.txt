@@ -7,12 +7,16 @@ You need your own copy of They Are Billions (GOG V1.1.4 or the Steam version), a
 The mod contains none of the game's code or files: it uses the game installed on your PC.
 
 Start "They Are Billions Unofficial Multiplayer Mod.exe".
-Stability fork 0.20.2-stability.1   https://github.com/luohuan19/TABMultiplayer/tree/develop
+Local experimental build 0.20.2-catchup.1
+Base stability fork               https://github.com/luohuan19/TABMultiplayer/tree/develop
 Original project                  https://github.com/Tanaille/TABMultiplayer
 
-Use the same stability build on every computer for 3 to 8 player repair. Keep repair and automatic resync
+To try background recovery on a shared colony, use Start-Background-Catchup.cmd on every computer.
+Use a copy of your save. One client may reload and replay while others continue. If it cannot catch up,
+it waits outside the game for the host's next manual resync (Ctrl+Shift+R) or the next session.
+Launch the exe normally for the existing party repair. Keep repair and automatic resync
 enabled. The host records repair results and wait times in logs\<map_time>\host\TABMP.stability.txt.
-Try a copy of your save first. The NetBird relay is optional and runs separately.
+See docs/background-catchup.zh-CN.md in the source archive. The NetBird relay is optional and runs separately.
 
 Original version history
 

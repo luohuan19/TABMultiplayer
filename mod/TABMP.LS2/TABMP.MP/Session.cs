@@ -57,6 +57,7 @@ public sealed partial class Session
 		/// <summary>Advertised in Hello. Older 0.20.2 clients have no party repair extension.</summary>
 		public bool CanRepairParty;
 		public bool CanRepairLevel;
+		public bool CanCatchUp;
 
 		/// <summary>The connection the save was sent to early (the rest goes to the same connection only).</summary>
 		public Peer Early;
@@ -595,6 +596,7 @@ public sealed partial class Session
 			{
 				return false;
 			}
+			if (s.CatchingUp) return true;
 			if (s.State == SessionState.Running && s.Lock != null)
 			{
 				return false;
@@ -705,6 +707,7 @@ public sealed partial class Session
 	{
 		get
 		{
+			if (_replay != null) return true;
 			if (Replaying)
 			{
 				return Cfg.Fast;
@@ -851,6 +854,7 @@ public sealed partial class Session
 	/// <summary>Clears the per-game co-op state, keeping the connection, so the next game (or resync) can start.</summary>
 	private void CoopResetForNextGame()
 	{
+		ClearBackground();
 		_coopWait = 0;
 		_coopFilesReady = false;
 		_coopOutFrames = 0;
@@ -911,7 +915,7 @@ public sealed partial class Session
 		_peer = null;
 		_helloDone = false;
 		_sentHello = false;
-		if (IsClient) _partyRound = 0;
+		if (IsClient) _partyRound = _recoveryRound = 0;
 		_announcedConnect = false;
 		_peerVersion = "";
 		CoopInit();
@@ -1026,9 +1030,11 @@ public sealed partial class Session
 					{
 						w.Write(PartyRepairCapability);
 						w.Write(LevelRepairCapability);
+						if (Cfg.BackgroundCatchUp && Cfg.ChecksumInterval == 1) w.Write(BackgroundCapability);
 					}
 				});
 			}
+			if (IsClient) ClientRecoveryPump();
 			MsgType type;
 			byte[] data;
 			while (_peer.TryReceive(out type, out data))
@@ -1480,12 +1486,21 @@ public sealed partial class Session
 				}
 			}
 			break;
+		case MsgType.CatchUp:
+			OnRecovery(r);
+			break;
 		case MsgType.InputN:
 		{
 			int player3 = r.ReadByte();
 			long tick2 = r.ReadInt64();
 			List<NetCommand> cmds2 = NetCommand.ReadList(r);
-			(Lock as LockstepN)?.ReceiveFrom(player3, tick2, cmds2);
+			var live = LiveParty;
+			if (live != null && live.IsIn(player3) && tick2 > live.Committed(player3) + 1)
+			{
+				_journal?.Invalidate();
+				if (CatchingUp) { FailClientRecovery("input gap"); break; }
+			}
+			live?.ReceiveFrom(player3, tick2, cmds2);
 			break;
 		}
 		case MsgType.Roster:
@@ -1513,7 +1528,7 @@ public sealed partial class Session
 		{
 			int player4 = r.ReadByte();
 			long num10 = r.ReadInt64();
-			(Lock as LockstepN)?.Drop(player4, num10);
+			LiveParty?.Drop(player4, num10);
 			CoopNote($"{Pings.NameOf(player4)} left: dropped after tick {num10}");
 			ShowNotice("CO-OP: " + Pings.NameOf(player4) + " left - the game continues without them", 10000);
 			break;
@@ -1528,6 +1543,7 @@ public sealed partial class Session
 		case MsgType.PauseState:
 		{
 			bool flag = r.ReadBoolean();
+			if (CatchingUp) { _hostPaused = flag; break; }
 			if (EndGame.Active)
 			{
 				Log.Info("Co-op: the other player's " + (flag ? "pause" : "unpause") + " ignored (the game has ended here)");
@@ -1546,6 +1562,13 @@ public sealed partial class Session
 			long num14 = r.ReadInt64();
 			int num15 = r.ReadByte();
 			NetCommand netCommand = NetCommand.Read(r);
+			if (_replay != null)
+			{
+				try { _replay.ReceiveBetween(num14, num15, netCommand); }
+				catch (Exception ex) { FailClientRecovery(ex.Message); }
+				break;
+			}
+			_journal?.Between(num14, num15, netCommand);
 			long num16 = Lock?.NextTick ?? (-1);
 			if (num16 != num14)
 			{
@@ -1562,6 +1585,13 @@ public sealed partial class Session
 		{
 			long num13 = r.ReadInt64();
 			ulong value = r.ReadUInt64();
+			_lastHostTick = num13;
+			if (_replay != null)
+			{
+				try { _replay.Confirm(num13); }
+				catch (Exception ex) { FailClientRecovery(ex.Message); }
+				break;
+			}
 			_theirHashes[num13] = value;
 			CoopCompare(num13);
 			break;
@@ -1628,6 +1658,7 @@ public sealed partial class Session
 				HostResync(text4);
 				break;
 			}
+			if (CatchingUp) ParkLocalPlayer();
 			Log.Info("Co-op: the host resyncs: " + text4);
 			if (State == SessionState.Running)
 			{
@@ -3017,6 +3048,7 @@ public sealed partial class Session
 				PartyLost(item, "the connection was lost" + ((item.P.Error != null) ? (" (" + item.P.Error + ")") : ""));
 			}
 		}
+		HostRecoveryPump();
 		RepairPump();
 		if (_resyncAt > 0.0 && Now >= _resyncAt)
 		{
@@ -3123,6 +3155,11 @@ public sealed partial class Session
 	/// </summary>
 	private void PartyHandle(PartyPeer pp, MsgType type, BinaryReader r)
 	{
+		if (type == MsgType.CatchUp) { OnRecovery(r, pp); return; }
+		if (pp == _recovering && type != MsgType.InputN && type != MsgType.Ping &&
+			type != MsgType.Pong && type != MsgType.Bye && type != MsgType.GameLog) return;
+		if (State == SessionState.Running && !pp.InGame && pp.Welcomed &&
+			type != MsgType.Ping && type != MsgType.Pong && type != MsgType.Bye && type != MsgType.GameLog) return;
 		switch (type)
 		{
 		case MsgType.Hello:
@@ -3137,6 +3174,8 @@ public sealed partial class Session
 				&& r.ReadInt32() == PartyRepairCapability;
 			pp.CanRepairLevel = pp.CanRepairParty && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
 				&& r.ReadInt32() == LevelRepairCapability;
+			pp.CanCatchUp = pp.CanRepairLevel && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
+				&& r.ReadInt32() == BackgroundCapability;
 			string reason = ((num2 != 10) ? $"protocol {num2} (host {10})" : ((text != (TABMP.ModInfo.Version)) ? ("TABMP " + text + (" (host " + TABMP.ModInfo.Version + ")")) : EngineRefusal(text2)));
 			int slot = -1;
 			if (reason == null)
@@ -3180,7 +3219,12 @@ public sealed partial class Session
 			// A player joining a running game gets in through a resync.
 			if (State == SessionState.Running && InLevel() && !EndGame.Active)
 			{
-				HostResync(pp.Label + " joined", PartyReload.Joined);
+				if (DeferMidgameJoin)
+				{
+					Log.Info("Background catch-up: deferred a mid-game join until manual resync");
+					ShowNotice(pp.Label + " connected. Ctrl+Shift+R to include waiting players.", 10000);
+				}
+				else HostResync(pp.Label + " joined", PartyReload.Joined);
 			}
 			break;
 		}
@@ -3193,7 +3237,7 @@ public sealed partial class Session
 			r.ReadByte();
 			long tick = r.ReadInt64();
 			List<NetCommand> cmds = NetCommand.ReadList(r);
-			if (pp.InGame)
+			if (pp.InGame && AdmitRecoveryInput(pp, tick))
 			{
 				(Lock as LockstepN)?.ReceiveFrom(pp.Slot, tick, cmds);
 				int slot2 = pp.Slot;
@@ -3340,6 +3384,7 @@ public sealed partial class Session
 			return;
 		}
 		Log.Info("Co-op: " + pp.Label + " " + why);
+		RecoveryPeerLeft(pp);
 		if (pp.InGame) _partyStats?.Drop();
 		if (pp.InGame && State == SessionState.Running && Lock is LockstepN lockstepN)
 		{
@@ -3693,6 +3738,11 @@ public sealed partial class Session
 			End("left the level");
 			return;
 		}
+		if (CatchingUp)
+		{
+			if (_replay != null && DXGame.Current.Paused) SetLocalPaused(false);
+			return;
+		}
 		EndGame.Frame();
 		Mayors.ForceKeyFrame();
 		Fallen.KeyFrame();
@@ -3927,7 +3977,8 @@ public sealed partial class Session
 			}
 			else
 			{
-				BeginReplay();
+				try { BeginReplay(); }
+				catch (Exception ex) when (_replay != null) { FailClientRecovery(ex.Message); }
 			}
 		}
 		else if (Recording && State != SessionState.Saving && State != SessionState.Loading)
@@ -4553,7 +4604,9 @@ public sealed partial class Session
 				Stopwatch sw = Stopwatch.StartNew();
 				PhysicsRebuild.ReconcileWalls(list);
 				long tWalls = sw.ElapsedMilliseconds;
-				string text3 = StateSync.Apply(data);
+				string text3 = StateSync.Apply(data, out int missing, out int extra);
+				if (_replay != null && (missing != 0 || extra != 0))
+					throw new InvalidDataException($"Start state mismatch ({missing} missing, {extra} extra)");
 				Log.Info("Recorded start state applied: " + text3 + $" (walls {tWalls} ms, entity state {sw.ElapsedMilliseconds - tWalls} ms)" + ResyncT);
 				_report.AppendLine("  recorded start state applied: " + text3);
 			}
@@ -4565,6 +4618,7 @@ public sealed partial class Session
 		}
 		catch (Exception ex)
 		{
+			if (_replay != null) throw;
 			Log.Error("Applying the recorded start state failed", ex);
 			_report.AppendLine("  applying the recorded start state FAILED: " + ex.Message);
 		}
@@ -4600,7 +4654,8 @@ public sealed partial class Session
 		SimContext.FastReseed = Cfg.FastPaths;
 		if (IsClient)
 		{
-			CoopClientReady(seed, nextId, delay);
+			if (_replay != null) StartReplayTicks(seed, nextId, delay);
+			else CoopClientReady(seed, nextId, delay);
 			return;
 		}
 		BeginLockstep(seed, nextId, delay, paused: false, replay: true);
@@ -4794,7 +4849,7 @@ public sealed partial class Session
 		_expectingLoad = true;
 		_levelShownPending = false;
 		// 0.11.4: the joining player's resync loads seamlessly too (it went round the main menu: about 6 s more)
-		if (InLevel() && (Recording || (IsClient && Coop && _incomingResync)) && name == RecSave && Cfg.SeamlessReload && SeamlessReload.Available && RenderHealthy())
+		if (InLevel() && (Recording || (IsClient && Coop && (_incomingResync || _replay != null))) && name == RecSave && Cfg.SeamlessReload && SeamlessReload.Available && RenderHealthy())
 		{
 			Log.Info("Reloading the start state from the level (seamless: no main menu)" + ResyncT);
 			_seamless = true;
@@ -4978,7 +5033,7 @@ public sealed partial class Session
 	/// Starts the lockstep: the session seed and next id, clears every per-game cache (deferred work, paths, checksums,
 	/// pools) so all players start equal, creates the lockstep (2 players or a 3+ player roster) and starts the driver.
 	/// </summary>
-	private void BeginLockstep(ulong seed, long nextId, int delay, bool paused, bool replay)
+	private void BeginLockstep(ulong seed, long nextId, int delay, bool paused, bool replay, CatchUpReplay recovering = null)
 	{
 		Driver.ResetOrder();
 		Watch.Reset();
@@ -5009,7 +5064,8 @@ public sealed partial class Session
 		Paths.CacheHits = (Paths.CacheResets = (Paths.CacheResetsIgnored = (Paths.OutsideRequests = 0L)));
 		OutsideTouch.Reset();
 		ILockstep @lock;
-		if (!Coop || !Party)
+		if (recovering != null) @lock = recovering;
+		else if (!Coop || !Party)
 		{
 			ILockstep lockstep = new Lockstep(Me, delay, 0L, !Coop, replay);
 			@lock = lockstep;
@@ -5020,13 +5076,14 @@ public sealed partial class Session
 			@lock = lockstep;
 		}
 		Lock = @lock;
-		CoopBegin();
-		if (Coop)
+		if (recovering == null)
 		{
-			RecordSeed();
+			CoopBegin();
+			if (Coop) RecordSeed();
 		}
 		Ownership.Begin(DXGame.Current);
 		Colonies.Begin(DXGame.Current);
+		if (recovering == null) BeginBackground();
 		Driver.Begin(DXGame.Current);
 		Driver.DeferredRanFor = -1L;
 		State = SessionState.Running;
@@ -5044,7 +5101,7 @@ public sealed partial class Session
 	/// <summary>Queues a command from this player for the lockstep (ignored in a replay, which runs the recorded ones).</summary>
 	public void QueueCommand(CmdKind kind, byte[] data)
 	{
-		if (Lock != null && !Replaying)
+		if (Lock != null && !Replaying && !CatchingUp)
 		{
 			Lock.Queue((ushort)kind, data, (long)Now);
 		}
@@ -5062,6 +5119,7 @@ public sealed partial class Session
 	/// <summary>The commands that run in tick <paramref name="n"/>: written to the recording.</summary>
 	public void OnTickCommands(long n, List<NetCommand> cmds)
 	{
+		if (_replay == null) _journal?.Tick(n, cmds);
 		if (Recording)
 		{
 			_w?.Commands(n, 0, cmds);
@@ -5126,6 +5184,7 @@ public sealed partial class Session
 	/// <summary>Called by the driver between ticks: records / follows the camera, and in a replay runs the recorded events for this point.</summary>
 	public void BetweenTicks(long n, int phase)
 	{
+		if (_replay != null) { _replay.RunBetween(n, phase, ExecuteBetween); return; }
 		if (phase == 2)
 		{
 			CameraTick(n);
@@ -5260,6 +5319,7 @@ public sealed partial class Session
 	/// </summary>
 	public void OnChecksum(long tick, ulong hash)
 	{
+		if (_replay != null) { ReplayChecksum(tick, hash); return; }
 		if (_w == null || State != SessionState.Running)
 		{
 			return;
@@ -5653,6 +5713,7 @@ public sealed partial class Session
 	/// <summary>This player paused or unpaused: sent to the other player(s); a pending automatic resume is cancelled.</summary>
 	public void OnLocalPauseChanged(bool paused)
 	{
+		if (CatchingUp) return;
 		if (_autoResumeAt > 0.0) { _autoResumeAt = 0.0; Log.Info("Co-op: the automatic resume is off (a player paused or unpaused)"); }
 		if (Coop)
 		{

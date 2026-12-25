@@ -229,6 +229,8 @@ RECORDING NAMES
                               straight from the level.
   --serial-capture            Test (A/B): the start state's unit capture (game start and every resync) runs on one core,
                               as before 0.11.2, instead of all cores but one.
+  --background-catchup        Experimental 3-8 player shared colony. Enable on every PC for this launch only.
+                              One diverging client reloads and replays while others continue. Use a test save.
   --test-wood N               Test on a shared colony. Adds 10 wood on this joining client only after tick N.
   --test-desync N             Test (0.11.1): the joining player's game moves one zombie a little after tick N, so the
                               two games go out of step - to check the automatic desync report (desync-report-*.txt in

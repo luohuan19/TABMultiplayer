@@ -1,9 +1,11 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
-**0.20.2-stability.1** · [中文安装与测试指南](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md) · [对照测试方案](docs/coop-stability-plan.zh-CN.md)
+**0.20.2-catchup.1** · [后台追帧安装与测试](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
 
 This experimental branch of [Tanaille/TABMultiplayer](https://github.com/Tanaille/TABMultiplayer)
-adds multiplayer repair and host reports. Build it once on Windows and share the same zip with the group.
+adds opt-in background replay for one desynced client in a shared colony. The other players can keep playing.
+The prototype has passed simulations and still needs testing in the game. Use a copy of your save.
+Build it once on Windows and share the same zip with the group.
 The optional relay builds separately on Linux.
 
 A fan-made co-op multiplayer mod for **They Are Billions**: two or more players run the same colony together over
@@ -29,15 +31,15 @@ This mod adds co-op multiplayer functionality to They Are Billions.
 - **Seeing your partner:** their order markers, building placements ("ghosts") and map pings in their colour.
 - **Larger maps:** up to twice the normal map's area, with options for how many zombies they get and of which
   types (see [docs/map-size-and-zombies.md](docs/map-size-and-zombies.md)).
-- **The launcher:** it remembers your settings, keeps a list of the maps you've played, installs updates from the
-  GitHub releases and builds bug reports.
+- **The launcher:** it remembers your settings, keeps a list of the maps you've played and builds bug reports.
+  Automatic updates are disabled for this experimental build.
 
 ## Installing and playing
 
-1. Download the [develop source](https://github.com/luohuan19/TABMultiplayer/archive/refs/heads/develop.zip),
-   extract it and follow [Building from source](#building-from-source). Give each player a copy of
-   `dist\TABMP-0.20.2-stability.1.zip` to extract into a fresh folder.
-2. Start **They Are Billions Unofficial Multiplayer Mod.exe**. The first time it launches, it finds the game by itself or, failing that, lets
+1. Follow [Building from source](#building-from-source) in this checkout. Give each player a copy of
+   `dist\TABMP-0.20.2-catchup.1.zip` to extract into a fresh folder.
+2. Run **Start-Background-Catchup.cmd** on every PC to opt in for this session. For ordinary party repair,
+   start **They Are Billions Unofficial Multiplayer Mod.exe** directly. The first time it launches, it finds the game by itself or, failing that, lets
    you specify where it is installed.
 3. **Host:** pick Host, configure the map settings in **Game setup**, then copy the invite link and send it to the other player(s). Start a game.
 
@@ -51,7 +53,16 @@ forwarding. Consult your router/firewall manual for help configuring port forwar
 
 `README-TABMP.txt` in the release has the version history, and `COMMAND-LINE.txt` lists the command-line options.
 
-### Party repair in this source build
+### Background catch-up
+
+Use a shared colony, 3–8 players, matching game builds, per-tick checksums, repair and automatic resync.
+If exactly one client's checksum differs, that client reloads its local copy of the last shared start and
+replays buffered orders while the host and other clients keep playing. It must replay faster than the
+live game and match eight consecutive host checksums near the current tick. A client that cannot rejoin
+waits for a manual resync (Ctrl+Shift+R on the host) or the next game. See the
+[test guide](docs/background-catchup.zh-CN.md) for time limits and logs.
+
+### Default party repair
 
 For 3–8 players, build this checkout and use it on every PC. With automatic resync and repair enabled,
 the host holds everyone at one tick and sends corrections only to clients that still differ. For a shared

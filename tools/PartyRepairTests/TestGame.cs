@@ -15,6 +15,7 @@ namespace TABMP.Net
 	internal sealed class Peer
 	{
 		internal readonly ConcurrentQueue<byte[]> Sent = new();
+		internal readonly ConcurrentQueue<byte[]> RecoveryMessages = new();
 		internal bool Connected = true;
 		public void Send(MsgType type, Action<BinaryWriter> write)
 		{
@@ -22,6 +23,7 @@ namespace TABMP.Net
 			using var writer = new BinaryWriter(bytes);
 			write(writer);
 			if (type == MsgType.DesyncDump) Sent.Enqueue(bytes.ToArray());
+			if (type == MsgType.CatchUp) RecoveryMessages.Enqueue(bytes.ToArray());
 		}
 	}
 }
@@ -43,6 +45,7 @@ namespace TABMP.Sim
 
 	internal static class Checksum
 	{
+		public static void Clear() {}
 		internal static int[,] Activity(object level) => null;
 		internal struct Row { internal ulong Id; internal uint X, Y; internal int Type; }
 		internal class Snapshot
@@ -107,16 +110,22 @@ namespace TABMP.Sim
 		public static byte[] Capture() => Array.Empty<byte>();
 		public static string CompareAndApply(byte[] grid, bool apply) => "same";
 	}
-	internal static class Paths { public static int ClearCache() => ++World.Active.PathResets; }
+	internal static class Paths { public static int ClearCache() => ++World.Active.PathResets; public static void Clear() {} }
+	internal static class LevelStats { public static void End() {} }
+	internal static class TraceDump { public static void Close() {} }
+	internal static class DrawTrace { public static void Close() {} }
+	internal static class Deferred { public static void Clear() {} }
 	internal static class Driver
 	{
 		public static bool InTick => false;
+		public static void SettlePhysics() {}
 		public static long RebuildPhysicsAt { set => World.Active.Rebuild = value; }
 	}
 	internal static class SimContext
 	{
 		public static bool IsPrivate(ulong id) => false;
 		public static long NextId { get; set; }
+		public static bool Active, DeterministicLoad;
 	}
 }
 
@@ -125,6 +134,7 @@ namespace DXVision
 	internal enum DXBodyType { Static = 1 }
 	internal class DXGame
 	{
+		public bool Paused { get; set; }
 		public static DXGame Current => new();
 		public DXEntity GetEntityByID(ulong id) => new();
 	}
@@ -152,6 +162,8 @@ namespace TABMP.Game
 	using DXVision;
 	internal static class Engine
 	{
+		public static MethodInfo WaitForGameLogic => typeof(Engine).GetMethod(nameof(Wait));
+		public static void Wait() {}
 		public static Task TaskLogic(DXGame game) => null;
 		public static DXEntity[] Entities(DXGame game) => Array.Empty<DXEntity>();
 	}
@@ -179,7 +191,12 @@ namespace TABMP.MP
 		public static object StateOf(int i) => null;
 		public static IEnumerable<(string name, object value, FieldInfo f)> PlayerValues(int i) => Array.Empty<(string, object, FieldInfo)>();
 	}
-	internal static class EndGame { public static bool Active => false; }
+	internal static class EndGame { public static bool Active => false; public static void Reset() {} }
+	internal static class Fallen { public static void Reset() {} }
+	internal static class Mayors { public static void Reset() {} }
+	internal static class Ghosts { public static void Reset() {} }
+	internal static class SeamlessReload { public static bool Armed; }
+	internal static class SaveFilter { public static bool Enforce; }
 	internal static class Log
 	{
 		public static void Info(string text) {}
@@ -195,6 +212,7 @@ namespace TABMP.MP
 			public int Slot;
 			public string Label => Slot.ToString();
 			public bool InGame = true, CanRepairParty = true, CanRepairLevel = true;
+			public bool CanCatchUp = true;
 			public Dictionary<long, ulong> Hashes = new();
 			public long Compared, FirstDesync = -1;
 		}
@@ -202,7 +220,25 @@ namespace TABMP.MP
 		private readonly List<PartyPeer> _pp = new();
 		private IEnumerable<PartyPeer> InGame => _pp.Where(p => p.InGame && p.P.Connected);
 		private readonly Peer _peer = new();
-		private (bool Repair, bool AutoResync, bool RepairNeighbours) Cfg = (true, true, false);
+		private (bool Repair, bool AutoResync, bool RepairNeighbours, bool BackgroundCatchUp, int ChecksumInterval)
+			Cfg = (true, true, false, false, 1);
+		private ulong _cSeed = 17;
+		private int _cDelay, _loadRetries, Me, _loads;
+		private long _cNextId;
+		private bool MixedBuilds, _expectingLoad;
+		private string Status, _recDir = ".", _pendingLoad, _waitIntroFor;
+		private double _loadRequestedAt;
+		private IDisposable _w;
+		private readonly string[] StartFiles = Array.Empty<string>();
+		private readonly Dictionary<long,ulong> _theirHashes = new(), _myBuckets = new();
+		private void SetLocalPaused(bool paused) {}
+		private void StartReplayLoad() { _loads++; State = SessionState.Loading; }
+		private void BeginLockstep(ulong seed, long nextId, int delay, bool paused, bool replay, CatchUpReplay recovering)
+		{
+			Lock = recovering;
+			State = SessionState.Running;
+		}
+		private void CoopAbort(string reason) { ClearBackground(); Lock = null; State = SessionState.Idle; }
 		private readonly Dictionary<long,ulong> _myHashes = new();
 		private readonly Stopwatch _resyncClock = new();
 		private const byte DumpSnap = 1, DumpDeep = 2;
@@ -216,7 +252,7 @@ namespace TABMP.MP
 		private byte[] _theirDeep;
 		private ILockstep Lock;
 		private SessionState State = SessionState.Running;
-		private bool Party => Lock is LockstepN;
+		private bool Party => Lock is LockstepN || Lock is CatchUpReplay;
 		private bool HostMode;
 		private bool IsClient => !HostMode;
 		private bool InLevel() => true;

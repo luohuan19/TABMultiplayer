@@ -448,6 +448,7 @@ public static class Driver
 				return;
 			}
 			int num = ((!instance.Unpaced) ? 1 : Math.Max(1, Config.Current.TicksPerFrame));
+			if (@lock is CatchUpReplay) num = 4;
 			for (int i = 0; i < num; i++)
 			{
 				if (i > 0)
@@ -515,6 +516,8 @@ public static class Driver
 			s.OnTraceHash(result.Item1, result.Item2);
 		}
 		long i = ls.NextTick;
+		// During recovery even phase-1 events and deferred work must wait for the host's tick.
+		if (ls is CatchUpReplay recovery && !recovery.CanRun(i)) return false;
 		// 0.17.1: a physics step started last frame for tick i is finished by tick i's task (RunTickBody), not here.
 		long since = (Profiler.On ? Profiler.T : 0);
 		s.BetweenTicks(i, 1);

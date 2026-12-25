@@ -9,5 +9,6 @@
     <Compile Include="$(Mod)/TABMP.MP/Repair.cs;$(Mod)/TABMP.MP/PartyRepair.cs;$(Mod)/TABMP.MP/SessionState.cs" />
     <Compile Include="$(Mod)/TABMP.Net/NetCommand.cs;$(Mod)/TABMP.Net/MsgType.cs" />
     <Compile Include="$(Mod)/TABMP.MP/PartyStability.cs" />
+    <Compile Include="$(Mod)/TABMP.MP/CatchUp.cs;$(Mod)/TABMP.MP/BackgroundCatchUp.cs;$(Mod)/TABMP.MP/BackgroundClient.cs" />
   </ItemGroup>
 </Project>
