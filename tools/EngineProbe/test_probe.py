@@ -1,0 +1,82 @@
+"""Checks that do not require a game install, a display, or a Wine prefix."""
+
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from xml.etree import ElementTree
+import shutil
+
+from check_replay import ROW, check_clock, compare
+from prepare import prepare
+from rates import window
+
+
+class ReplayChecks(TestCase):
+    def test_ordered_rows_and_prefix(self):
+        self.assertEqual(ROW.size, 528)
+        first, second = (ROW.pack(i, *range(65)) for i in (0, 1))
+        data = first + second
+        compare(BytesIO(data), BytesIO(first), 1)
+        compare(BytesIO(data), BytesIO(data), 2)
+        for invalid in (first, data[:-1], data + first, first * 2, second + first,
+                        data[:-1] + b'\xff', first + second[:8] + b'\xff' + second[9:]):
+            with self.assertRaises(ValueError):
+                compare(BytesIO(data), BytesIO(invalid), 2)
+
+    def test_clock_must_take_over_and_stop_drawing(self):
+        lines = [
+            'HEADLESS platform selected',
+            'HEADLESS images=10 drawRequests=200 bitmaps=1',
+            'CLOCK PROBE took over at 0, thread=1',
+            'HEADLESS images=10 drawRequests=200 bitmaps=1',
+            'CLOCK PROBE tick=900 advanced=900 elapsedMs=30317 TPS=29.686',
+            'Replay finished: MATCH: all 900 compared ticks (0..899)',
+        ]
+        correct = '\n'.join(lines)
+        self.assertEqual(check_clock(correct, 900), (30317, 0))
+        with_handles = correct.replace('images=10', 'images=2', 1)
+        self.assertEqual(check_clock(with_handles, 900), (30317, 8))
+        with self.assertRaises(ValueError):
+            check_clock(with_handles, 900, strict_images=True)
+        for invalid in (correct.replace('at 0,', 'at 4,'), correct.replace('advanced=900', 'advanced=895'),
+                        correct.replace('drawRequests=200', 'drawRequests=199', 1),
+                        correct.replace('bitmaps=1', 'bitmaps=0', 1),
+                        correct.replace('MATCH', 'DIVERGED'), correct + '\nDIVERGED at tick 0'):
+            with self.assertRaises(ValueError):
+                check_clock(invalid, 900)
+
+    def test_rate_window_excludes_pauses_gaps_and_resets(self):
+        def sample(t, n):
+            return f'{t} stats: logic 30.0 ticks/s, game time x1.00 of wall, tick {n}, entities 50, paused=False'
+
+        a = sample('23:59:55.000', 30)
+        b = sample('00:00:05.000', 330)
+        c = sample('00:00:15.000', 630)
+        self.assertEqual(len(window([a, b, c], 2)), 3)
+        for bad in (c.replace('False', 'True'), sample('00:00:25.000', 930), b, sample('00:00:15.000', 1)):
+            with self.assertRaises(ValueError):
+                window([a, b, bad], 2)
+
+
+class IsolatedBuild(TestCase):
+    def test_copy_only(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = Path(__file__).resolve().parents[2]
+            for rel in ('mod/TABMP.LS2/TABMP/Boot.cs', 'mod/TABMP.LS2/TABMP.LS2.csproj',
+                        'mod/TABMP.LS2.Launcher/TABMP.LS2.Launcher.csproj',
+                        'tools/EngineProbe/SceneDrawProbe.cs', 'tools/EngineProbe/NullPlatform.cs',
+                        'tools/EngineProbe/ReplayClock.cs'):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source / rel, root / rel)
+            before = (root / 'mod/TABMP.LS2/TABMP/Boot.cs').read_bytes()
+            copy = prepare(root)
+            self.assertNotEqual(copy, prepare(root))
+            self.assertEqual(before, (root / 'mod/TABMP.LS2/TABMP/Boot.cs').read_bytes())
+            mod = copy / 'mod/TABMP.LS2'
+            self.assertTrue((mod / 'NullPlatform.cs').exists())
+            self.assertEqual((mod / 'TABMP/Boot.cs').read_text(encoding='utf-8').count('ReplayClock.Install(cfg);'), 1)
+            ref = ElementTree.parse(mod / 'TABMP.LS2.csproj').findtext('.//HintPath')
+            self.assertEqual((mod / ref.replace('$(MSBuildThisFileDirectory)', '')).resolve(),
+                             (root / 'refs/DXVision.woven.dll').resolve())

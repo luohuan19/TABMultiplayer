@@ -1,0 +1,98 @@
+using System;
+using System.Diagnostics;
+using System.Threading;
+using DXVision;
+using HarmonyLib;
+using TABMP.Game;
+using TABMP.MP;
+using TABMP.Sim;
+
+namespace TABMP;
+
+// Offline only. After loading, run the lockstep driver on the engine thread without
+// returning to the window loop. Keep the original tick, physics, and checksum code.
+internal static class ReplayClock
+{
+    static bool active;
+    static long limit;
+    static bool accelerated;
+    static bool headless;
+
+    public static void Install(Config cfg)
+    {
+        string mode = Environment.GetEnvironmentVariable("TABMP_ENGINE_PROBE");
+        headless = mode == "headless" || mode == "headless-fast";
+        if (!headless && mode != "clock" && mode != "clock-fast") return;
+        if (cfg.Mode != Mode.Replay || cfg.MaxTicks <= 0 || cfg.MaxTicks > 100000 ||
+            cfg.LiveInput || cfg.CameraJitter != 0 || !cfg.QuitAtEnd || cfg.ResultDialog)
+            throw new InvalidOperationException("The clock probe requires a bounded unattended replay.");
+        accelerated = mode == "clock-fast" || mode == "headless-fast";
+        // Session.Pump can make the level ready in the middle of a desktop
+        // frame. Keep pacing on there so Step only establishes its time anchor.
+        // Enabling fast replay early lets that frame consume tick zero.
+        cfg.Fast = false;
+        cfg.TicksPerFrame = cfg.FramesPerTick = 1;
+        limit = cfg.MaxTicks;
+        var render = AccessTools.Method(typeof(DXGame), "OnRender", Type.EmptyTypes)
+            ?? throw new MissingMethodException("DXGame.OnRender");
+        var h = new Harmony("tabmp.diagnostics.clock");
+        h.Patch(render, prefix: new HarmonyMethod(typeof(ReplayClock), nameof(BeforeRender)));
+        if (headless) NullPlatform.Install();
+        Log.Info($"CLOCK PROBE armed, accelerated={accelerated}, limit={limit}");
+    }
+
+    static bool BeforeRender()
+    {
+        if (active) throw new InvalidOperationException("Unexpected nested render during clock test");
+        if (!Session.LockstepRunning || !(DXScene.Current?.RootObject is DXIsometricGridObject))
+            return true;
+        active = true;
+        try
+        {
+            Run(DXGame.Current);
+        }
+        catch (Exception ex)
+        {
+            Log.Error("CLOCK PROBE stopped", ex);
+        }
+        // FinishReplay exits normally with the stock exit code. Returning here
+        // means we lost the session or the replay failed to finish.
+        Environment.Exit(3);
+        return false;
+    }
+
+    static void Run(DXGame game)
+    {
+        Engine.WaitForGameLogic.Invoke(game, null);
+        Smooth.End();
+        long first = Driver.TicksRun;
+        if (first != 0)
+            throw new InvalidOperationException($"Replay advanced {first} ticks before takeover");
+        if (accelerated) Session.Instance.Cfg.Fast = true;
+        long previous = first;
+        long progressAt = 0;
+        if (headless) NullPlatform.Report();
+        var timer = Stopwatch.StartNew();
+        Log.Info($"CLOCK PROBE took over at {first}, thread={Thread.CurrentThread.ManagedThreadId}");
+        while (Session.LockstepRunning && ReferenceEquals(game, DXGame.Current))
+        {
+            Driver.OnFrame(game);
+            Engine.WaitForGameLogic.Invoke(game, null);
+            long tick = Driver.TicksRun;
+            if (tick == previous)
+            {
+                if (timer.ElapsedMilliseconds - progressAt > 15000)
+                    throw new TimeoutException($"No tick progress at {tick}");
+                Thread.Sleep(1);
+                continue;
+            }
+            if (tick != previous + 1 || tick > limit)
+                throw new InvalidOperationException($"Unexpected tick advance from {previous} to {tick}");
+            previous = tick;
+            progressAt = timer.ElapsedMilliseconds;
+            if (headless && tick == limit) NullPlatform.Report();
+            if (tick == limit || (tick - first) % 300 == 0)
+                Log.Info($"CLOCK PROBE tick={tick} advanced={tick-first} elapsedMs={progressAt} TPS={(tick-first)/timer.Elapsed.TotalSeconds:F3}");
+        }
+    }
+}

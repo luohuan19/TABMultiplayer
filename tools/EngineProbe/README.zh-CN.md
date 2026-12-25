@@ -1,0 +1,72 @@
+# 云端引擎离线测速
+
+本工具使用 GOG 1.1.4 和 `catchup.7` 验证无显示冷启动、模拟速度和回放一致性。实验结果和限制见仓库的[云端权威模拟设计](../../docs/authority-server.zh-CN.md)。普通构建不引用本目录。工具不提供房间服务，无法接受玩家加入。不要用实验文件覆盖玩家安装目录。
+
+## 在 Linux 上复测无头回放
+
+使用已装好 Wine 和微软 .NET Framework 4.8 的独立 64 位测试前缀。在不挂载个人目录、不对外联网的测试容器中运行。验证机使用 Wine 9 和默认的 `Z:` 盘映射。只使用你自己的游戏和录制副本，不要传入正式存档。测试会写入测试账户的临时存档槽和录制目录中的新回放子目录。
+
+1. 准备含 `TheyAreBillions.exe` 的游戏目录，以及一次单机录制的完整副本。后者需包含 `header.txt`、`session.zxsav`、`session.zxcheck`、`start.bin`、`grid.bin`、`hashes.bin`、`commands.bin` 等文件。只有存档对时，先按下面的开局对照制作录制。
+2. 解压诊断包，进入 `run-headless.sh` 所在目录。若从源码构建，先完成下一节，再设置 `TABMP_PROBE_BIN` 指向诊断版 EXE 所在的目录。
+3. 按以下示例替换路径。最后一个参数是要核对的帧数，不能超过录制长度，最大 100,000。示例在 30 帧/秒下约有 30 秒模拟时间，另加初始化和读档时间。
+
+```bash
+export WINEPREFIX=/home/probe/prefix
+bash run-headless.sh /home/probe/game /home/probe/recordings/drawcall 900
+```
+
+要测同一录制的不限速执行能力，可在行尾加 `--fast`。该开关只在独立时钟接管后生效，正常测量请省略。回放只处理录制内的指令。此脚本不会安装 Wine、配置网络或启动联机服务。
+
+脚本为这个进程移除显示环境变量，禁用 Wine 的 D3D9、D3D11、DXGI 和 OpenGL 模块，不修改系统设置。启动器仍使用游戏原有的部分初始化代码，Wine 可能报告创建托盘或窗口失败。用退出码和最后的 `CLOCK`、`MATCH` 判断结果。脚本会核对每一帧和每帧的 64 个分组，校验从第 0 帧开始接管，并检查绘制和位图请求计数在模拟期间没有增加。空平台对 `LoadImage` 只返回占位对象。脚本单独报告占位请求次数，使用 `check_replay.py --headless-log 日志路径 --strict-images` 可额外要求占位请求也为零。
+
+## 实验模式
+
+实验副本读取进程环境变量 `TABMP_ENGINE_PROBE`。下列模式只允许带 `--auto --unattended --replay` 和正数 `--max-ticks` 的离线回放。测试期间不要使用实时输入、随机相机或禁止自动退出。常规安装包不识别该变量。
+
+| 模式 | 行为 |
+| --- | --- |
+| 未设置 | 回放保持常规绘制。以 `--record --continue` 启动时使用下面的局部绘制对照 |
+| `clock` | 保留桌面平台初始化，载入后在游戏线程接管原有逻辑驱动 |
+| `headless` | 以空平台执行启动和读档，接管后沿用 Mod 的每秒 30 帧节拍 |
+| `clock-fast`、`headless-fast` | 两种模式的不限速回放，用于检查追帧余量 |
+
+加载阶段仍会经过场景回调，空平台只接收并统计绘制请求，不创建图形设备。小地图加载必须收到有尺寸的位图，工具返回空白内存位图。模拟阶段由游戏主线程直接驱动 `Driver.OnFrame` 并等候异步逻辑结束。没有玩家会话、网络命令接收、房间管理或服务端存档轮换。不能从回放速度推断多人和后期性能。
+
+**资源范围。** 实验使用低画质，游戏账户配置 `Documents/My Games/They Are Billions/Configuration.txt` 中的 `TextureQuality` 设为 `LQ`。测试地图在全部移走图像数据后未能通过小地图生成。保留实际使用的 27 个图像数据文件和其余索引、动画与关卡后，前 900 帧校验通过。此列表只适用于这份录制。复测其他地图时请使用自己的完整安装副本。
+
+## 制作独立的测试副本
+
+在已有编译依赖的 Windows 工作区中，先按仓库说明用自己的游戏生成 `refs\DXVision.woven.dll`。随后从仓库根目录运行以下 PowerShell 命令。
+
+```powershell
+$lab = python tools\EngineProbe\prepare.py
+if ($LASTEXITCODE -ne 0) { throw '生成副本失败' }
+dotnet build (Join-Path $lab 'mod\TABMP.LS2.Launcher\TABMP.LS2.Launcher.csproj') -c Release
+if ($LASTEXITCODE -ne 0) { throw '测试副本构建失败' }
+$exe = Join-Path $lab 'mod\TABMP.LS2.Launcher\bin\Release\net48\They Are Billions Unofficial Multiplayer Mod.exe'
+```
+
+`prepare.py` 在 `dist` 中新建有独立名称的源码副本，只在副本的启动路径安装诊断代码。编译仍引用本机已有的引擎。云主机试验直接在隔离容器中用 Roslyn 编译相同的补丁和启动入口。不要把实验 DLL 覆盖到玩家目录。
+
+## 开局对照
+
+1. 使用单独的测试账户或 Wine 前缀，将 `$game` 指向游戏目录，准备两个新的录制目录。把同一份联机开局快照的 `session.zxsav` 和 `session.zxcheck` 分别复制进去。保留原名。每次录制都会写入目录及测试账户的临时存档槽，勿传入正在使用的存档或录制目录。
+2. 用普通启动器和诊断启动器分别运行下面的命令，每次将 `$run` 设为不同的副本。两次都使用同一套游戏配置和窗口尺寸。云主机使用 Xvfb、CPU 软件渲染、低画质，容器断网。
+
+```powershell
+& $exe --auto --unattended --game-dir $game --window 800x600 --record --continue $run --no-draw-trace
+```
+
+3. 出现录制提示后按空格解除暂停。测试副本从第三个逻辑帧完成后，在当前地图运行期间跳过 `RenderScene` 内的 `DrawScene` 调用，画面可能停留在此前的帧。必须同时看到 `SCENE PROBE skipped`、`paused=False` 和持续增加的 `tick`。暂停时应恢复绘制。测试期间不下令。等待时间要给启动、载入和采样边界留出余量。
+4. 使用 Python 3 运行 `python tools/EngineProbe/rates.py --intervals 60 实验.log`。用 `--intervals 6` 算一分钟。收集完样本，在暂停前复制一份日志。工具按末尾连续的 10 秒统计区间计算逻辑帧差和真实时间差。遇到暂停、帧号停滞或倒退、相邻时间差超出 8～12 秒时重新计数。约 10 秒一次的状态采样无法排除区间内更短的停顿。每段 `stats+` 的最大耗时是单次逻辑计时，未含全部渲染及等待。
+5. 若同目录有同名 `.mem.tsv`，工具也会统计整份资源样本。每行依次为采样时间、平均占用逻辑核数、匿名内存 MiB、交换占用 MiB，用制表符分隔，无表头。试验使用容器 cgroup 的 CPU 时间增量和 5 秒间隔采样。匿名内存不含文件缓存，采样峰值也可能漏掉瞬时峰值。
+
+## 验证回放
+
+两次独立的 `--continue` 会生成不同随机种子。用保留正常绘制的普通启动器读取**跳过绘制那次**的录制目录。这里 `$regular` 是普通启动器路径。
+
+```powershell
+& $regular --auto --unattended --game-dir $game --window 800x600 --replay $run --max-ticks 900 --ticks-per-frame 6 --no-draw-trace
+```
+
+检查 `replay-*` 下的 `report.txt`、比较帧数与录制中对应的 `hashes.bin`。发生偏差时记录首次不一致的帧，并用常规录制和常规回放做对照。无操作录制只能检查这段模拟在现有校验范围内的一致性。仍需有玩家指令、后期尸潮、异构客户端和真实联机测试。
