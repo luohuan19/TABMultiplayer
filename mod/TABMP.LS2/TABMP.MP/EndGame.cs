@@ -129,7 +129,8 @@ public static class EndGame
 	private static void Issue(Session s, bool won)
 	{
 		Log.Info("End test: Ctrl+Shift+" + (won ? "F11 - win" : "F12 - loss") + " queued as a command");
-		s.ShowNotice("End test: the game will be " + (won ? "WON" : "LOST") + " a few ticks from now (on every player's PC)", 5000);
+		s.ShowNotice("End test: the game will be " + (won ? "WON" : "LOST") + " a few ticks from now (on every player's PC)", 5000,
+			zh: "测试将在几帧后让所有玩家" + (won ? "获胜" : "失败"));
 		s.QueueCommand(CmdKind.TestEnd, new byte[1] { won ? ((byte)1) : ((byte)0) });
 	}
 

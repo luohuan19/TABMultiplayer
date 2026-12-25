@@ -838,7 +838,8 @@ public static class Colonies
 			{
 				int num = Session.Instance?.Me ?? (-1);
 				Log.Info($"Colonies: player {j}'s colony has fallen at tick {SimContext.Tick} - out (their orders are dropped; zombies go for the other colonies)");
-				Session.Instance?.ShowNotice((j == num) ? "Your command center has fallen - your colony is out. You can keep watching." : $"Player {j + 1}'s command center has fallen - their colony is out.", 10000);
+				Session.Instance?.ShowNotice((j == num) ? "Your command center has fallen - your colony is out. You can keep watching." : $"Player {j + 1}'s command center has fallen - their colony is out.", 10000,
+					zh: j == num ? "你的指挥中心已沦陷，基地已被淘汰。你可以继续观战。" : $"玩家 {j + 1} 的指挥中心已沦陷，其基地已被淘汰。");
 			}
 		}
 		_out = array2;

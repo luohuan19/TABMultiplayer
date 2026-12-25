@@ -332,7 +332,7 @@ internal static class GameFolder
 		good = false;
 		if (!IsGameDir(gameDir))
 		{
-			return "TheyAreBillions.exe isn't in this folder.";
+			return UiText.Chinese ? "该目录下没有 TheyAreBillions.exe。" : "TheyAreBillions.exe isn't in this folder.";
 		}
 		GameBuild gameBuild = Build(gameDir);
 		if (gameBuild != null)
@@ -348,9 +348,12 @@ internal static class GameFolder
 			catch
 			{
 			}
-			return "They Are Billions found - " + (gameBuild.IsSteam ? "Steam" : "GOG") + ver;
+			return (UiText.Chinese ? "已找到《亿万僵尸》 · " : "They Are Billions found - ") + (gameBuild.IsSteam ? "Steam" : "GOG") + ver;
 		}
-		return "They Are Billions found, but not a build TABMP knows (" + ModInfo.SupportedList + ", 64-bit; fingerprint " + (Md5(gameDir) ?? "?").Substring(0, Math.Min(12, (Md5(gameDir) ?? "?").Length)) + "...). The game won't start with it.";
+		string fingerprint = Md5(gameDir) ?? "?";
+		fingerprint = fingerprint.Substring(0, Math.Min(12, fingerprint.Length));
+		return UiText.Chinese ? $"此版本无法启动。请使用 64 位 GOG V1.1.4 或 Steam 版《亿万僵尸》（当前指纹 {fingerprint}…）。"
+			: $"They Are Billions found, but not a build TABMP knows ({ModInfo.SupportedList}, 64-bit; fingerprint {fingerprint}...). The game won't start with it.";
 	}
 
 	/// <summary>Lets the player pick the game folder (asks again if the folder has no TheyAreBillions.exe); null if cancelled.</summary>
@@ -376,7 +379,7 @@ internal static class GameFolder
 			{
 				return text;
 			}
-			if (MessageBox.Show(owner, "TheyAreBillions.exe isn't in\n" + text + "\n\nPick the folder They Are Billions is installed in (the one with TheyAreBillions.exe).", "TABMP - game folder", MessageBoxButtons.RetryCancel, MessageBoxIcon.Exclamation) != DialogResult.Retry)
+			if (MessageBox.Show(owner, UiText.Chinese ? $"下面的目录没有 TheyAreBillions.exe，请重新选择游戏安装目录。\n\n{text}" : "TheyAreBillions.exe isn't in\n" + text + "\n\nPick the folder They Are Billions is installed in (the one with TheyAreBillions.exe).", LauncherText.FolderTitle, MessageBoxButtons.RetryCancel, MessageBoxIcon.Exclamation) != DialogResult.Retry)
 			{
 				return null;
 			}

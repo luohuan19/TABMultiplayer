@@ -1,6 +1,6 @@
 # 免读档快修、滚动检查点和后台追帧
 
-`0.20.2-catchup.4` 是本地实验版。**单台客户机失步时先保留地图，在内存里核对和修正基地数值。快修不通过才让它自己读档追帧，其他人继续游戏。** 追帧失败且玩家仍在线时，房主用当前进度全员重同步。之前的检查点只供失步电脑回放，不会让整队退回几分钟前。
+`0.20.2-catchup.5` 是本地实验版。**单台客户机失步时先保留地图，在内存里核对和修正基地数值。快修不通过才让它自己读档追帧，其他人继续游戏。** 追帧失败且玩家仍在线时，房主用当前进度全员重同步。之前的检查点只供失步电脑回放，不会让整队退回几分钟前。
 
 已做独立模拟，尚未用 Windows 游戏引擎验证。首次请用存档副本。适用范围为 3～8 人、共享一个基地、游戏引擎和 Mod 版本一致。希望单位失步时短暂停顿、跳过单机读档的队伍，请使用[优先内存修复](memory-repair.zh-CN.md)。双人、多基地、多人同时失步或无法确定只有谁失步时，沿用常规修复流程。
 
@@ -24,16 +24,16 @@
 .\build.cmd -GameDir "C:\Program Files (x86)\Steam\steamapps\common\They Are Billions"
 ```
 
-所有人将构建出的 `dist\TABMP-0.20.2-catchup.4.zip` 解压到各自的新目录。保留每帧校验、自动重同步和局部修复。
+所有人将构建出的 `dist\TABMP-0.20.2-catchup.5.zip` 解压到各自的新目录，双击 `They Are Billions Unofficial Multiplayer Mod.exe`。左侧“失步处理”会记住手动选择。保留每帧校验、自动重同步和局部修复的默认设置。
 
-| 启动方式 | 本次启动的行为 |
-| --- | --- |
-| `Start-Memory-Repair.cmd` | [优先内存修复](memory-repair.zh-CN.md)，单位差异全队同帧短暂停顿，失败全员重同步，跳过单机读档 |
-| `Start-Rolling-Checkpoints.cmd` | 先快修，失败时优先从检查点追帧。客户机会在已有暂停时尝试保存检查点。对应 `--rolling-checkpoints` |
-| `Start-Background-Catchup.cmd` | 先快修，失败时从上次全员载入开始回放。对应 `--background-catchup` |
-| 直接启动 Mod 的 EXE | 常规多人修复，可能全员等待，不启用后台追帧 |
+| 失步处理 | 可选的单次启动脚本 | 效果 |
+| --- | --- | --- |
+| 常规修复 | 无 | 初次启动的默认设置，可能全员等待 |
+| 优先内存修复 | `Start-Memory-Repair.cmd` | [同帧短暂停顿](memory-repair.zh-CN.md)，失败全员重同步，跳过单机读档 |
+| 滚动检查点追帧 | `Start-Rolling-Checkpoints.cmd` | 先快修，失败时优先从检查点追帧。客户机会在已有暂停时尝试保存检查点 |
+| 后台追帧 | `Start-Background-Catchup.cmd` | 先快修，失败时从上次全员载入开始回放 |
 
-- 追帧模式可混用 `Start-Rolling-Checkpoints.cmd` 和 `Start-Background-Catchup.cmd`。有人直接启动 EXE 或选择内存模式时，全队不会启用单机读档追帧。
+- 追帧模式可混用 `Start-Rolling-Checkpoints.cmd` 和 `Start-Background-Catchup.cmd`。有人选择“常规修复”或“优先内存修复”时，全队不会启用单机读档追帧。
 - 房主选 Host、总人数 5 或 6、共享基地。队友选 Join。先通过 NetBird 直连即可。房主日志出现 `Background catch-up: armed` 表示本轮支持追帧。六人局再看 `Quick repair available for 5/5 clients`。启动参数 `--no-quick-repair` 可跳过本机快修，房主加此参数会对全队生效。
 - 使用云端中继时可沿用 `catchup.1` 至 `catchup.3` 的中继程序。新版配套中继只有说明更新。部署方法见 [NetBird 中继说明](../relay/README.md)。开始单机恢复（包括快修）后中继暂停按旧名单提前分发空操作，普通转发继续。下次全员开局时可恢复提前分发。
 
@@ -65,7 +65,7 @@
 
 ```powershell
 dotnet run --project .\tools\PartyRepairTests
-.\tools\multi-test.ps1 -TestQuickRepair -ModDir .\dist\TABMP-0.20.2-catchup.4 -GameDir "C:\Program Files (x86)\Steam\steamapps\common\They Are Billions" -Clients 5 -Minutes 3
+.\tools\multi-test.ps1 -TestQuickRepair -ModDir .\dist\TABMP-0.20.2-catchup.5 -GameDir "C:\Program Files (x86)\Steam\steamapps\common\They Are Billions" -Clients 5 -Minutes 3
 ```
 
 三个测试都会在第 300 帧后只给 C1 增加 10 木材。每次只选一个测试。脚本检查回归后连续 120 帧一致，全程不得有常规全队修复或全员重载。
@@ -74,7 +74,7 @@ dotnet run --project .\tools\PartyRepairTests
 - 换成 `-TestRollingCheckpoint` 可跳过快修。仅给 C1 开启检查点并缩短首轮门槛，机器人房主在第 150 帧左右暂停 7 秒。要求看到保存、确认、读回和前 8 帧复核。
 - `-TestBackgroundCatchUp` 同时跳过快修和检查点，用于对照从上次全员载入开始的回放。
 
-分机实测时让一台客户机在 Diagnostics 中打开 Test keys。直接在该机按一次 `Ctrl+Shift+G` 测试木材偏差，无需等待检查点。要测试读档路径，可加 `--no-quick-repair` 启动，推进超过 5,400 帧后用空格暂停数秒再继续，等日志出现 `Rolling checkpoint confirmed` 后再注入差异。其余玩家持续下令，观察是否有长停顿、重复建造或漏掉操作。
+分机实测时让一台客户机在 “诊断”中打开“测试快捷键”。直接在该机按一次 `Ctrl+Shift+G` 测试木材偏差，无需等待检查点。要测试读档路径，可加 `--no-quick-repair` 启动，推进超过 5,400 帧后用空格暂停数秒再继续，等日志出现 `Rolling checkpoint confirmed` 后再注入差异。其余玩家持续下令，观察是否有长停顿、重复建造或漏掉操作。
 
 房主看 `logs\<地图_时间>\host\TABMP.log` 和同目录的 `TABMP.stability.txt`，客户机看自己的 `TABMP.log`。统计文件记录免读档回归、快修转单机读档、转全员重载和追帧时断线。免读档回归已计入后台恢复成功总数。转全员重载也计入失步重载总数。
 

@@ -2,7 +2,7 @@
 
 适用于 TABMP 0.20.2、协议 10 的 3～8 人合作模式。一台云主机运行一个房间。房主和队友继续使用同一版游戏 Mod。无需向云端复制游戏、存档目录或房间密码。
 
-**内存修复和追帧实验版** 使用配套的 `TABMP-relay-catchup.4.zip` 时，解压和启动方式相同。游戏端统一使用 `0.20.2-catchup.4`，全队运行 `Start-Memory-Repair.cmd` 会在遇到单位差异时停在同一帧进行内存修复。选择后台追帧时，运行 `Start-Rolling-Checkpoints.cmd` 或 `Start-Background-Catchup.cmd` 都会优先在失步电脑上快修，前者还会启用检查点。已有 `catchup.1` 至 `catchup.3` 中继的房间可继续使用原中继。追帧通知到达后，云端切回普通转发，停止按旧名单提前分发空操作。下次全员重新同步时可以再次启用提前分发。详见实验源码的 `docs/memory-repair.zh-CN.md` 和 `docs/background-catchup.zh-CN.md`。
+**内存修复和追帧实验版** 使用配套的 `TABMP-relay-catchup.4.zip` 时，解压和启动方式相同。游戏端统一使用 `0.20.2-catchup.5`，全队在 EXE 启动器左侧选择“失步处理 → 优先内存修复”或运行 `Start-Memory-Repair.cmd` 会在遇到单位差异时停在同一帧进行内存修复。选择后台追帧时，运行 `Start-Rolling-Checkpoints.cmd` 或 `Start-Background-Catchup.cmd` 都会优先在失步电脑上快修，前者还会启用检查点。已有 `catchup.1` 至 `catchup.3` 中继的房间可继续使用原中继。追帧通知到达后，云端切回普通转发，停止按旧名单提前分发空操作。下次全员重新同步时可以再次启用提前分发。详见实验源码的 `docs/memory-repair.zh-CN.md` 和 `docs/background-catchup.zh-CN.md`。
 
 | 位置 | 运行程序 | 连接目标 |
 | --- | --- | --- |

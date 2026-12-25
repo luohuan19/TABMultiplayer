@@ -94,11 +94,11 @@ public sealed partial class Session
 		{
 			if (_repairR >= 0 || _resyncAt > 0.0 || StartRepair(tick)) return;
 			_resyncAt = Now + 3000.0;
-			ShowNotice("CO-OP " + text + " - resyncing in 3 s", 10000);
+			ShowNotice("CO-OP " + text + " - resyncing in 3 s", 10000, zh: $"{pp.DisplayLabel} 从第 {tick} 帧开始失步，3 秒后重新同步");
 		}
 		else
 		{
-			ShowNotice("CO-OP " + text + ". Ctrl+Shift+R resyncs", 30000);
+			ShowNotice("CO-OP " + text + ". Ctrl+Shift+R resyncs", 30000, zh: $"{pp.DisplayLabel} 从第 {tick} 帧开始失步，按 Ctrl+Shift+R 重新同步");
 		}
 	}
 
@@ -130,8 +130,8 @@ public sealed partial class Session
 		_dumpTick = -1L;
 		_reportDone = true;
 		if (!_resyncClock.IsRunning) _resyncClock.Restart();
-		if (_memoryRound) ShowNotice("Checking units with host...", 5000);
-		else ShowNotice("CO-OP: comparing all players and repairing...", 12000);
+		if (_memoryRound) ShowNotice("Checking units with host...", 5000, zh: "正在与房主核对单位状态…");
+		else ShowNotice("CO-OP: comparing all players and repairing...", 12000, zh: "正在比对并修复所有玩家的状态…");
 	}
 
 	private void ResetPartyRepair()
@@ -445,7 +445,7 @@ public sealed partial class Session
 		DesyncReset();
 		RepairReset();
 		CoopNote($"REPAIRED - {summary}, party resumes at tick {_compareFrom}");
-		ShowNotice("CO-OP: back in sync - " + summary, 5000);
+		ShowNotice("CO-OP: back in sync - " + summary, 5000, zh: "已恢复同步，" + UiText.RepairSummary(summary));
 		_resyncClock.Reset();
 	}
 

@@ -80,7 +80,7 @@ internal static class Firewall
 			Type typeFromProgID = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
 			if (typeFromProgID == null)
 			{
-				why = "the firewall can't be queried";
+				why = UiText.Chinese ? "无法查询防火墙" : "the firewall can't be queried";
 				return null;
 			}
 			object o = Activator.CreateInstance(typeFromProgID);
@@ -96,7 +96,7 @@ internal static class Firewall
 			}
 			if (!flag)
 			{
-				why = "the Windows firewall is off on this network";
+				why = UiText.Chinese ? "当前网络的 Windows 防火墙已关闭" : "the Windows firewall is off on this network";
 				return true;
 			}
 			bool flag2 = false;
@@ -141,20 +141,21 @@ internal static class Firewall
 			}
 			if (flag3)
 			{
-				why = "a firewall rule BLOCKS this program or port (perhaps \"cancel\" was clicked at a firewall prompt)";
+				why = UiText.Chinese ? "防火墙规则阻止了此程序或端口，请检查之前是否拒绝了防火墙提示" : "a firewall rule BLOCKS this program or port (perhaps \"cancel\" was clicked at a firewall prompt)";
 				return false;
 			}
 			if (flag2)
 			{
-				why = "allowed by " + ((list.Count == 1) ? "the rule " : "the rules ") + string.Join(", ", list.Select((string n) => "\"" + n + "\""));
+				why = (UiText.Chinese ? "允许此连接的规则 " : list.Count == 1 ? "allowed by the rule " : "allowed by the rules ")
+					+ string.Join(", ", list.Select(n => "\"" + n + "\""));
 				return true;
 			}
-			why = "no firewall rule allows it yet";
+			why = UiText.Chinese ? "尚无允许此连接的规则" : "no firewall rule allows it yet";
 			return false;
 		}
 		catch (Exception ex)
 		{
-			why = "the firewall can't be queried (" + ex.Message + ")";
+			why = (UiText.Chinese ? "无法查询防火墙 (" : "the firewall can't be queried (") + ex.Message + ")";
 			return null;
 		}
 	}

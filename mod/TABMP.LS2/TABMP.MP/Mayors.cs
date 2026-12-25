@@ -111,8 +111,9 @@ public static class Mayors
 			}
 			_votes.TryGetValue(_round, out var value);
 			string value2;
-			string text = ((value != null && value.TryGetValue(s.Me, out value2)) ? NameOf(value2) : "not yet");
+			string text = ((value != null && value.TryGetValue(s.Me, out value2)) ? NameOf(value2) : (UiText.Chinese ? "未投票" : "not yet"));
 			int num = value?.Keys.Count((int k) => k != s.Me) ?? 0;
+			if (UiText.Chinese) return $"市长投票 · 你 {text} · 队友已投 {num} 票";
 			return "MAYOR VOTE: you " + text + ", other player " + ((num > 0) ? "voted" : "choosing");
 		}
 	}
@@ -245,10 +246,11 @@ public static class Mayors
 		if (Colonies.On)
 		{
 			// mc16: multi-colony - every colony chooses its own mayor
-			instance.ShowNotice("Choose your colony's mayor", 6000);
+			instance.ShowNotice("Choose your colony's mayor", 6000, zh: "请为你的基地选择市长");
 			return;
 		}
-		instance.ShowNotice("Choose your mayor: both players vote. Most votes wins; a tie is decided by a coin flip.", 8000);
+		instance.ShowNotice("Choose your mayor: both players vote. Most votes wins; a tie is decided by a coin flip.", 8000,
+			zh: "请投票选出市长。得票最多者当选，平票时随机决定。");
 		if (!_votes.TryGetValue(_round, out var value))
 		{
 			return;
@@ -257,7 +259,7 @@ public static class Mayors
 		{
 			if (item.Key != instance.Me)
 			{
-				instance.ShowNotice("The other player voted for " + NameOf(item.Value));
+				instance.ShowNotice("The other player voted for " + NameOf(item.Value), zh: "队友投给了 " + NameOf(item.Value));
 			}
 		}
 	}
@@ -298,7 +300,8 @@ public static class Mayors
 		}
 		if (_myVoteRound == _round)
 		{
-			instance.ShowNotice("You voted for " + NameOf(_votes[_round][instance.Me]) + " - waiting for the other player", 4000);
+			instance.ShowNotice("You voted for " + NameOf(_votes[_round][instance.Me]) + " - waiting for the other player", 4000,
+				zh: "你已投给 " + NameOf(_votes[_round][instance.Me]) + "，等待队友投票。");
 			return;
 		}
 		string text = Id(mayor);
@@ -308,7 +311,8 @@ public static class Mayors
 		Log.Info($"Mayor vote round {_round}: this player ({instance.Me}) votes {text}");
 		instance.CoopSendMayorVote(_round, instance.Me, text, _names[text]);
 		bool flag = _votes[_round].Count >= Players;
-		instance.ShowNotice("You voted for " + NameOf(text) + (flag ? "" : " - waiting for the other player's vote"));
+		instance.ShowNotice("You voted for " + NameOf(text) + (flag ? "" : " - waiting for the other player's vote"),
+			zh: "你已投给 " + NameOf(text) + (flag ? "" : "，等待队友投票。"));
 		if (instance.HostMode)
 		{
 			TryDecide();
@@ -353,7 +357,7 @@ public static class Mayors
 		Log.Info(string.Format("Mayor vote round {0}: player {1} votes {2} (this machine is at round {3}, window {4})", round, player, id, _round, _roundOpen ? "open" : "closed"));
 		if (instance != null)
 		{
-			instance.ShowNotice("The other player voted for " + NameOf(id));
+			instance.ShowNotice("The other player voted for " + NameOf(id), zh: "队友投给了 " + NameOf(id));
 			if (instance.HostMode)
 			{
 				TryDecide();
@@ -422,7 +426,7 @@ public static class Mayors
 		{
 			Dictionary<int, string> value;
 			string text = ((!_votes.TryGetValue(_round, out value) || value.Count <= 0) ? (NameOf(chosen) + " was chosen") : ((value.Values.Distinct().ToList().Count == 1) ? ("both players voted for " + NameOf(chosen)) : ((value.Values.Count((string x) => x == chosen) * 2 > value.Count) ? (NameOf(chosen) + " won the vote") : ("the vote was tied - the coin flip chose " + NameOf(chosen)))));
-			instance.ShowNotice("New mayor: " + text, 8000);
+			instance.ShowNotice("New mayor: " + text, 8000, zh: "新任市长为 " + text);
 			instance.CoopNote($"Mayor round {_round}: {text}");
 		}
 	}
@@ -634,7 +638,7 @@ public static class Mayors
 		Log.Info($"Mayor: this player ({instance.Me}) chooses {text3} for their colony");
 		// mc17: an ordinary lockstep command from this player (the game isn't paused), applied at the same tick everywhere
 		instance.QueueCommand(CmdKind.ChooseMayor, Encode((mayor == _male.GetValue(inst)) ? 0 : 1, text, text2, text3));
-		instance.ShowNotice("You chose " + NameOf(text3) + " - taking office...", 3000);
+		instance.ShowNotice("You chose " + NameOf(text3) + " - taking office...", 3000, zh: "你选择了 " + NameOf(text3) + "，正在就任…");
 	}
 
 	/// <summary>
@@ -674,7 +678,8 @@ public static class Mayors
 			Log.Warn("ChooseMayor: other candidate's portrait: " + ex.Message);
 		}
 		Log.Info($"ChooseMayor: player {player}'s colony takes mayor {text}");
-		Session.Instance?.ShowNotice("The other player chose a mayor: " + (MayorName(obj) ?? text), 5000);
+		Session.Instance?.ShowNotice("The other player chose a mayor: " + (MayorName(obj) ?? text), 5000,
+			zh: "队友选出的市长为 " + (MayorName(obj) ?? text));
 	}
 
 	/// <summary>A mayor's id ("" if none).</summary>
@@ -801,7 +806,7 @@ public static class Mayors
 		{
 			if (Colonies.On)
 			{
-				Session.Instance?.ShowNotice("New mayor: " + NameOf(Id(obj)), 6000);
+				Session.Instance?.ShowNotice("New mayor: " + NameOf(Id(obj)), 6000, zh: "新任市长为 " + NameOf(Id(obj)));
 			}
 			else
 			{

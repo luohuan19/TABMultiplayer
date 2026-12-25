@@ -93,7 +93,7 @@ internal static class Updater
 		why = null;
 		if (ModInfo.Edition.StartsWith("catchup.", StringComparison.Ordinal))
 		{
-			why = "updates disabled for experimental builds";
+			why = UiText.Chinese ? "实验版已停用自动更新" : "updates disabled for experimental builds";
 			return null;
 		}
 		try

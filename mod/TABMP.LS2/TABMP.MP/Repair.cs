@@ -145,7 +145,7 @@ public sealed partial class Session
 		_reportDone = true;
 		Log.Info($"Co-op: REPAIR: holding the game at the end of tick {_repairR - 1} (desync at tick {desyncTick})" + ResyncT);
 		CoopNote($"repair: the games stop at tick {_repairR - 1} to compare and repair");
-		ShowNotice($"CO-OP: out of step at tick {desyncTick} - repairing...", 10000);
+		ShowNotice($"CO-OP: out of step at tick {desyncTick} - repairing...", 10000, zh: $"第 {desyncTick} 帧失步，正在修复…");
 		_peer?.Send(MsgType.DesyncDump, delegate(BinaryWriter w)
 		{
 			w.Write(RepHold);
@@ -275,7 +275,7 @@ public sealed partial class Session
 				_repairStarted = Now;
 				if (!_resyncClock.IsRunning) _resyncClock.Restart();
 				Log.Info($"Co-op: REPAIR: the host holds the game at the end of tick {tick - 1}" + ResyncT);
-				ShowNotice("CO-OP: out of step - repairing...", 10000);
+				ShowNotice("CO-OP: out of step - repairing...", 10000, zh: "检测到失步，正在修复…");
 			}
 			break;
 		case RepTheirs:
@@ -325,7 +325,7 @@ public sealed partial class Session
 				DesyncReset();
 				string text = b.Length > 0 ? System.Text.Encoding.UTF8.GetString(b) : "";
 				Log.Info("Co-op: REPAIRED - " + text + ResyncT);
-				ShowNotice("CO-OP: repaired - back in sync (" + text + ")", 5000);
+				ShowNotice("CO-OP: repaired - back in sync (" + text + ")", 5000, zh: "已恢复同步，" + UiText.RepairSummary(text));
 				_resyncClock.Reset();
 			}
 			break;
@@ -494,7 +494,7 @@ public sealed partial class Session
 		DesyncReset();
 		Log.Info($"Co-op: REPAIRED ({text}); the game goes on from tick {from}; the other game: {summary}" + ResyncT);
 		CoopNote("REPAIRED: " + text);
-		ShowNotice("CO-OP: repaired - back in sync (" + text + ")", 5000);
+		ShowNotice("CO-OP: repaired - back in sync (" + text + ")", 5000, zh: "已恢复同步，" + UiText.RepairSummary(text));
 		_resyncClock.Reset();
 		byte[] t = System.Text.Encoding.UTF8.GetBytes(text);
 		_peer?.Send(MsgType.DesyncDump, delegate(BinaryWriter w)

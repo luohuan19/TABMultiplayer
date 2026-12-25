@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Mod>../../mod/TABMP.LS2/TABMP</Mod>
+    <Launcher>../../mod/TABMP.LS2.Launcher/TABMP.Launcher</Launcher>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(Mod)/UiText.cs;$(Mod)/Config.cs;$(Mod)/Mode.cs;$(Mod)/SeedBook.cs;$(Mod)/SeedEntry.cs" />
+    <Compile Include="$(Launcher)/LauncherSettings.cs;$(Launcher)/LauncherText.cs" />
+  </ItemGroup>
+</Project>

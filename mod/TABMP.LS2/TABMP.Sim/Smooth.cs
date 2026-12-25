@@ -164,7 +164,7 @@ public static class Smooth
 			_delayOverride = DelaySteps[next];
 			string text = $"Unit drawing delay: {_delayOverride:0} ms (Ctrl+Shift+M: 0 / 8 / 16 / 25 / 33)";
 			Log.Info(text);
-			Session.Instance?.ShowNotice(text, 3000);
+			Session.Instance?.ShowNotice(text, 3000, zh: $"单位显示延迟 {_delayOverride:0} 毫秒（Ctrl+Shift+M 切换 0 / 8 / 16 / 25 / 33）");
 		}
 		_delayKey = down;
 	}

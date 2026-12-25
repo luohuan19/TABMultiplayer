@@ -182,11 +182,12 @@ public static class Fallen
 				DXEntity dXEntity = Hud.SelectedEntities().FirstOrDefault((DXEntity e) => _cc != null && _cc.IsInstanceOfType(e));
 				if (dXEntity == null)
 				{
-					instance.ShowNotice("Fallen test (Ctrl+Shift+K): select a command center first", 4000);
+					instance.ShowNotice("Fallen test (Ctrl+Shift+K): select a command center first", 4000, zh: "陷落测试（Ctrl+Shift+K）请先选择指挥中心。");
 				}
 				else
 				{
-					instance.ShowNotice("Fallen test: the selected command center will be overrun a few ticks from now", 5000);
+					instance.ShowNotice("Fallen test: the selected command center will be overrun a few ticks from now", 5000,
+						zh: "陷落测试已触发，所选指挥中心将在几帧后被攻陷。");
 					Log.Info($"Fallen test key: command center #{dXEntity.ID:X} queued to be overrun");
 					instance.QueueCommand(CmdKind.TestFallCC, BitConverter.GetBytes(dXEntity.ID));
 				}

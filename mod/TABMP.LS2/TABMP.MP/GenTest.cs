@@ -124,7 +124,7 @@ public sealed partial class Session
 				File.WriteAllText(Path.Combine(_runDir, "map-test.txt"), sb.ToString());
 			}
 			Log.Info(summary);
-			ShowNotice(summary.Replace("Map test: ", "MAP TEST: "), 12000);
+			ShowNotice(summary.Replace("Map test: ", "MAP TEST: "), 12000, zh: $"地图测试完成，修复后校验结果为 {verdictAC}。详情见 map-test.txt。");
 		}
 		catch (Exception e)
 		{

@@ -35,7 +35,7 @@ public sealed class SeedEntry
 			{
 				if (string.IsNullOrWhiteSpace(GameName))
 				{
-					return "Seed " + Seed;
+					return (UiText.Chinese ? "种子 " : "Seed ") + Seed;
 				}
 				return GameName;
 			}

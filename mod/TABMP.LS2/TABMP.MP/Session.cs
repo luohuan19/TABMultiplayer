@@ -78,6 +78,8 @@ public sealed partial class Session
 
 		public long FirstDesync = -1L;
 
+		public string DisplayLabel => Slot < 0 ? (UiText.Chinese ? "一名玩家" : "a player") : Pings.DisplayName(Slot);
+
 		public string Label
 		{
 			get
@@ -323,6 +325,16 @@ public sealed partial class Session
 
 	/// <summary>The status line on the overlay.</summary>
 	public string Status = "";
+
+	private string _chineseStatus;
+	public string DisplayStatus => UiText.Chinese && !string.IsNullOrEmpty(Status) ? _chineseStatus ?? Status : Status;
+
+	// Status also goes into diagnostic logs. Localize only the copy shown on screen.
+	private void SetStatus(string text, string zh)
+	{
+		Status = text;
+		_chineseStatus = zh;
+	}
 
 	/// <summary>A message shown on the overlay until <see cref="NoticeUntil"/>.</summary>
 	public string Notice;
@@ -644,7 +656,7 @@ public sealed partial class Session
 		}
 		_holdNoticeAt = DateTime.UtcNow.AddSeconds(3.0);
 		Log.Info("Order held (" + what + "): the co-op game isn't running yet - orders work once both games are in step");
-		Instance?.ShowNotice("Please wait - orders work once both games are in step", 3000);
+		Instance?.ShowNotice("Please wait - orders work once both games are in step", 3000, zh: "请稍候，同步后即可下达指令。");
 	}
 
 	/// <summary>0.19.9: orders held so far this run (for the log).</summary>
@@ -735,9 +747,9 @@ public sealed partial class Session
 		{
 			if (_firstDiff >= 0)
 			{
-				return $"DIVERGED at tick {_firstDiff}";
+				return UiText.Chinese ? $"从第 {_firstDiff} 帧开始出现差异" : $"DIVERGED at tick {_firstDiff}";
 			}
-			return $"matching ({_compared} of {_lastTick + 1} ticks)";
+			return UiText.Chinese ? $"回放一致（{_compared}/{_lastTick + 1} 帧）" : $"matching ({_compared} of {_lastTick + 1} ticks)";
 		}
 	}
 
@@ -794,18 +806,20 @@ public sealed partial class Session
 			if (HostMode)
 			{
 				_peer = Peer.Listen(Cfg.Port);
-				Status = $"Co-op host on port {Cfg.Port}: start a new game (or load one) - the other player joins when it's ready";
+				SetStatus($"Co-op host on port {Cfg.Port}: start a new game (or load one) - the other player joins when it's ready",
+					$"房主正在监听端口 {Cfg.Port}，请新建游戏或读取存档，队友将自动加入。");
 			}
 			else
 			{
 				_peer = Peer.Connect(Cfg.JoinAddress, Cfg.Port);
-				Status = $"Co-op client: connecting to {Cfg.JoinAddress}:{Cfg.Port}...";
+				SetStatus($"Co-op client: connecting to {Cfg.JoinAddress}:{Cfg.Port}...",
+					$"正在连接房主 {Cfg.JoinAddress}:{Cfg.Port}…");
 			}
 			Log.Info("Co-op " + CoopRole + ": " + Status);
 		}
 		catch (Exception ex)
 		{
-			Status = "Co-op: network start failed: " + ex.Message;
+			SetStatus("Co-op: network start failed: " + ex.Message, "联机网络启动失败，" + ex.Message);
 			Log.Error("Co-op network start failed", ex);
 		}
 	}
@@ -838,7 +852,8 @@ public sealed partial class Session
 		}
 		if (_peer != null && _peer.Connected)
 		{
-			Status = (IsClient ? "Connected to the host: waiting for the host to start the next game" : "Co-op host: start a new game (or load one) - the other player joins it");
+			SetStatus((IsClient ? "Connected to the host: waiting for the host to start the next game" : "Co-op host: start a new game (or load one) - the other player joins it"),
+				IsClient ? "已连接，等待房主开始下一局" : "请新建游戏或读取存档，队友将自动加入。");
 		}
 	}
 
@@ -928,7 +943,7 @@ public sealed partial class Session
 		if (HostMode && Upnp.Done && _upnpStarted && !_upnpAnnounced)
 		{
 			_upnpAnnounced = true;
-			ShowNotice("CO-OP HOST - " + Upnp.Status, Upnp.Ok ? 8000 : 20000);
+			ShowNotice("CO-OP HOST - " + Upnp.Status, Upnp.Ok ? 8000 : 20000, zh: "房主 · " + UiText.UpnpStatus(Upnp.Status));
 		}
 		if (HostMode && Party)
 		{
@@ -946,11 +961,11 @@ public sealed partial class Session
 				Log.Info("Co-op: connected to " + _peer.Remote);
 				if (IsClient)
 				{
-					ShowNotice("Connected to the host (" + _peer.Remote + ")", 5000);
+					ShowNotice("Connected to the host (" + _peer.Remote + ")", 5000, zh: $"已连接房主（{_peer.Remote}）");
 				}
 				else
 				{
-					ShowNotice("The other player connected (" + _peer.Remote + ")", 5000);
+					ShowNotice("The other player connected (" + _peer.Remote + ")", 5000, zh: $"队友已连接（{_peer.Remote}）");
 				}
 			}
 			if (HostMode && _peer.Connected)
@@ -971,8 +986,9 @@ public sealed partial class Session
 			if (IsClient && !_peer.Connected && _peer.AuthError != null && _peer.AuthError != _lastAuthError)
 			{
 				_lastAuthError = _peer.AuthError;
-				Status = "Can't join: " + _peer.AuthError + (_peer.WrongPassword ? " - check the game password in the launcher" : "");
-				ShowNotice("CO-OP: " + Status, 15000);
+				SetStatus("Can't join: " + _peer.AuthError + (_peer.WrongPassword ? " - check the game password in the launcher" : ""),
+					"无法加入，" + UiText.ConnectionError(_peer.AuthError) + (_peer.WrongPassword ? "。请在启动器中检查房间密码。" : ""));
+				ShowNotice("CO-OP: " + Status, 15000, zh: DisplayStatus);
 			}
 			if (IsClient && _peer.Connected && !_sentHello)
 			{
@@ -1016,7 +1032,8 @@ public sealed partial class Session
 				_peer.Lost = false;
 				string text = "the connection to the other player was lost" + ((_peer.Error != null) ? (" (" + _peer.Error + ")") : "");
 				Log.Warn("Co-op: " + text);
-				ShowNotice("CO-OP: " + text + (IsClient ? " - reconnecting..." : " - waiting for it to reconnect"), 20000);
+				ShowNotice("CO-OP: " + text + (IsClient ? " - reconnecting..." : " - waiting for it to reconnect"), 20000,
+					zh: IsClient ? "与房主的连接已断开，正在重连…" : "队友已断线，正在等待重连…");
 				bool flag = State == SessionState.Running;
 				Log.Info($"Graphics device when the connection dropped: {GpuState()} (rendering errors so far {Diag.RenderErrors})");
 				if (flag)
@@ -1031,7 +1048,7 @@ public sealed partial class Session
 				else if (flag2)
 				{
 					_coopWait = 1;
-					Status = $"Waiting for the other player to connect again (port {Cfg.Port})...";
+					SetStatus($"Waiting for the other player to connect again (port {Cfg.Port})...", $"等待队友重新连接（端口 {Cfg.Port}）…");
 					Log.Info("Co-op: keeping the start state for when the other player is back");
 				}
 				else
@@ -1041,7 +1058,7 @@ public sealed partial class Session
 				CoopRestartNetwork();
 				if (flag2)
 				{
-					Status = $"Waiting for the other player to connect again (port {Cfg.Port})...";
+					SetStatus($"Waiting for the other player to connect again (port {Cfg.Port})...", $"等待队友重新连接（端口 {Cfg.Port}）…");
 				}
 				if (HostMode && flag && InLevel() && !EndGame.Active)
 				{
@@ -1049,7 +1066,8 @@ public sealed partial class Session
 				}
 				else if (IsClient && flag)
 				{
-					ShowNotice("CO-OP: the connection to the host was lost - reconnecting. The host's game loads by itself when it's back.", 30000);
+					ShowNotice("CO-OP: the connection to the host was lost - reconnecting. The host's game loads by itself when it's back.", 30000,
+						zh: "与房主的连接已断开，正在重连。恢复后将自动加载房主进度。");
 				}
 				return;
 			}
@@ -1074,7 +1092,7 @@ public sealed partial class Session
 						{
 							w.Write("requested by the other player (Ctrl+Shift+R)");
 						});
-						ShowNotice("CO-OP: asked the host to resync", 5000);
+						ShowNotice("CO-OP: asked the host to resync", 5000, zh: "已请求房主重新同步");
 					}
 				}
 				_resyncKey = flag3;
@@ -1083,10 +1101,10 @@ public sealed partial class Session
 				{
 					bool ctrlShift = Replay.IsRealKeyDown(DXKeys.ControlKey) && Replay.IsRealKeyDown(DXKeys.ShiftKey);
 					bool kd = ctrlShift && Replay.IsRealKeyDown(DXKeys.D), kg = ctrlShift && Replay.IsRealKeyDown(DXKeys.G), ko = ctrlShift && Replay.IsRealKeyDown(DXKeys.O);
-					if (ko && !_testKeyO) { _testNudge = 3; ShowNotice("TEST: one of your units gets a move order on this PC only at the next tick (forced desync)", 5000); }
+					if (ko && !_testKeyO) { _testNudge = 3; ShowNotice("TEST: one of your units gets a move order on this PC only at the next tick (forced desync)", 5000, zh: "失步测试将在下一帧仅对本机的一个单位下达移动指令。"); }
 					_testKeyO = ko;
-					if (kd && !_testKeyD) { _testNudge = 1; ShowNotice("TEST: a zombie moves on this PC only at the next tick (forced desync)", 5000); }
-					if (kg && !_testKeyG) { _testNudge = 2; ShowNotice("TEST: +10 wood on this PC only at the next tick (forced desync)", 5000); }
+					if (kd && !_testKeyD) { _testNudge = 1; ShowNotice("TEST: a zombie moves on this PC only at the next tick (forced desync)", 5000, zh: "失步测试将在下一帧仅在本机移动一只感染者。"); }
+					if (kg && !_testKeyG) { _testNudge = 2; ShowNotice("TEST: +10 wood on this PC only at the next tick (forced desync)", 5000, zh: "失步测试将在下一帧仅在本机增加 10 单位木材。"); }
 					_testKeyD = kd; _testKeyG = kg;
 					// 0.20.0 (issue #3) test: Ctrl+Shift+H removes the horde generators from the host's game, to make a save that
 					// lost them (save, quit to the menu, load it: the host should put them back).
@@ -1094,7 +1112,8 @@ public sealed partial class Session
 					if (kh && !_testKeyH && !IsClient)
 					{
 						int removed = SavedUnits.RemoveGeneratorsForTest();
-						ShowNotice($"TEST: {removed} horde spawn points removed from the host's game - save now, quit to the menu and load the save", 8000);
+						ShowNotice($"TEST: {removed} horde spawn points removed from the host's game - save now, quit to the menu and load the save", 8000,
+							zh: $"房主已移除 {removed} 个尸潮生成点。请保存后返回主菜单，重新加载存档。");
 					}
 					_testKeyH = kh;
 				}
@@ -1109,14 +1128,14 @@ public sealed partial class Session
 					if (DXGame.Current != null && DXGame.Current.Paused && !EndGame.Active)
 					{
 						Log.Info("Co-op: resuming after the resync");
-						ShowNotice("CO-OP: back in sync", 3000);
+						ShowNotice("CO-OP: back in sync", 3000, zh: "已恢复同步");
 						DXGame.Current.Paused = false;   // the pause patch sends it to the other player
 					}
 				}
 				else if (left != _autoResumeShown)
 				{
 					_autoResumeShown = left;
-					ShowNotice($"CO-OP: back in sync - resuming in {left}... (pause to stay paused)", 1500);
+					ShowNotice($"CO-OP: back in sync - resuming in {left}... (pause to stay paused)", 1500, zh: $"已恢复同步，{left} 秒后继续。按暂停键可保持暂停。");
 				}
 			}
 			if (_coopWait > 0 && !InLevel())
@@ -1133,7 +1152,7 @@ public sealed partial class Session
 			if (IsClient && _coopFilesReady && !_incomingResync && State == SessionState.Idle && !MenuShown && Now > _nextMenuHint)
 			{
 				_nextMenuHint = Now + 15000.0;
-				ShowNotice("CO-OP: the host started a new game - return to the main menu to join it", 14000);
+				ShowNotice("CO-OP: the host started a new game - return to the main menu to join it", 14000, zh: "房主已开始新游戏，请返回主菜单重新加入。");
 			}
 			if ((_coopWait > 0 || _beginPending) && DXGame.Current != null && !DXGame.Current.Paused && InLevel())
 			{
@@ -1257,7 +1276,8 @@ public sealed partial class Session
 		}
 		MixedBuilds = true;
 		CoopNote("cross-play: " + who + " runs the " + ((build == "?") ? "other" : build) + " game build (engine " + md5 + "); this PC runs " + ModInfo.Build.Name + " (engine " + Embedded.DXVisionMd5 + ")");
-		ShowNotice("CO-OP: cross-play game (" + ModInfo.Build.Name + " with " + ((build == "?") ? "the other build" : build) + ")", 10000);
+		ShowNotice("CO-OP: cross-play game (" + ModInfo.Build.Name + " with " + ((build == "?") ? "the other build" : build) + ")", 10000,
+			zh: $"跨平台联机（本机 {ModInfo.Build.Name}，对方 {(build == "?" ? "另一版本" : build)}）");
 	}
 
 	/// <summary>Handles one co-op message (2-player game, both sides; the party code handles 3+ player messages).</summary>
@@ -1289,7 +1309,7 @@ public sealed partial class Session
 			}
 			if (reason != null)
 			{
-				ShowNotice("CO-OP: the other player can't join: different " + reason, 20000);
+				ShowNotice("CO-OP: the other player can't join: different " + reason, 20000, zh: "队友版本不兼容，无法加入。 " + reason);
 				Log.Warn("Co-op: refused the client: " + reason);
 				break;
 			}
@@ -1299,7 +1319,8 @@ public sealed partial class Session
 			GameLogsResend();
 			if (_coopWait == 0)
 			{
-				ShowNotice("The other player is connected. Start or load a game: it joins at the start.", 10000);
+				ShowNotice("The other player is connected. Start or load a game: it joins at the start.", 10000,
+					zh: "队友已连接。请新建游戏或读取存档，队友将自动加入。");
 			}
 			break;
 		}
@@ -1325,14 +1346,15 @@ public sealed partial class Session
 			_names[(!_clientParty) ? 1 : _slot] = MyName;
 			if (!num4)
 			{
-				Status = "The host refused: different " + text;
-				ShowNotice("CO-OP: " + Status, 30000);
+				SetStatus("The host refused: different " + text, "房主拒绝了连接，" + UiText.ConnectionError(text));
+				ShowNotice("CO-OP: " + Status, 30000, zh: DisplayStatus);
 				Log.Warn("Co-op: " + Status);
 			}
 			else
 			{
 				_helloDone = true;
-				Status = "Connected to " + text2 + (_clientParty ? (" as " + Pings.NameOf(_slot)) : "") + ": waiting for the host to start the game";
+				SetStatus("Connected to " + text2 + (_clientParty ? (" as " + Pings.NameOf(_slot)) : "") + ": waiting for the host to start the game",
+					"已连接到 " + text2 + (_clientParty ? "，你是 " + Pings.DisplayName(_slot) : "") + "，等待房主开局。");
 				Log.Info("Co-op: welcomed by " + text2 + (_clientParty ? (" (3+ player game, this is " + Pings.NameOf(_slot) + ")") : ""));
 			}
 			break;
@@ -1352,13 +1374,13 @@ public sealed partial class Session
 			{
 				if (!_resyncClock.IsRunning) _resyncClock.Restart();
 				Log.Info("Co-op: resync: the host's game is coming" + ResyncT);
-				ShowNotice("CO-OP: receiving the host's game - it loads by itself", 10000);
+				ShowNotice("CO-OP: receiving the host's game - it loads by itself", 10000, zh: "正在接收房主进度，完成后自动加载。");
 			}
 			// 0.15.1: with --instance the folder name carries it, so several joining games in one mod folder (the
 			// multi-player test) don't write into the same folder.
 			_recDir = Path.Combine(RunsDir(), "coop-" + text3 + (string.IsNullOrEmpty(Cfg.Instance) ? "" : ("-" + Cfg.Instance)));
 			Directory.CreateDirectory(_recDir);
-			Status = "Receiving the host's start state...";
+			SetStatus("Receiving the host's start state...", "正在接收房主的初始状态…");
 			Log.Info("Co-op: receiving the start state of " + text3 + " into " + _recDir);
 			break;
 		}
@@ -1395,7 +1417,8 @@ public sealed partial class Session
 			{
 				_coopRestReady = true;
 			}
-			Status = (_coopEarly ? "Loading the host's game (the host is loading it too)..." : "Loading the host's game...");
+			SetStatus((_coopEarly ? "Loading the host's game (the host is loading it too)..." : "Loading the host's game..."),
+				_coopEarly ? "正在与房主同时加载存档…" : "正在加载房主存档…");
 			if (_coopEarly)
 			{
 				Log.Info("Co-op: the host's save is here - loading it now, the rest follows");
@@ -1423,7 +1446,8 @@ public sealed partial class Session
 				}
 				else
 				{
-					ShowNotice("CO-OP HOST - both players are in. Press Space to unpause and play (either player can pause).", 15000);
+					ShowNotice("CO-OP HOST - both players are in. Press Space to unpause and play (either player can pause).", 15000,
+						zh: "双方已就绪，房主按空格键开始。双方均可暂停。");
 				}
 			}
 			break;
@@ -1443,13 +1467,13 @@ public sealed partial class Session
 				Status = "";
 				if (_incomingResync)
 				{
-					ShowNotice("CO-OP: back in sync - the game resumes in a moment (either player can pause)", 4000);
+					ShowNotice("CO-OP: back in sync - the game resumes in a moment (either player can pause)", 4000, zh: "已恢复同步，游戏即将继续。双方均可暂停。");
 					Log.Info("Co-op: back in sync" + ResyncT);
 					_resyncClock.Reset();
 				}
 				else
 				{
-					ShowNotice("CO-OP CLIENT - in the game. The host unpauses (either player can pause).", 15000);
+					ShowNotice("CO-OP CLIENT - in the game. The host unpauses (either player can pause).", 15000, zh: "已进入游戏，等待房主解除暂停。双方均可暂停。");
 				}
 			}
 			break;
@@ -1500,7 +1524,8 @@ public sealed partial class Session
 			long num10 = r.ReadInt64();
 			LiveParty?.Drop(player4, num10);
 			CoopNote($"{Pings.NameOf(player4)} left: dropped after tick {num10}");
-			ShowNotice("CO-OP: " + Pings.NameOf(player4) + " left - the game continues without them", 10000);
+			ShowNotice("CO-OP: " + Pings.NameOf(player4) + " left - the game continues without them", 10000,
+				zh: Pings.DisplayName(player4) + " 已离开，游戏继续。");
 			break;
 		}
 		case MsgType.Input:
@@ -1522,7 +1547,7 @@ public sealed partial class Session
 			{
 				_autoResumeAt = 0.0;
 				SetLocalPaused(flag);
-				ShowNotice(flag ? "The other player paused" : "The other player unpaused", 3000);
+				ShowNotice(flag ? "The other player paused" : "The other player unpaused", 3000, zh: flag ? "队友暂停了游戏" : "队友继续了游戏");
 			}
 			break;
 		}
@@ -1608,7 +1633,7 @@ public sealed partial class Session
 				_peer.Drop("the other player's game closed");
 				break;
 			}
-			ShowNotice("CO-OP: the other player left (" + text5 + ")", 20000);
+			ShowNotice("CO-OP: the other player left (" + text5 + ")", 20000, zh: "队友已离开（" + text5 + "）");
 			Log.Info("Co-op: the other player left: " + text5);
 			if (State == SessionState.Running)
 			{
@@ -1635,7 +1660,8 @@ public sealed partial class Session
 				SetLocalPaused(paused: true);
 				End("resync: " + text4);
 			}
-			ShowNotice("CO-OP RESYNC: " + text4 + " - the host's game loads in a moment...", 15000);
+			ShowNotice("CO-OP RESYNC: " + text4 + " - the host's game loads in a moment...", 15000,
+				zh: $"全员重新同步（{UiText.ResyncReason(text4)}），即将加载房主进度…");
 			break;
 		}
 		case MsgType.Ghost:
@@ -1668,7 +1694,8 @@ public sealed partial class Session
 			break;
 		}
 		case MsgType.Chat:
-			ShowNotice("Other player: " + Secure.Str(r));
+			string chat = Secure.Str(r);
+			ShowNotice("Other player: " + chat, zh: "队友说　" + chat);
 			break;
 		case MsgType.GameLog:
 			GameLogs.OnMessage(r.ReadBytes((int)(r.BaseStream.Length - r.BaseStream.Position)), Me);
@@ -1703,8 +1730,9 @@ public sealed partial class Session
 		_coopWait = 1;
 		State = SessionState.Loading;
 		SetLocalPaused(paused: true);
-		Status = (Party ? "Waiting for the players..." : (_helloDone ? "Sending the start state to the other player..." : $"Waiting for the other player to connect (port {Cfg.Port})..."));
-		ShowNotice("CO-OP HOST - " + Status, 15000);
+		SetStatus((Party ? "Waiting for the players..." : (_helloDone ? "Sending the start state to the other player..." : $"Waiting for the other player to connect (port {Cfg.Port})...")),
+			Party ? "等待玩家加入…" : _helloDone ? "正在向队友发送初始状态…" : $"等待队友连接（端口 {Cfg.Port}）…");
+		ShowNotice("CO-OP HOST - " + Status, 15000, zh: DisplayStatus);
 	}
 
 	/// <summary>
@@ -1814,7 +1842,7 @@ public sealed partial class Session
 				});
 			}
 			_peer.Send(MsgType.SyncEnd, (byte[])null);
-			Status = "Waiting for the other player to finish loading...";
+			SetStatus("Waiting for the other player to finish loading...", "等待队友加载完成…");
 			Log.Info($"Co-op: the rest of the start state sent ({num / 1024} KB; the save went early)");
 			return;
 		}
@@ -1846,7 +1874,7 @@ public sealed partial class Session
 			});
 		}
 		_peer.Send(MsgType.SyncEnd, (byte[])null);
-		Status = "Waiting for the other player to load the game...";
+		SetStatus("Waiting for the other player to load the game...", "等待队友加载游戏…");
 		Log.Info($"Co-op: start state sent ({num2 / 1024} KB)");
 	}
 
@@ -1863,7 +1891,7 @@ public sealed partial class Session
 		{
 			w.Write(_loadHash);
 		});
-		Status = "Loaded - waiting for the host to begin";
+		SetStatus("Loaded - waiting for the host to begin", "加载完成，等待房主开始");
 		Log.Info($"Co-op: start state loaded (hash {_loadHash:X16}); waiting for Begin");
 	}
 
@@ -2114,7 +2142,7 @@ public sealed partial class Session
 			if (_memoryRound) return;
 			if (IsClient && _journal != null && _hostOffersQuick && (_memoryArmed || !Cfg.NoQuickRepair) && _repairR < 0)
 			{
-				ShowNotice("Checking sync with host...", 1500);
+				ShowNotice("Checking sync with host...", 1500, zh: "正在与房主核对同步状态…");
 				return;
 			}
 			DesyncDetected(tick);
@@ -2131,11 +2159,13 @@ public sealed partial class Session
 			else if (HostMode && Cfg.AutoResync)
 			{
 				_resyncAt = Now + 1000.0;   // 0.11.2: was 3 s; the desync report still holds it back until it is written (DesyncReportPending)
-				ShowNotice("CO-OP " + text + " - resyncing in a moment (the host's game is sent to the other player)", 10000);
+				ShowNotice("CO-OP " + text + " - resyncing in a moment (the host's game is sent to the other player)", 10000,
+					zh: $"第 {tick} 帧起状态不一致，即将向队友发送房主进度。");
 			}
 			else
 			{
-				ShowNotice("CO-OP " + text + (HostMode ? ". Ctrl+Shift+R resyncs" : ". The host resyncs (or press Ctrl+Shift+R)"), 30000);
+				ShowNotice("CO-OP " + text + (HostMode ? ". Ctrl+Shift+R resyncs" : ". The host resyncs (or press Ctrl+Shift+R)"), 30000,
+					zh: $"第 {tick} 帧起状态不一致，按 Ctrl+Shift+R 请求重新同步。");
 			}
 		}
 	}
@@ -2214,6 +2244,13 @@ public sealed partial class Session
 		CoopResetForNextGame();
 	}
 
+	private string SyncLabel(bool details = false)
+	{
+		if (CoopFirstDesync >= 0) return UiText.Chinese ? $"第 {CoopFirstDesync} 帧失步" : $"DESYNC at tick {CoopFirstDesync}";
+		if (UiText.Chinese) return $"已同步（已校验 {CoopCompared} 帧）";
+		return details ? $"in sync ({CoopCompared} ticks checked)" : $"in sync ({CoopCompared} ticks)";
+	}
+
 	/// <summary>The co-op line on the overlay: link, sync state, waits, input delay, mayor vote.</summary>
 	public string CoopStatus()
 	{
@@ -2223,20 +2260,22 @@ public sealed partial class Session
 		}
 		if (_peer == null)
 		{
-			return "no network";
+			return UiText.Chinese ? "无网络连接" : "no network";
 		}
-		string text = ((!_peer.Connected) ? "NOT CONNECTED" : ((_rttMs >= 0.0) ? $"link {_rttMs:0} ms" : "linked"));
-		string text2 = ((CoopFirstDesync >= 0) ? $"DESYNC at tick {CoopFirstDesync}" : $"in sync ({CoopCompared} ticks)");
-		string text3 = ((State != SessionState.Running || !Driver.Stalled || Lock == null || !Lock.WaitingForPartner(Lock.NextTick)) ? "" : ((Lock is LockstepN lockstepN) ? (" | waiting for " + string.Join(", ", from p in lockstepN.WaitingFor(lockstepN.NextTick)
-			select "P" + (p + 1))) : " | waiting for the other player"));
+		string text = !_peer.Connected ? (UiText.Chinese ? "未连接" : "NOT CONNECTED")
+			: _rttMs >= 0.0 ? (UiText.Chinese ? $"延迟 {_rttMs:0} ms" : $"link {_rttMs:0} ms") : (UiText.Chinese ? "已连接" : "linked");
+		string text2 = SyncLabel();
+		string text3 = ((State != SessionState.Running || !Driver.Stalled || Lock == null || !Lock.WaitingForPartner(Lock.NextTick)) ? "" : ((Lock is LockstepN lockstepN) ? ((UiText.Chinese ? " | 等待 " : " | waiting for ") + string.Join(", ", from p in lockstepN.WaitingFor(lockstepN.NextTick)
+			select "P" + (p + 1))) : (UiText.Chinese ? " | 正在等待队友" : " | waiting for the other player")));
 		if (Party)
 		{
-			text = $"{Pings.NameOf(Me)}, {PlayerCount} players | " + text;
+			text = (UiText.Chinese ? $"{Pings.DisplayName(Me)}，{PlayerCount} 人 | " : $"{Pings.NameOf(Me)}, {PlayerCount} players | ") + text;
 		}
 		string status = Mayors.Status;
 		if (!Party && Lock is Lockstep lockstep && State == SessionState.Running)
 		{
-			text += string.Format(" | input delay {0:0} ms{1}", (double)lockstep.Delay * 33.333333333333336, (_auto != null) ? " (auto)" : "");
+			text += string.Format(UiText.Chinese ? " | 输入延迟 {0:0} ms{1}" : " | input delay {0:0} ms{1}",
+				(double)lockstep.Delay * 33.333333333333336, _auto == null ? "" : (UiText.Chinese ? "（自动）" : " (auto)"));
 		}
 		return text + " | " + text2 + text3 + ((status != null) ? (" | " + status) : "");
 	}
@@ -2354,7 +2393,7 @@ public sealed partial class Session
 			if (unit == null)
 			{
 				Log.Warn("Test order: no unit of yours to move (rangers, soldiers, ...)");
-				ShowNotice("TEST: no unit to give the order to", 4000);
+				ShowNotice("TEST: no unit to give the order to", 4000, zh: "测试失败，找不到可以下达指令的单位。");
 				return;
 			}
 			PointF to = new PointF(unit.Position.X + 4f, unit.Position.Y + 4f);
@@ -2648,7 +2687,7 @@ public sealed partial class Session
 	{
 		string hostSave = Cfg.HostSave;
 		Log.Info("Game setup: loading the save " + hostSave);
-		ShowNotice("CO-OP HOST - loading " + hostSave + "...", 8000);
+		ShowNotice("CO-OP HOST - loading " + hostSave + "...", 8000, zh: $"房主正在加载存档《{hostSave}》…");
 		try
 		{
 			G.M("Class39::method_30").Invoke(DXGame.Current, new object[1] { hostSave });
@@ -2656,7 +2695,7 @@ public sealed partial class Session
 		catch (Exception ex)
 		{
 			Log.Error("Game setup: loading the save failed", ex.InnerException ?? ex);
-			ShowNotice("Loading " + hostSave + " failed - start or load a game by hand", 15000);
+			ShowNotice("Loading " + hostSave + " failed - start or load a game by hand", 15000, zh: $"加载存档《{hostSave}》失败，请手动开局或读取存档。");
 		}
 	}
 
@@ -2687,7 +2726,7 @@ public sealed partial class Session
 			if (theme == null)
 			{
 				Log.Warn($"Game setup: map theme {Cfg.NewTheme} isn't in this game");
-				ShowNotice("CO-OP HOST - that map isn't available: start a game by hand", 15000);
+				ShowNotice("CO-OP HOST - that map isn't available: start a game by hand", 15000, zh: "该地图不可用，请手动开局。");
 				return;
 			}
 			object obj = Prop(theme, "Locked");
@@ -2705,7 +2744,8 @@ public sealed partial class Session
 			if (((uint)num & (flag ? 1u : 0u)) != 0)
 			{
 				Log.Warn("Game setup: map theme " + Prop(theme, "Name")?.ToString() + " is locked for this account");
-				ShowNotice(string.Format("CO-OP HOST - the map \"{0}\" is still locked on this account: start a game by hand", Prop(theme, "Name")), 15000);
+				ShowNotice(string.Format("CO-OP HOST - the map \"{0}\" is still locked on this account: start a game by hand", Prop(theme, "Name")), 15000,
+					zh: $"当前账号尚未解锁地图《{UiText.Map(Prop(theme, "Name")?.ToString())}》，请手动开局。");
 				return;
 			}
 			string name = (string.IsNullOrWhiteSpace(Cfg.NewGameName) ? "TABMP co-op" : Cfg.NewGameName.Trim());
@@ -2781,13 +2821,14 @@ public sealed partial class Session
 				G.M("Class54::vmethod_0").Invoke(sysProp.GetValue(game), null);
 			};
 			Log.Info("Game setup: starting a new survival game from the launcher's settings");
-			ShowNotice(string.Format("CO-OP HOST - creating the map: {0}, {1}, {2}", Prop(theme, "Name"), SeedBook.DurationText(SeedBook.Durations[durIdx]), SeedBook.PopulationNames[popIdx]), 10000);
+			ShowNotice(string.Format("CO-OP HOST - creating the map: {0}, {1}, {2}", Prop(theme, "Name"), SeedBook.DurationText(SeedBook.Durations[durIdx]), SeedBook.PopulationNames[popIdx]), 10000,
+				zh: $"正在生成地图 · {UiText.Map(Prop(theme, "Name")?.ToString())} · {UiText.Duration(SeedBook.DurationText(SeedBook.Durations[durIdx]))} · {UiText.Population(SeedBook.PopulationNames[popIdx])}");
 			methodInfo.Invoke(game, new object[5] { 20, action, action2, null, true });
 		}
 		catch (Exception ex)
 		{
 			Log.Error("Game setup: starting the new game failed", ex.InnerException ?? ex);
-			ShowNotice("CO-OP HOST - starting the game from the launcher failed: start a game by hand", 15000);
+			ShowNotice("CO-OP HOST - starting the game from the launcher failed: start a game by hand", 15000, zh: "启动器自动开局失败，请手动开局。");
 		}
 	}
 
@@ -2942,12 +2983,13 @@ public sealed partial class Session
 		try
 		{
 			_pl = PeerListener.Start(Cfg.Port);
-			Status = $"Co-op host for {Cfg.Players} players on port {Cfg.Port}: start a new game (or load one) - the others join it";
+			SetStatus($"Co-op host for {Cfg.Players} players on port {Cfg.Port}: start a new game (or load one) - the others join it",
+				$"{Cfg.Players} 人房间已开放（端口 {Cfg.Port}）。请新建游戏或读取存档。");
 			Log.Info("Co-op HOST (party, " + Cfg.Players + " players): " + Status);
 		}
 		catch (Exception ex)
 		{
-			Status = "Co-op: network start failed: " + ex.Message;
+			SetStatus("Co-op: network start failed: " + ex.Message, "联机网络启动失败，" + ex.Message);
 			Log.Error("Co-op network start failed", ex);
 		}
 	}
@@ -3073,15 +3115,16 @@ public sealed partial class Session
 				{
 					PartySendStartState(item2);
 				}
-				Status = "Waiting for the players to load the game...";
+				SetStatus("Waiting for the players to load the game...", "等待玩家加载游戏…");
 			}
 			else
 			{
 				string text = $"Waiting for players: {list.Count} of {num} connected (port {Cfg.Port})" + ((list.Count > 0) ? " - Ctrl+Shift+Enter starts with those connected" : "");
 				if (text != Status)
 				{
-					Status = text;
-					ShowNotice("CO-OP HOST - " + text, 8000);
+					SetStatus(text,
+						$"等待队友连接，已连接 {list.Count}/{num}（端口 {Cfg.Port}）" + (list.Count > 0 ? "，按 Ctrl+Shift+Enter 可提前开局" : ""));
+					ShowNotice("CO-OP HOST - " + text, 8000, zh: DisplayStatus);
 				}
 			}
 		}
@@ -3095,7 +3138,7 @@ public sealed partial class Session
 			if (list2.Count == 0)
 			{
 				_coopWait = 1;
-				Status = "Every player left - waiting for players";
+				SetStatus("Every player left - waiting for players", "所有队友已离开，正在等待玩家加入。");
 			}
 			else if (list2.All((PartyPeer p) => p.Loaded))
 			{
@@ -3189,7 +3232,7 @@ public sealed partial class Session
 			});
 			if (reason != null)
 			{
-				ShowNotice("CO-OP: " + text3 + " can't join: " + reason, 20000);
+				ShowNotice("CO-OP: " + text3 + " can't join: " + reason, 20000, zh: $"{text3} 无法加入，{UiText.ConnectionError(reason)}");
 				Log.Warn("Co-op: refused " + text3 + ": " + reason);
 				break;
 			}
@@ -3199,7 +3242,7 @@ public sealed partial class Session
 			_names[slot] = PlayerName(text3);
 			Log.Info("Co-op: " + text3 + " welcomed as " + pp.Label + " (TABMP " + text + ", engine " + text2 + ")");
 			GameLogsResend();
-			ShowNotice(pp.Label + " connected (" + text3 + ")", 8000);
+			ShowNotice(pp.Label + " connected (" + text3 + ")", 8000, zh: $"{pp.DisplayLabel} 已连接（{text3}）");
 			// A player joining a running game gets in through a resync.
 			if (State == SessionState.Running && InLevel() && !EndGame.Active)
 			{
@@ -3241,7 +3284,7 @@ public sealed partial class Session
 				if (Lock != null && DXGame.Current != null && DXGame.Current.Paused != paused)
 				{
 					SetLocalPaused(paused);
-					ShowNotice(pp.Label + " " + (paused ? "paused" : "unpaused"), 3000);
+					ShowNotice(pp.Label + " " + (paused ? "paused" : "unpaused"), 3000, zh: pp.DisplayLabel + (paused ? " 暂停了游戏" : " 继续了游戏"));
 				}
 			}
 			break;
@@ -3326,7 +3369,8 @@ public sealed partial class Session
 			break;
 		}
 		case MsgType.Chat:
-			ShowNotice(pp.Label + ": " + Secure.Str(r));
+			string chat = Secure.Str(r);
+			ShowNotice(pp.Label + ": " + chat, zh: pp.DisplayLabel + "　" + chat);
 			break;
 		case MsgType.DesyncDump:
 			if (pp.InGame) OnDesyncDump(r, pp);
@@ -3377,11 +3421,12 @@ public sealed partial class Session
 				w.Write(t);
 			});
 			CoopNote($"{pp.Label} {why}: dropped after tick {t}; {lockstepN.Players.Length} players continue");
-			ShowNotice("CO-OP: " + pp.Label + " " + why + " - the game continues without them (they can rejoin)", 15000);
+			ShowNotice("CO-OP: " + pp.Label + " " + why + " - the game continues without them (they can rejoin)", 15000,
+				zh: pp.DisplayLabel + " 已离线，其他玩家继续游戏。对方可以重新加入。");
 		}
 		else
 		{
-			ShowNotice("CO-OP: " + pp.Label + " " + why, 8000);
+			ShowNotice("CO-OP: " + pp.Label + " " + why, 8000, zh: pp.DisplayLabel + " 已离线");
 		}
 	}
 
@@ -3479,7 +3524,8 @@ public sealed partial class Session
 			DXGame.Current.Paused = false;
 			return;
 		}
-		ShowNotice($"CO-OP HOST - {roster.Length} players are in. Press Space to unpause and play (anyone can pause).", 15000);
+		ShowNotice($"CO-OP HOST - {roster.Length} players are in. Press Space to unpause and play (anyone can pause).", 15000,
+			zh: $"{roster.Length} 人已就绪，房主按空格键开始。任何人都可以暂停。");
 	}
 
 	/// <summary>Keep the first diverging peer for the report. Party repair compares dumps at its hold.</summary>
@@ -3515,17 +3561,18 @@ public sealed partial class Session
 			orderby p.Slot
 			select p)
 		{
-			list.Add(string.Format("P{0} {1}{2}", item.Slot + 1, (item.Rtt >= 0.0) ? (item.Rtt.ToString("0") + " ms") : (item.InGame ? "in" : "connected"), (item.FirstDesync >= 0) ? " DESYNC" : ""));
+			string link = item.Rtt >= 0.0 ? $"{item.Rtt:0} ms" : UiText.LobbyState(item.InGame ? "in game" : "connected");
+			list.Add($"P{item.Slot + 1} {link}" + (item.FirstDesync < 0 ? "" : UiText.Chinese ? " 失步" : " DESYNC"));
 		}
-		string text = ((list.Count == 0) ? "no players connected" : string.Join(", ", list));
-		string text2 = ((CoopFirstDesync >= 0) ? $"DESYNC at tick {CoopFirstDesync}" : $"in sync ({CoopCompared} ticks)");
+		string text = list.Count == 0 ? (UiText.Chinese ? "暂无玩家连接" : "no players connected") : string.Join(", ", list);
+		string text2 = SyncLabel();
 		string text3 = "";
 		if (State == SessionState.Running && Driver.Stalled && Lock is LockstepN lockstepN)
 		{
 			int[] array = lockstepN.WaitingFor(lockstepN.NextTick);
 			if (array.Length != 0)
 			{
-				text3 = " | waiting for " + string.Join(", ", array.Select((int p) => "P" + (p + 1)));
+				text3 = (UiText.Chinese ? " | 等待 " : " | waiting for ") + string.Join(", ", array.Select((int p) => "P" + (p + 1)));
 			}
 		}
 		string status = Mayors.Status;
@@ -3541,23 +3588,24 @@ public sealed partial class Session
 		}
 		int[] array = ((Lock is LockstepN lockstepN) ? lockstepN.Players.ToArray() : (Party ? _roster : new int[2] { 0, 1 }));
 		StringBuilder stringBuilder = new StringBuilder();
-		stringBuilder.Append("PLAYERS  ·  ").Append(array.Length).Append((array.Length == 1) ? " player" : " players");
+		if (UiText.Chinese) stringBuilder.Append($"玩家列表  ·  {array.Length} 人");
+		else stringBuilder.Append("PLAYERS  ·  ").Append(array.Length).Append(array.Length == 1 ? " player" : " players");
 		if (State == SessionState.Running && Lock != null)
 		{
-			stringBuilder.Append("  ·  tick ").Append(Lock.NextTick);
+			stringBuilder.Append(UiText.Chinese ? "  ·  模拟帧 " : "  ·  tick ").Append(Lock.NextTick);
 		}
 		stringBuilder.Append('\n');
 		foreach (int item in array.OrderBy((int x) => x))
 		{
-			stringBuilder.Append('\n').Append(Pings.NameOf(item));
+			stringBuilder.Append('\n').Append(Pings.DisplayName(item));
 			List<string> list = new List<string>();
 			if (item == 0)
 			{
-				list.Add("host");
+				list.Add(UiText.Chinese ? "房主" : "host");
 			}
 			if (item == Me)
 			{
-				list.Add("you");
+				list.Add(UiText.Chinese ? "你" : "you");
 			}
 			else
 			{
@@ -3565,7 +3613,8 @@ public sealed partial class Session
 			}
 			stringBuilder.Append("  -  ").Append(string.Join(", ", list));
 		}
-		stringBuilder.Append("\n\n").Append((CoopFirstDesync >= 0) ? $"DESYNC at tick {CoopFirstDesync}" : ((State == SessionState.Running) ? $"in sync ({CoopCompared} ticks checked)" : "not started yet"));
+		stringBuilder.Append("\n\n").Append(CoopFirstDesync >= 0 || State == SessionState.Running
+			? SyncLabel(details: true) : (UiText.Chinese ? "尚未开局" : "not started yet"));
 		return stringBuilder.ToString();
 	}
 
@@ -3577,9 +3626,10 @@ public sealed partial class Session
 			PartyPeer partyPeer = _pp.FirstOrDefault((PartyPeer p) => p.Slot == slot && p.Welcomed);
 			if (partyPeer == null || !partyPeer.P.Connected)
 			{
-				return "NOT CONNECTED";
+				return UiText.Chinese ? "未连接" : "NOT CONNECTED";
 			}
-			return ((partyPeer.Rtt >= 0.0) ? $"{partyPeer.Rtt:0} ms" : "connected") + ((partyPeer.FirstDesync >= 0) ? ", DESYNC" : "");
+			return (partyPeer.Rtt >= 0.0 ? $"{partyPeer.Rtt:0} ms" : UiText.LobbyState("connected"))
+				+ (partyPeer.FirstDesync < 0 ? "" : UiText.Chinese ? "，失步" : ", DESYNC");
 		}
 		if (HostMode || slot == 0)
 		{
@@ -3587,13 +3637,13 @@ public sealed partial class Session
 			{
 				if (!(_rttMs >= 0.0))
 				{
-					return "connected";
+					return UiText.LobbyState("connected");
 				}
 				return $"{_rttMs:0} ms";
 			}
-			return "NOT CONNECTED";
+			return UiText.Chinese ? "未连接" : "NOT CONNECTED";
 		}
-		return "via the host";
+		return UiText.Chinese ? "经房主转发" : "via the host";
 	}
 
 	/// <summary>
@@ -3621,12 +3671,13 @@ public sealed partial class Session
 		else if (Replaying)
 		{
 			_recDir = ResolveRecording(cfg.Recording);
-			Status = ((_recDir == null) ? ("Recording not found: " + cfg.Recording) : "Replay: waiting for the main menu");
+			SetStatus(((_recDir == null) ? ("Recording not found: " + cfg.Recording) : "Replay: waiting for the main menu"),
+				_recDir == null ? "找不到录像 " + cfg.Recording : "等待进入主菜单后回放");
 			Log.Info("Replay of " + (_recDir ?? ("(missing) " + cfg.Recording)));
 		}
 		else
 		{
-			Status = "Recording: start a new game or load a save";
+			SetStatus("Recording: start a new game or load a save", "录制模式，请新建游戏或读取存档。");
 		}
 	}
 
@@ -3668,9 +3719,9 @@ public sealed partial class Session
 	}
 
 	/// <summary>Shows a notice on the overlay for <paramref name="ms"/> milliseconds (and logs it).</summary>
-	public void ShowNotice(string text, int ms = 6000)
+	public void ShowNotice(string text, int ms = 6000, string zh = null)
 	{
-		Notice = text;
+		Notice = UiText.Chinese ? zh ?? text : text;
 		NoticeUntil = DateTime.UtcNow.AddMilliseconds(ms);
 		Log.Info("NOTICE: " + text);
 	}
@@ -4004,7 +4055,7 @@ public sealed partial class Session
 		string text = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
 		_runDir = Path.Combine(RunsDir(), "rec-" + text + (string.IsNullOrEmpty(Cfg.Instance) ? "" : ("-" + Cfg.Instance)));
 		Directory.CreateDirectory(_runDir);
-		Status = "Recording: saving the start state...";
+		SetStatus("Recording: saving the start state...", "录制中，正在保存初始状态…");
 		Log.Info("Recording into " + _runDir);
 		try
 		{
@@ -4050,8 +4101,9 @@ public sealed partial class Session
 		catch (Exception ex)
 		{
 			Log.Error("Saving the start state failed", ex.InnerException ?? ex);
-			Status = "Recording failed: couldn't save the game (" + (ex.InnerException ?? ex).Message + ")";
-			ShowNotice(Status, 15000);
+			SetStatus("Recording failed: couldn't save the game (" + (ex.InnerException ?? ex).Message + ")",
+				"录制失败，无法保存游戏。 " + (ex.InnerException ?? ex).Message);
+			ShowNotice(Status, 15000, zh: DisplayStatus);
 			State = SessionState.Idle;
 			return;
 		}
@@ -4061,7 +4113,7 @@ public sealed partial class Session
 			return;
 		}
 		State = SessionState.Loading;
-		Status = "Recording: reloading the start state...";
+		SetStatus("Recording: reloading the start state...", "录制中，正在重新加载初始状态…");
 		LoadHarnessSave();
 	}
 
@@ -4153,7 +4205,8 @@ public sealed partial class Session
 		string text = TABMP.ModInfo.LauncherPath(cfg.ModDir);
 		string text2 = string.Join(" ", list);
 		Log.Info("Start state saved; continuing the recording in a new game process: \"" + text + "\" " + text2);
-		ShowNotice("Start state saved - the game restarts and loads it; keep playing there.", 10000);
+		ShowNotice("Start state saved - the game restarts and loads it; keep playing there.", 10000,
+			zh: "初始状态已保存，游戏将重启并加载进度，请在新窗口继续。");
 		try
 		{
 			Process.Start(new ProcessStartInfo(text, text2)
@@ -4189,12 +4242,12 @@ public sealed partial class Session
 		catch (Exception ex)
 		{
 			Log.Error("Continuing the recording failed", ex);
-			Status = "Recording failed: " + ex.Message;
-			ShowNotice(Status, 15000);
+			SetStatus("Recording failed: " + ex.Message, "录制失败，" + ex.Message);
+			ShowNotice(Status, 15000, zh: DisplayStatus);
 			return;
 		}
 		State = SessionState.Loading;
-		Status = "Recording: loading the start state...";
+		SetStatus("Recording: loading the start state...", "录制中，正在加载初始状态…");
 		QueueMenuLoad();
 	}
 
@@ -4317,7 +4370,8 @@ public sealed partial class Session
 		}
 		BeginLockstep(seed, nextId, delay, paused: true, replay: false);
 		Status = "";
-		ShowNotice("TABMP RECORDING - press Space to unpause and play. Quit to the menu or exit the game to finish.", 15000);
+		ShowNotice("TABMP RECORDING - press Space to unpause and play. Quit to the menu or exit the game to finish.", 15000,
+			zh: "正在录制，按空格键开始游戏。返回主菜单或退出游戏即可结束录制。");
 	}
 
 	/// <summary>Writes header.txt: the version, settings and start parameters a replay or client needs, plus the load checksums.</summary>
@@ -4432,8 +4486,8 @@ public sealed partial class Session
 			}
 			if (_lastTick < 0)
 			{
-				Status = "The recording has no ticks";
-				ShowNotice(Status, 15000);
+				SetStatus("The recording has no ticks", "录像中没有模拟帧");
+				ShowNotice(Status, 15000, zh: DisplayStatus);
 				return;
 			}
 			if (!_ref.ContainsKey("globals") && !Coop)   // 0.11.4: a co-op start state has no recorded ticks yet
@@ -4462,15 +4516,15 @@ public sealed partial class Session
 		catch (Exception ex)
 		{
 			Log.Error("Reading the recording failed", ex);
-			Status = "Replay failed: " + ex.Message;
-			ShowNotice(Status, 15000);
+			SetStatus("Replay failed: " + ex.Message, "回放失败，" + ex.Message);
+			ShowNotice(Status, 15000, zh: DisplayStatus);
 			return;
 		}
 		State = SessionState.Loading;
-		Status = "Replay: loading the recording's start state...";
+		SetStatus("Replay: loading the recording's start state...", "正在加载录像的初始状态…");
 		if (IsClient && InLevel())
 		{
-			Status = "Co-op: loading the host's game...";
+			SetStatus("Co-op: loading the host's game...", "正在加载房主的游戏…");
 			LeaveLevelThenLoad(ReplaySlot);
 		}
 		else
@@ -4501,8 +4555,8 @@ public sealed partial class Session
 		_loadRequestedAt = -1.0;
 		if (_loadRetries++ >= 2)
 		{
-			Status = "Loading the start state failed (the game ignored the load 3 times)";
-			ShowNotice(Status, 30000);
+			SetStatus("Loading the start state failed (the game ignored the load 3 times)", "初始状态加载失败，游戏连续 3 次未响应加载请求。");
+			ShowNotice(Status, 30000, zh: DisplayStatus);
 			Log.Error(Status);
 			return;
 		}
@@ -4527,7 +4581,7 @@ public sealed partial class Session
 		if (IsClient && !_coopRestReady)
 		{
 			_beginPending = true;
-			Status = "Loaded - waiting for the host to finish loading...";
+			SetStatus("Loaded - waiting for the host to finish loading...", "加载完成，等待房主加载…");
 			Log.Info("Co-op: loaded the host's save before the rest of its start state - waiting for it");
 			return;
 		}
@@ -4664,7 +4718,8 @@ public sealed partial class Session
 		}
 		_nextCamera = Now + Math.Max(1.0, Cfg.CameraJitter) * 1000.0;
 		Status = "";
-		ShowNotice($"TABMP REPLAY of {Path.GetFileName(_recDir)} ({_lastTick + 1} ticks). Don't click in this window - input is ignored.", 10000);
+		ShowNotice($"TABMP REPLAY of {Path.GetFileName(_recDir)} ({_lastTick + 1} ticks). Don't click in this window - input is ignored.", 10000,
+			zh: $"正在回放 {Path.GetFileName(_recDir)}（共 {_lastTick + 1} 帧），此窗口暂不接受操作。");
 	}
 
 	/// <summary>The world grid's hash (for the header and the log).</summary>
@@ -4912,7 +4967,8 @@ public sealed partial class Session
 				{
 					_gpuLastLog = Now;
 					Log.Warn($"Load of {_pendingLoad} waits: the graphics device is lost (rendering errors {Diag.RenderErrors}, device {GpuState()}) - waiting for it to be restored");
-					ShowNotice("CO-OP: the game's graphics were reset by Windows - click on this game window to continue loading");
+					ShowNotice("CO-OP: the game's graphics were reset by Windows - click on this game window to continue loading",
+						zh: "Windows 已重置图形设备，请点击游戏窗口继续加载。");
 					try
 					{
 						Form form = MainForm();
@@ -4994,8 +5050,8 @@ public sealed partial class Session
 		catch (Exception ex)
 		{
 			Log.Error("Loading failed", ex.InnerException ?? ex);
-			Status = "Loading failed: " + (ex.InnerException ?? ex).Message;
-			ShowNotice(Status, 15000);
+			SetStatus("Loading failed: " + (ex.InnerException ?? ex).Message, "加载失败，" + (ex.InnerException ?? ex).Message);
+			ShowNotice(Status, 15000, zh: DisplayStatus);
 			_expectingLoad = false;
 			SimContext.DeterministicLoad = false;
 			State = SessionState.Idle;
@@ -5398,7 +5454,7 @@ public sealed partial class Session
 			{
 				_stopAt = (tick / 30 + 2) * 30;
 			}
-			ShowNotice($"Replay DIVERGED at tick {tick}", 8000);
+			ShowNotice($"Replay DIVERGED at tick {tick}", 8000, zh: $"回放从第 {tick} 帧开始出现差异。");
 		}
 		if (!(_firstDiff >= 0 && flag) || snap == null || _snapReports >= 2 || !_refSnaps.TryGetValue(tick, out var value2))
 		{
@@ -5591,7 +5647,7 @@ public sealed partial class Session
 		}
 		Log.Info("Replay finished: " + text);
 		Log.Info("Report: " + Path.Combine(_runDir, "report.txt") + "\r\n" + _report);
-		ShowNotice("Replay finished: " + text, 30000);
+		ShowNotice("Replay finished: " + text, 30000, zh: "回放结束。" + ReplayStatus);
 		if (!Cfg.QuitAtEnd)
 		{
 			return;
@@ -5600,7 +5656,7 @@ public sealed partial class Session
 		{
 			try
 			{
-				MessageBox.Show(text + "\n\nReport: " + Path.Combine(_runDir, "report.txt") + "\n\nThe game closes when you press OK.", "TABMP replay", MessageBoxButtons.OK, (_firstDiff < 0) ? MessageBoxIcon.Asterisk : MessageBoxIcon.Exclamation);
+				MessageBox.Show(UiText.Chinese ? $"{ReplayStatus}\n\n报告见 {Path.Combine(_runDir, "report.txt")}\n\n点击确定后游戏将关闭。" : text + "\n\nReport: " + Path.Combine(_runDir, "report.txt") + "\n\nThe game closes when you press OK.", UiText.Chinese ? "TABMP 回放" : "TABMP replay", MessageBoxButtons.OK, (_firstDiff < 0) ? MessageBoxIcon.Asterisk : MessageBoxIcon.Exclamation);
 			}
 			catch
 			{
@@ -5664,7 +5720,8 @@ public sealed partial class Session
 				try
 				{
 					File.AppendAllText(Path.Combine(_runDir, "header.txt"), $"lasttick={num}\r\nended={why}\r\n");
-					ShowNotice($"Recording saved: {Path.GetFileName(_runDir)} ({num + 1} ticks)", 10000);
+					ShowNotice($"Recording saved: {Path.GetFileName(_runDir)} ({num + 1} ticks)", 10000,
+						zh: $"录像已保存到 {Path.GetFileName(_runDir)}（共 {num + 1} 帧）。");
 				}
 				catch
 				{

@@ -5,12 +5,41 @@ using System.Linq;
 
 namespace TABMP.Launcher;
 
+internal enum RecoveryMode { Standard, Memory, Background, Checkpoints }
+
 /// <summary>
 /// The launcher's remembered choices, kept in TABMP_launcher.ini in the mod folder (key=value lines, ; comments).
 /// Unknown keys are ignored and missing ones keep their defaults, so files from other versions load.
 /// </summary>
 internal sealed class LauncherSettings
 {
+	// Local launcher preferences. A shortcut can override the mode for one run.
+	public bool Chinese = true;
+	public RecoveryMode Recovery;
+
+	public static RecoveryMode SelectedRecovery(Config c)
+	{
+		if (c.MemoryRepair) return RecoveryMode.Memory;
+		if (c.RollingCheckpoints) return RecoveryMode.Checkpoints;
+		return c.BackgroundCatchUp ? RecoveryMode.Background : RecoveryMode.Standard;
+	}
+
+	public void RestoreRecovery(Config c, bool unattended)
+	{
+		if (!unattended && SelectedRecovery(c) == RecoveryMode.Standard) ApplyRecovery(c);
+	}
+
+	// A saved menu session must not bypass the launcher when someone double-clicks the EXE.
+	public static bool MenuRequested(string[] args) => args.Length > 0 &&
+		args.All(x => x.StartsWith("--menu", StringComparison.OrdinalIgnoreCase));
+
+	public void ApplyRecovery(Config c)
+	{
+		c.MemoryRepair = Recovery == RecoveryMode.Memory;
+		c.RollingCheckpoints = Recovery == RecoveryMode.Checkpoints;
+		c.BackgroundCatchUp = Recovery != RecoveryMode.Standard;
+	}
+
 	/// <summary>The player name shown to the other players.</summary>
 	public string Name = Environment.UserName;
 
@@ -177,6 +206,13 @@ internal sealed class LauncherSettings
 				v = text.Substring(num + 1).Trim();
 				switch (text2)
 				{
+				case "language":
+					launcherSettings.Chinese = !v.Equals("en", StringComparison.OrdinalIgnoreCase);
+					break;
+				case "recovery":
+					if (Enum.TryParse(v, true, out RecoveryMode mode) && Enum.IsDefined(typeof(RecoveryMode), mode))
+						launcherSettings.Recovery = mode;
+					break;
 				case "name":
 					launcherSettings.Name = v;
 					break;
@@ -361,6 +397,8 @@ internal sealed class LauncherSettings
 		File.WriteAllLines(path, new string[]
 		{
 			"; TABMP launcher settings",
+			"language=" + (Chinese ? "zh-CN" : "en"),
+			"recovery=" + Recovery,
 			"name=" + Name,
 			"hosting=" + b(Hosting),
 			"players=" + Players,

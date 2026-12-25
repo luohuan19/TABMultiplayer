@@ -1,6 +1,6 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
-**0.20.2-catchup.4** · [优先内存修复](docs/memory-repair.zh-CN.md) · [后台追帧](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
+**0.20.2-catchup.5** · [简体中文使用说明](mod/dist-files/README-zh-CN.txt) · [优先内存修复](docs/memory-repair.zh-CN.md) · [后台追帧](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
 
 This experimental branch of [Tanaille/TABMultiplayer](https://github.com/Tanaille/TABMultiplayer)
 offers a choice between a short synchronized repair and single-client background replay.
@@ -36,13 +36,16 @@ This mod adds co-op multiplayer functionality to They Are Billions.
 
 ## Installing and playing
 
+中文版直接双击 `They Are Billions Unofficial Multiplayer Mod.exe`。5～6 人共享基地时，所有人可在左侧“失步处理”中选择“优先内存修复”。初次试用请用存档副本。
+
 1. Follow [Building from source](#building-from-source) in this checkout. Give each player a copy of
-   `dist\TABMP-0.20.2-catchup.4.zip` to extract into a fresh folder.
-2. Run **Start-Memory-Repair.cmd** on every PC to try unit repair with a common hold and no local save replay.
-   To try individual replay instead, use **Start-Rolling-Checkpoints.cmd** for saves during existing pauses or
-   **Start-Background-Catchup.cmd** for replay from the shared start. For ordinary party repair,
-   start **They Are Billions Unofficial Multiplayer Mod.exe** directly. The first time it launches, it finds the game by itself or, failing that, lets
-   you specify where it is installed.
+   `dist\TABMP-0.20.2-catchup.5.zip` to extract into a fresh folder.
+2. Open **They Are Billions Unofficial Multiplayer Mod.exe**. The launcher defaults to Simplified Chinese.
+   Switch to English in **语言 / Language** on the left. Each PC remembers its language.
+   Under **Desync recovery**, choose **Memory repair** on every PC to try a short synchronized hold for unit repairs.
+   Choose **Background catch-up** or **Rolling checkpoints** for individual replays, or **Standard repair** for
+   regular co-op. The launcher remembers manual choices. The optional Start-*.cmd shortcuts select a mode for one launch.
+   If the launcher cannot find your game, select its install folder when prompted.
 3. **Host:** pick Host, configure the map settings in **Game setup**, then copy the invite link and send it to the other player(s). Start a game.
 
    **Join:** pick Join and paste the invite link, or type the host's address, port and (optional) password manually.
@@ -126,6 +129,10 @@ as the mod does at runtime, and keeps it in `refs/`, which is never committed. R
 game update. Harmony and Mono.Cecil come from NuGet. On Linux, `build.sh` builds the same, but it needs a
 `refs/DXVision.woven.dll` made on Windows.
 
+With the .NET 8 SDK, run `dotnet run --project tools/LauncherTests` for language and recovery settings,
+and `dotnet run --project tools/PartyRepairTests` for simulated multiplayer recovery. Both run without game files.
+Check the actual Windows launcher separately, including language switching, the lobby, and in-game text.
+
 ### Layout
 
 ```
@@ -139,6 +146,8 @@ mod/TABMP.LS2/            the mod (TABMP.Multiplayer.dll)
 mod/TABMP.LS2.Launcher/   the launcher (the exe)
 mod/dist-files/           files shipped with the release
 tools/MakeRefs/           build tool: makes the engine to compile against from your game
+tools/LauncherTests/      bilingual text, settings and recovery selection
+tools/PartyRepairTests/   simulated multiplayer recovery
 tools/multi-test.ps1      multi-player stability test: a host and several joining games played by the test bot
 tools/zombie-test.ps1     zombie population test: the same map with every combination of the larger-map options
 relay/                    optional private party relay, Windows host helper and TCP integration tests

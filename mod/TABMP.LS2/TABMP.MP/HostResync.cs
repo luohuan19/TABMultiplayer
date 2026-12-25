@@ -26,7 +26,8 @@ public sealed partial class Session
 		if (!_resyncClock.IsRunning) _resyncClock.Restart();
 		Log.Info($"Co-op: RESYNC #{Resyncs} ({why})" + ResyncT);
 		CoopNote("resync (" + why + "): the host's game is sent to the other player again");
-		ShowNotice("CO-OP RESYNC: " + why + " - sending the current game to the other player...", 15000);
+		ShowNotice("CO-OP RESYNC: " + why + " - sending the current game to the other player...", 15000,
+			zh: $"全员重新同步（{UiText.ResyncReason(why)}），正在发送房主当前进度…");
 		SetLocalPaused(paused: true);
 		if (_peer != null && _peer.Connected)
 		{

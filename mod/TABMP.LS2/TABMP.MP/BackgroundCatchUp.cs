@@ -212,7 +212,8 @@ public sealed partial class Session
 			}
 			SendRecovery(Recovery.Suspend, a.Round, a.Slot, a.Cut, (ulong)a.Difference);
 			CoopNote($"Background catch-up detached slot {a.Slot} through {tick}, host tick {_detachedAt}");
-			if (_quick == null) ShowNotice(_recovering.Label + " is catching up. Play continues.", 6000);
+			if (_quick == null) ShowNotice(_recovering.Label + " is catching up. Play continues.", 6000,
+				zh: _recovering.DisplayLabel + " 正在追帧，其他玩家可继续游戏。");
 		}
 		else if (op == Recovery.UseSave && _quick != null && tick == _quick.At && a.ReturnAt < 0)
 		{
@@ -221,7 +222,7 @@ public sealed partial class Session
 			a.RestartProof();
 			_partyStats?.QuickFallback();
 			Log.Info($"Quick repair fallback to local save for slot {a.Slot}");
-			ShowNotice(_recovering.Label + " is catching up. Play continues.", 6000);
+			ShowNotice(_recovering.Label + " is catching up. Play continues.", 6000, zh: _recovering.DisplayLabel + " 正在追帧，其他玩家可继续游戏。");
 		}
 		else if (op == Recovery.Proof)
 		{
@@ -263,7 +264,7 @@ public sealed partial class Session
 			CoopNote($"Quick repair returned slot {p.Slot} without loading, first input after {Now - a.Since:F0} ms");
 			_quick = null;
 		}
-		else ShowNotice(p.Label + " caught up and rejoined.", 5000);
+		else ShowNotice(p.Label + " caught up and rejoined.", 5000, zh: p.DisplayLabel + " 已追上进度，重新加入游戏。");
 		_attempt = null;
 		_recovering = null;
 		return true;

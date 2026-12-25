@@ -70,7 +70,7 @@ public sealed partial class Session
 				Lock = _replay;
 				_progressAt = Now + 1500;
 				SetLocalPaused(false);
-				ShowNotice("Checking sync. Orders briefly disabled.", 1500);
+				ShowNotice("Checking sync. Orders briefly disabled.", 1500, zh: "正在检查同步，暂时无法下达指令。");
 			}
 			else LoadForRecovery(ls, difference);
 			return;
@@ -114,7 +114,7 @@ public sealed partial class Session
 	{
 		string source = _restoring == null ? "cached start" : $"rolling checkpoint at {_restoring.NextTick}";
 		Log.Info($"Background catch-up loading {source}, host tick {_lastHostTick}, journal {_journal.Bytes} bytes");
-		ShowNotice("Restoring this PC. Other players are still playing.", 15000);
+		ShowNotice("Restoring this PC. Other players are still playing.", 15000, zh: "正在恢复本机进度，其他玩家可继续游戏。");
 		Driver.SettlePhysics();
 		Engine.WaitForGameLogic.Invoke(DXGame.Current, null);
 		LevelStats.End();
@@ -178,7 +178,8 @@ public sealed partial class Session
 		if (Now >= _progressAt)
 		{
 			_progressAt = Now + 2000;
-			ShowNotice($"Catching up: {_replay.NextTick} / {_replay.Confirmed + 1} ticks. Orders disabled.", 2500);
+			ShowNotice($"Catching up: {_replay.NextTick} / {_replay.Confirmed + 1} ticks. Orders disabled.", 2500,
+				zh: $"正在追帧 {_replay.NextTick} / {_replay.Confirmed + 1}，暂时无法下达指令。");
 			if (_returnAt < 0 && _replay.NextTick > 0)
 				SendRecovery(Recovery.Progress, _stoppingRound, Me, _replay.NextTick - 1);
 		}
@@ -204,9 +205,9 @@ public sealed partial class Session
 		{
 			CoopNote($"Quick repair live without loading, orders enabled after {Now - _ordersStoppedAt:F0} ms");
 			_quick = null;
-			ShowNotice("In sync. Orders enabled.", 1000);
+			ShowNotice("In sync. Orders enabled.", 1000, zh: "已同步，可以下达指令。");
 		}
-		else ShowNotice("Caught up. Your orders are enabled.", 5000);
+		else ShowNotice("Caught up. Your orders are enabled.", 5000, zh: "已追上进度，可以下达指令。");
 	}
 
 	private void ReplayChecksum(long tick, ulong hash)
@@ -234,6 +235,6 @@ public sealed partial class Session
 		SeamlessReload.Armed = false;
 		SaveFilter.Enforce = false;
 		CoopAbort("resync: waiting for the current host save");
-		ShowNotice("Restoring the current host save for all players.", 30000);
+		ShowNotice("Restoring the current host save for all players.", 30000, zh: "所有玩家正在恢复房主当前存档。");
 	}
 }

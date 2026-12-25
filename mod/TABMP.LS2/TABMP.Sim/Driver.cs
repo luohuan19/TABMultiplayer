@@ -1219,7 +1219,8 @@ public static partial class Driver
 		if (doing != null)
 		{
 			PhysicsRebuild.Faulted = true;
-			Session.Instance?.ShowNotice("Physics: a native fault stopped the physics rebuild at tick " + i + "; continuing without it (a desync may follow)");
+			Session.Instance?.ShowNotice("Physics: a native fault stopped the physics rebuild at tick " + i + "; continuing without it (a desync may follow)",
+				zh: $"第 {i} 帧物理重建异常，已跳过本次重建，可能会导致失步。");
 		}
 	}
 

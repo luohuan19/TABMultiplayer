@@ -33,6 +33,8 @@ public static class Overlay
 
 	private static float _noticeW;
 
+	private static float _listW;
+
 	private static float _scale = 1f;
 
 	/// <summary>The player's Ctrl+Shift+I choice; null = the launcher's "show info" setting.</summary>
@@ -50,7 +52,7 @@ public static class Overlay
 		DXTextObject dXTextObject = new DXTextObject();
 		try
 		{
-			dXTextObject.TextRenderer.Font = new Font("Arial", px, style, GraphicsUnit.Pixel);
+			dXTextObject.TextRenderer.Font = new Font(UiText.Chinese ? "Microsoft YaHei UI" : "Arial", px, style, GraphicsUnit.Pixel);
 		}
 		catch
 		{
@@ -76,9 +78,10 @@ public static class Overlay
 		_scale = Math.Max(1f, (float)DXScene.ScreenArea.Height / 1080f);
 		_infoW = 560f * _scale;
 		_noticeW = 900f * _scale;
-		_info = Make(11f * _scale, FontStyle.Regular, Color.FromArgb(196, 202, 212), 1.5f * _scale, ContentAlignment.TopLeft, _infoW, 0.75f);
-		_notice = Make(13f * _scale, FontStyle.Bold, Color.Gold, 2f * _scale, ContentAlignment.TopCenter, _noticeW, 1f);
-		_list = Make(13f * _scale, FontStyle.Bold, Color.FromArgb(235, 238, 245), 2f * _scale, ContentAlignment.TopLeft, 520f * _scale, 0.95f);
+		_listW = (UiText.Chinese ? 640f : 520f) * _scale;
+		_info = Make((UiText.Chinese ? 13f : 11f) * _scale, FontStyle.Regular, Color.FromArgb(196, 202, 212), 1.5f * _scale, ContentAlignment.TopLeft, _infoW, 0.75f);
+		_notice = Make((UiText.Chinese ? 15f : 13f) * _scale, FontStyle.Bold, Color.Gold, 2f * _scale, ContentAlignment.TopCenter, _noticeW, 1f);
+		_list = Make((UiText.Chinese ? 15f : 13f) * _scale, FontStyle.Bold, Color.FromArgb(235, 238, 245), 2f * _scale, ContentAlignment.TopLeft, _listW, 0.95f);
 	}
 
 	/// <summary>The info line: role, tick and tick time, then the co-op status (delay, ping) or the replay status.</summary>
@@ -90,10 +93,12 @@ public static class Overlay
 			return "";
 		}
 		StringBuilder stringBuilder = new StringBuilder();
-		string value = (instance.Coop ? ("TABMP co-op " + instance.CoopRole.ToLowerInvariant()) : (instance.Recording ? "TABMP recording" : "TABMP replay"));
+		string value = UiText.Chinese
+			? (instance.Coop ? (instance.CoopRole == "HOST" ? "TABMP 房主" : "TABMP 客户机") : (instance.Recording ? "TABMP 录制" : "TABMP 回放"))
+			: (instance.Coop ? ("TABMP co-op " + instance.CoopRole.ToLowerInvariant()) : (instance.Recording ? "TABMP recording" : "TABMP replay"));
 		if (instance.State == SessionState.Running)
 		{
-			stringBuilder.Append(value).Append("  ·  tick ").Append(instance.Lock.NextTick);
+			stringBuilder.Append(value).Append(UiText.Chinese ? "  ·  模拟帧 " : "  ·  tick ").Append(instance.Lock.NextTick);
 			if (Driver.AvgTickMs > 0.0)
 			{
 				stringBuilder.Append("  ·  ").Append(Driver.AvgTickMs.ToString("0.0")).Append(" ms");
@@ -109,7 +114,7 @@ public static class Overlay
 		}
 		else
 		{
-			stringBuilder.Append(value).Append('\n').Append(instance.Status);
+			stringBuilder.Append(value).Append('\n').Append(instance.DisplayStatus);
 		}
 		return stringBuilder.ToString();
 	}
@@ -204,7 +209,7 @@ public static class Overlay
 			Put(g, _notice, ref _lastNotice, NoticeText(), _noticeW, ((float)DXScene.ScreenArea.Width - _noticeW) / 2f, 4f * _scale, visible: true);
 			Session instance = Session.Instance;
 			string text = ((_listShown && instance != null && instance.Coop) ? instance.PlayerListText() : "");
-			Put(g, _list, ref _lastList, text, 520f * _scale, ((float)DXScene.ScreenArea.Width - 520f * _scale) / 2f, 70f * _scale, text != "");
+			Put(g, _list, ref _lastList, text, _listW, ((float)DXScene.ScreenArea.Width - _listW) / 2f, 70f * _scale, text != "");
 		}
 		catch (Exception ex)
 		{

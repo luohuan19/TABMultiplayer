@@ -1,13 +1,15 @@
 # 优先内存修复
 
-`0.20.2-catchup.4` 是本地实验版。适合 5～6 人共享基地、愿意让全队短暂停在同一帧以减少读档的房间。支持 3～8 人。**单位修复时所有人都会短暂停顿，只有失步电脑接收补丁。** 这个模式跳过单人读档追帧，修复失败时由房主按当前进度全员重同步。
+`0.20.2-catchup.5` 是本地实验版。适合 5～6 人共享基地、愿意让全队短暂停在同一帧以减少读档的房间。支持 3～8 人。**单位修复时所有人都会短暂停顿，只有失步电脑接收补丁。** 这个模式跳过单人读档追帧，修复失败时由房主按当前进度全员重同步。
 
 ## 启动
 
 1. 在安装了游戏和 .NET SDK 的 Windows 电脑上解压实验源码。用存档副本测试。将下方的路径换成含 `TheyAreBillions.exe` 的目录，在源码根目录运行构建命令。
-2. 全员将生成的 `dist\TABMP-0.20.2-catchup.4.zip` 解压到各自的新目录。全员双击 **`Start-Memory-Repair.cmd`**，也可以直接向启动器传入 `--memory-repair`。选择共享一个基地，使用相同的游戏版本，开启每帧校验、修复和自动重同步。
-3. 房主开始游戏后，在 `logs\<地图_时间>\host\TABMP.log` 中确认出现 `Memory repair armed`。如果有人用了其他启动入口、旧版或不兼容配置，房主可能回到常规修复，5 秒预算仅适用于已启用的新模式。
-4. 原有 NetBird 直连或 `catchup.1`～`catchup.3` 云中继可继续使用。云端只转发数据。只换云端程序无法启用游戏端修复。
+2. 全员将生成的 `dist\TABMP-0.20.2-catchup.5.zip` 解压到各自的新目录，双击 **`They Are Billions Unofficial Multiplayer Mod.exe`**。左侧“失步处理”选择“优先内存修复”。房主选择 3～8 人，在“开局设置”中取消勾选“各自拥有独立基地”。所有人使用相同游戏版本，保留默认的每帧校验、修复和自动重同步。自动重同步默认开启，无需寻找复选框。
+3. 房主开始游戏后，在 `logs\<地图_时间>\host\TABMP.log` 中确认出现 `Memory repair armed`。如果有人选择了其他模式、使用旧版或配置不兼容，房主可能回到常规修复，5 秒预算仅适用于已启用的新模式。
+4. 原有 NetBird 直连或 `catchup.1`～`catchup.4` 云中继可继续使用。云端只转发数据。只换云端程序无法启用游戏端修复。
+
+语言可在左侧“语言 / Language”中随时切换。双击旧快捷脚本 `Start-Memory-Repair.cmd` 或向启动器传入 `--memory-repair` 也可以为本次启动预选该模式。
 
 ~~~powershell
 .\build.cmd -GameDir "C:\Program Files (x86)\Steam\steamapps\common\They Are Billions"
@@ -52,11 +54,11 @@
 ~~~powershell
 dotnet run --project .\tools\PartyRepairTests
 $game = "C:\Program Files (x86)\Steam\steamapps\common\They Are Billions"
-$mod = ".\dist\TABMP-0.20.2-catchup.4"
+$mod = ".\dist\TABMP-0.20.2-catchup.5"
 .\tools\multi-test.ps1 -TestMemoryRepair -GameDir $game -ModDir $mod -Clients 5 -Minutes 3
 .\tools\multi-test.ps1 -TestMemorySnapshot -GameDir $game -ModDir $mod -Clients 5 -Minutes 3
 ~~~
 
 两次都只在第一台客户机的第 300 帧后移动一只僵尸。第二次用机器人测试开关让该机跳过首个局部补丁，明确请求快照。脚本检查单次修复、正确接收者、全队连续 120 帧复核、无读档追帧及无全员重载。如果单位在抵达校验帧前已自行恢复，测试不能证明补丁有效。
 
-分机实测可以在一台客户机的 Diagnostics 里开启 Test keys，按一次 `Ctrl+Shift+D` 移动一只僵尸。等房主出现稳定日志后再测试下一次。要保留队友继续玩的单机读档模式，可统一切回 `Start-Rolling-Checkpoints.cmd`，详见[后台追帧说明](background-catchup.zh-CN.md)。
+分机实测可以在一台客户机的 “诊断”页里开启“测试快捷键”，按一次 `Ctrl+Shift+D` 移动一只僵尸。等房主出现稳定日志后再测试下一次。要保留队友继续玩的单机读档模式，可在启动器中统一切换为“滚动检查点追帧”，详见[后台追帧说明](background-catchup.zh-CN.md)。

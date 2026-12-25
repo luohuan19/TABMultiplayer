@@ -351,6 +351,7 @@ namespace TABMP.MP
 			public Peer P = new();
 			public int Slot;
 			public string Label => Slot.ToString();
+			public string DisplayLabel => Label;
 			public bool Welcomed = true, InGame = true, CanRepairParty = true, CanRepairLevel = true;
 			public bool CanCatchUp = true, CanQuickRepair, CanMemoryRepair;
 			public ProbeHistory Probes;
@@ -415,7 +416,7 @@ namespace TABMP.MP
 		}
 		private void PartyDesyncDetected(PartyPeer p, long tick) => _reportSlot = p.Slot;
 		private void CoopNote(string text) {}
-		private void ShowNotice(string text, int time) {}
+		private void ShowNotice(string text, int time, string zh = null) {}
 		private void QuietAutoDelay() {}
 		private void WriteReport(Dictionary<ulong, string> otherFields = null) {}
 		private void DesyncReset() {}

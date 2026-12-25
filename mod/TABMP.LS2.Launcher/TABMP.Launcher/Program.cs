@@ -38,7 +38,7 @@ internal static class Program
 			LauncherLog.Error("Unhandled error (the launcher stops)", e.ExceptionObject as Exception);
 			try
 			{
-				MessageBox.Show("TABMP stopped because of an error:\n\n" + ((e.ExceptionObject as Exception)?.Message ?? e.ExceptionObject?.ToString()) + "\n\nDetails are in " + (LauncherLog.FilePath ?? "(no log could be written)") + " - please attach it to a bug report.", "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Hand);
+				MessageBox.Show((UiText.Chinese ? "TABMP 遇到错误，已停止运行。\n\n" : "TABMP stopped because of an error:\n\n") + ((e.ExceptionObject as Exception)?.Message ?? e.ExceptionObject?.ToString()) + (UiText.Chinese ? "\n\n日志位置 " : "\n\nDetails are in ") + (LauncherLog.FilePath ?? (UiText.Chinese ? "（无法写入日志）" : "(no log could be written)")) + (UiText.Chinese ? "，反馈问题时请附上日志。" : " - please attach it to a bug report."), "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Hand);
 			}
 			catch
 			{
@@ -47,9 +47,13 @@ internal static class Program
 		Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
 		{
 			LauncherLog.Error("Error in the launcher window", e.Exception);
-			MessageBox.Show("TABMP hit an error:\n\n" + e.Exception.Message + "\n\nDetails are in " + (LauncherLog.FilePath ?? "(no log could be written)") + ".", "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
+			MessageBox.Show((UiText.Chinese ? "TABMP 发生错误。\n\n" : "TABMP hit an error:\n\n") + e.Exception.Message + (UiText.Chinese ? "\n\n日志位置 " : "\n\nDetails are in ") + (LauncherLog.FilePath ?? (UiText.Chinese ? "（无法写入日志）" : "(no log could be written)")) + ".", "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
 		};
 		Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+		string launcherIni = Path.Combine(text, "TABMP_launcher.ini");
+		LauncherSettings settings = LauncherSettings.Load(File.Exists(launcherIni)
+			? launcherIni : Path.Combine(text, "TABMP_LS2_launcher.ini"));
+		UiText.Chinese = settings.Chinese;
 		string fromArgs = null;
 		for (int j = 0; j + 1 < args.Length; j++)
 		{
@@ -66,8 +70,8 @@ internal static class Program
 		string gameDirLogged = text2;
 		if (text2 == null && !flag)
 		{
-			MessageBox.Show("Where is They Are Billions installed?\n\nTABMP couldn't find the game by itself. In the next window, pick the folder the game is installed in (the one with TheyAreBillions.exe). The TABMP files can stay where they are.", "TABMP - game folder", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
-			text2 = GameFolder.Browse(null, null, "Pick the They Are Billions folder (the one with TheyAreBillions.exe)");
+			MessageBox.Show(UiText.Chinese ? "没有自动找到《亿万僵尸》。\n\n请在下个窗口选择包含 TheyAreBillions.exe 的游戏安装目录。无需移动 Mod 文件。" : "Where is They Are Billions installed?\n\nTABMP couldn't find the game by itself. In the next window, pick the folder the game is installed in (the one with TheyAreBillions.exe). The TABMP files can stay where they are.", LauncherText.FolderTitle, MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+			text2 = GameFolder.Browse(null, null, LauncherText.BrowseFolder);
 			if (text2 != null)
 			{
 				GameFolder.Save(text, text2);
@@ -76,7 +80,7 @@ internal static class Program
 		if (text2 == null)
 		{
 			LauncherLog.Error("No game folder - stopping");
-			MessageBox.Show("Couldn't find They Are Billions (TheyAreBillions.exe).\n\nStart \"" + TABMP.ModInfo.LauncherExe + "\" and pick the game folder, or pass --game-dir \"<the game folder>\".", "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
+			MessageBox.Show(UiText.Chinese ? "找不到 TheyAreBillions.exe。\n\n请重新运行启动器并选择游戏目录，或使用 --game-dir \"<游戏目录>\" 指定路径。" : "Couldn't find They Are Billions (TheyAreBillions.exe).\n\nStart \"" + TABMP.ModInfo.LauncherExe + "\" and pick the game folder, or pass --game-dir \"<the game folder>\".", "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
 			return 1;
 		}
 		try
@@ -766,20 +770,21 @@ internal static class Program
 		default:
 			return Compare(text, text12, text13);
 		case null:
+			// Mode shortcuts have already populated the config. Keep unattended runs independent of GUI choices.
+			settings.RestoreRecovery(config, flag2);
 			// Restarted from the in-game Multiplayer menu: host / join / load as chosen there, without the launcher window.
 			if (text14 != null && text14 != "launcher" && !flag2)
 			{
-				int num3 = FromMenu(text2, text, text11, config, text14, dictionary);
+				int num3 = FromMenu(text2, text, text11, config, text14, dictionary, settings);
 				if (num3 >= 0)
 				{
 					return num3;
 				}
 			}
 			// Only --menu options: start the game in the menu mode (the in-game Multiplayer menu) without the launcher.
-			if (config.Mode == Mode.Menu && !flag2 && text14 == null && args.All((string x) => x.StartsWith("--menu", StringComparison.OrdinalIgnoreCase)))
+			if (config.Mode == Mode.Menu && !flag2 && text14 == null && LauncherSettings.MenuRequested(args))
 			{
-				LauncherSettings s2 = LauncherSettings.Load(Path.Combine(text, "TABMP_launcher.ini"));
-				MainForm.ApplyMenu(config, s2);
+				MainForm.ApplyMenu(config, settings);
 				config.ModDir = text;
 				return RunGame(text2, text, config);
 			}
@@ -788,15 +793,25 @@ internal static class Program
 				// An invite link on the command line (e.g. opened from a tabmp:// link) is filled into the Join page.
 				MainForm.PendingInvite = args.Select(Invite.Find).FirstOrDefault((Invite x) => x != null);
 				LauncherLog.Info("Showing the launcher window");
-				using (MainForm mainForm = new MainForm(config, text, text2))
+				string page = null;
+				while (true)
 				{
-					if (mainForm.ShowDialog() != DialogResult.OK || mainForm.Result == null)
+					UiText.Chinese = settings.Chinese;
+					using MainForm mainForm = new MainForm(config, text, text2, settings, page);
+					DialogResult result = mainForm.ShowDialog();
+					text2 = mainForm.GameDir;
+					if (result == DialogResult.Retry)
+					{
+						page = mainForm.ActivePage;
+						continue; // Rebuild controls in the new language.
+					}
+					if (result != DialogResult.OK || mainForm.Result == null)
 					{
 						LauncherLog.Info("The launcher window was closed without starting the game");
 						return 0;
 					}
 					config = mainForm.Result;
-					text2 = mainForm.GameDir;
+					break;
 				}
 				LauncherLog.Info("Start chosen in the launcher window: " + config.Describe());
 				if (text2 != null && !string.Equals(text2, gameDirLogged, StringComparison.OrdinalIgnoreCase))
@@ -844,7 +859,7 @@ internal static class Program
 			select d).FirstOrDefault() : new DirectoryInfo(Directory.Exists(recArg) ? recArg : Path.Combine(directoryInfo.FullName, recArg)));
 		if (rec == null || !rec.Exists)
 		{
-			MessageBox.Show("Recording not found: " + recArg, "TABMP - autotest");
+			MessageBox.Show((UiText.Chinese ? "找不到录像 " : "Recording not found: ") + recArg, UiText.Chinese ? "TABMP - 自动测试" : "TABMP - autotest");
 			return 1;
 		}
 		StringBuilder log = new StringBuilder();
@@ -854,7 +869,7 @@ internal static class Program
 		if (tuple.Item3 == null)
 		{
 			Note("The reference replay failed - stopping.");
-			MessageBox.Show(log.ToString(), "TABMP - autotest");
+			MessageBox.Show(log.ToString(), UiText.Chinese ? "TABMP - 自动测试" : "TABMP - autotest");
 			return 1;
 		}
 		Note((tuple.Item1 >= 0) ? $"  (the reference left the recording at tick {tuple.Item1}, as plain replays do; the live runs are compared with the reference)" : "  (the reference matches the recording)");
@@ -870,7 +885,7 @@ internal static class Program
 		Note("  ticks overlap the interface (--overlap):  " + Sum(list));
 		Note("  frame waits for each tick (0.3.9 default): " + Sum(list2));
 		Note($"  finished {DateTime.Now:HH:mm:ss}; full text in {outFile}");
-		MessageBox.Show(log.ToString(), "TABMP - autotest", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+		MessageBox.Show(log.ToString(), UiText.Chinese ? "TABMP - 自动测试" : "TABMP - autotest", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
 		return 0;
 		void Note(string m)
 		{
@@ -932,7 +947,7 @@ internal static class Program
 			select d).FirstOrDefault() : new DirectoryInfo(Directory.Exists(recArg) ? recArg : Path.Combine(directoryInfo.FullName, recArg)));
 		if (rec == null || !rec.Exists)
 		{
-			MessageBox.Show("Recording not found: " + recArg, "TABMP - order test");
+			MessageBox.Show((UiText.Chinese ? "找不到录像 " : "Recording not found: ") + recArg, UiText.Chinese ? "TABMP - 顺序测试" : "TABMP - order test");
 			return 1;
 		}
 		StringBuilder log = new StringBuilder();
@@ -1017,7 +1032,7 @@ internal static class Program
 			}
 		}
 		Note(flag ? "ALL MATCH: the parallel tile updates give the same game as one thread." : "Some run diverged from the one-thread tile run: see the reports of the replays above.");
-		MessageBox.Show(log.ToString(), "TABMP - order test");
+		MessageBox.Show(log.ToString(), UiText.Chinese ? "TABMP - 顺序测试" : "TABMP - order test");
 		if (!flag)
 		{
 			return 2;
@@ -1078,7 +1093,7 @@ internal static class Program
 			select d).FirstOrDefault() : new DirectoryInfo(Directory.Exists(recArg) ? recArg : Path.Combine(directoryInfo.FullName, recArg)));
 		if (rec == null || !rec.Exists)
 		{
-			MessageBox.Show("Recording not found: " + recArg, "TABMP - hunt");
+			MessageBox.Show((UiText.Chinese ? "找不到录像 " : "Recording not found: ") + recArg, UiText.Chinese ? "TABMP - 追查差异" : "TABMP - hunt");
 			return 1;
 		}
 		StringBuilder log = new StringBuilder();
@@ -1150,7 +1165,7 @@ internal static class Program
 		{
 		}
 		int num6 = text4.IndexOf("Details:");
-		MessageBox.Show(((num6 > 0) ? text4.Substring(0, Math.Min(num6, 6000)) : text4.Substring(0, Math.Min(text4.Length, 6000))) + "\n(full text in TABMP_hunt.txt)", "TABMP - hunt", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+		MessageBox.Show(((num6 > 0) ? text4.Substring(0, Math.Min(num6, 6000)) : text4.Substring(0, Math.Min(text4.Length, 6000))) + (UiText.Chinese ? "\n完整报告见 TABMP_hunt.txt" : "\n(full text in TABMP_hunt.txt)"), UiText.Chinese ? "TABMP - 追查差异" : "TABMP - hunt", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
 		return result;
 		void Note(string m)
 		{
@@ -1289,7 +1304,7 @@ internal static class Program
 		int num = text2.IndexOf("Details:");
 		if (!quiet)
 		{
-			MessageBox.Show(((num > 0) ? text2.Substring(0, num) : text2) + "\n(full details in TABMP_compare.txt)", "TABMP - compare all", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+			MessageBox.Show(((num > 0) ? text2.Substring(0, num) : text2) + (UiText.Chinese ? "\n完整报告见 TABMP_compare.txt" : "\n(full details in TABMP_compare.txt)"), UiText.Chinese ? "TABMP - 比对全部录像" : "TABMP - compare all", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
 		}
 		return 0;
 	}
@@ -1351,7 +1366,7 @@ internal static class Program
 		catch
 		{
 		}
-		MessageBox.Show((text.Length > 5000) ? (text.Substring(0, 5000) + "\n... (full text in TABMP_coop_compare.txt)") : text, "TABMP - co-op comparison", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+		MessageBox.Show((text.Length > 5000) ? (text.Substring(0, 5000) + (UiText.Chinese ? "\n完整报告见 TABMP_coop_compare.txt" : "\n... (full text in TABMP_coop_compare.txt)")) : text, UiText.Chinese ? "TABMP - 联机比对" : "TABMP - co-op comparison", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
 		return 0;
 	}
 
@@ -1423,7 +1438,7 @@ internal static class Program
 		catch
 		{
 		}
-		MessageBox.Show((text3.Length > 3000) ? (text3.Substring(0, 3000) + "\n... (full text in TABMP_compare.txt)") : text3, "TABMP - compare", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+		MessageBox.Show((text3.Length > 3000) ? (text3.Substring(0, 3000) + (UiText.Chinese ? "\n完整报告见 TABMP_compare.txt" : "\n... (full text in TABMP_compare.txt)")) : text3, UiText.Chinese ? "TABMP - 比对录像" : "TABMP - compare", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
 		return 0;
 		string R(string x)
 		{
@@ -1485,10 +1500,9 @@ internal static class Program
 	/// options, host-load with a save, join with an address or invite, or menu) into the launcher settings and starts
 	/// the game with them. Returns -1 if the options are incomplete, so the launcher window opens instead.
 	/// </summary>
-	private static int FromMenu(string gameDir, string modDir, string iniPath, Config cfg, string action, Dictionary<string, string> o)
+	private static int FromMenu(string gameDir, string modDir, string iniPath, Config cfg, string action, Dictionary<string, string> o, LauncherSettings launcherSettings)
 	{
 		string path = Path.Combine(modDir, "TABMP_launcher.ini");
-		LauncherSettings launcherSettings = LauncherSettings.Load(path);
 		if (string.IsNullOrWhiteSpace(launcherSettings.Name) || gameDir == null || !GameFolder.IsSupported(gameDir))
 		{
 			return -1;
@@ -1646,7 +1660,7 @@ internal static class Program
 			Boot boot = (Boot)appDomain.CreateInstanceFromAndUnwrap(typeof(Boot).Assembly.Location, typeof(Boot).FullName);
 			step = "running the game (Boot.Run; from here on the game writes its own log in the logs folder)";
 			LauncherLog.Info("Step: " + step);
-			int num = boot.Run(gameDir, modDir, cfg.Serialize());
+			int num = boot.Run(gameDir, modDir, cfg.Serialize(), UiText.Chinese);
 			LauncherLog.Info("The game ended with exit code " + num);
 			return num;
 		}
@@ -1660,7 +1674,7 @@ internal static class Program
 			catch
 			{
 			}
-			MessageBox.Show("TABMP failed to start the game while " + step + ":\n\n" + ex.GetType().Name + ": " + ex.Message + "\n\nDetails are in " + (LauncherLog.FilePath ?? "TABMP_crash.txt") + " - please attach it to a bug report.", "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Hand);
+			MessageBox.Show(UiText.Chinese ? $"TABMP 无法启动游戏。\n\n{ex.GetType().Name} · {ex.Message}\n\n请检查日志 {LauncherLog.FilePath ?? "TABMP_crash.txt"}，反馈问题时请附上日志。" : "TABMP failed to start the game while " + step + ":\n\n" + ex.GetType().Name + ": " + ex.Message + "\n\nDetails are in " + (LauncherLog.FilePath ?? "TABMP_crash.txt") + " - please attach it to a bug report.", "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Hand);
 			return 1;
 		}
 	}

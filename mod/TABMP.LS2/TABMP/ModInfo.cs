@@ -9,7 +9,7 @@ public static class ModInfo
 	public const string Version = "0.20.2";
 
 	/// <summary>Fork build label. Keep Version on the wire for protocol-10 peers.</summary>
-	public const string Edition = "catchup.4";
+	public const string Edition = "catchup.5";
 	public const string DisplayVersion = Version + "-" + Edition;
 
 	/// <summary>The mod's name, as shown in window titles, the firewall rule and the router's port mapping.</summary>

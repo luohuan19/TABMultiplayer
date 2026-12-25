@@ -91,6 +91,15 @@ public static class Pings
 	}
 
 	/// <summary>"Name (colour)", e.g. "Johnny (orange)".</summary>
+	public static string DisplayName(int player)
+	{
+		if (!UiText.Chinese) return NameOf(player);
+		string name = Session.Instance?.PlayerNameOf(player);
+		if (string.IsNullOrEmpty(name)) name = "玩家 " + (player + 1);
+		return name + "（" + UiText.ColorName(ColorNames[Slot(player)]) + "）";
+	}
+
+	// Keep the original representation in logs and messages sent to peers.
 	public static string NameOf(int player)
 	{
 		string text = Session.Instance?.PlayerNameOf(player);
@@ -109,7 +118,7 @@ public static class Pings
 				if (_recent.Count == 0)
 				{
 					_jumpDown = flag;
-					Session.Instance?.ShowNotice("No pings yet (Shift + middle mouse button pings)", 3000);
+					Session.Instance?.ShowNotice("No pings yet (Shift + middle mouse button pings)", 3000, zh: "还没有标记，按 Shift + 鼠标中键可添加标记。");
 					return;
 				}
 				if ((double)Environment.TickCount - _lastJump > 4000.0)

@@ -60,18 +60,19 @@ internal static class Theme
 
 	public static readonly Color Warn = Color.FromArgb(227, 179, 65);
 
-	/// <summary>The launcher's fonts (Segoe UI).</summary>
-	public static readonly Font Body = new Font("Segoe UI", 9.75f);
-
-	public static readonly Font Small = new Font("Segoe UI", 8.75f);
-
-	public static readonly Font Bold = new Font("Segoe UI Semibold", 10f);
-
-	public static readonly Font H1 = new Font("Segoe UI Semibold", 17f);
-
-	public static readonly Font H2 = new Font("Segoe UI Semibold", 11.5f);
-
-	public static readonly Font Big = new Font("Segoe UI Semibold", 12.5f);
+	// Reuse both sets when the launcher changes language. Keep Chinese lines within the fixed-height rows.
+	private static readonly Font[] English = { new("Segoe UI", 9.75f), new("Segoe UI", 8.75f),
+		new("Segoe UI Semibold", 10f), new("Segoe UI Semibold", 17f), new("Segoe UI Semibold", 11.5f), new("Segoe UI Semibold", 12.5f) };
+	private static readonly Font[] Chinese = { new("Microsoft YaHei UI", 9f), new("Microsoft YaHei UI", 8.5f),
+		new("Microsoft YaHei UI", 9.5f, FontStyle.Bold), new("Microsoft YaHei UI", 16f, FontStyle.Bold),
+		new("Microsoft YaHei UI", 11f, FontStyle.Bold), new("Microsoft YaHei UI", 12f, FontStyle.Bold) };
+	private static Font[] Fonts => UiText.Chinese ? Chinese : English;
+	public static Font Body => Fonts[0];
+	public static Font Small => Fonts[1];
+	public static Font Bold => Fonts[2];
+	public static Font H1 => Fonts[3];
+	public static Font H2 => Fonts[4];
+	public static Font Big => Fonts[5];
 
 	/// <summary>The shared tooltip for every control (long display time for the longer hints).</summary>
 	public static readonly ToolTip Tip = new ToolTip

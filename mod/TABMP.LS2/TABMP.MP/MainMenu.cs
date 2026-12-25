@@ -127,7 +127,7 @@ public static class MainMenu
 				list.RemoveAt(0);
 				removed++;
 			}
-			list.Insert(0, Button("Multiplayer", ShowMultiplayer));
+			list.Insert(0, Button((UiText.Chinese ? "多人游戏" : "Multiplayer"), ShowMultiplayer));
 			// The main list's "Continue last game" loads the last single-player game: removed as well.
 			object mainKey = null;
 			foreach (object key2 in dictionary.Keys)
@@ -237,47 +237,47 @@ public static class MainMenu
 		if (instance != null && instance.HostMode)
 		{
 			DXButton copy = null;
-			copy = Button("Copy the invite link", delegate
+			copy = Button((UiText.Chinese ? "复制邀请链接" : "Copy the invite link"), delegate
 			{
 				CopyInvite(copy);
 			});
 			DXGridLayout dXGridLayout = (DXGridLayout)Field("dxgridLayout_0");
 			dXGridLayout.DeleteAllRows();
 			dXGridLayout.AddRow(copy);
-			dXGridLayout.AddRow(Button("Choose the map and start", OpenSurvivalWindow));
-			dXGridLayout.AddRow(Button("Host a saved game", ShowSaves));
+			dXGridLayout.AddRow(Button((UiText.Chinese ? "选择地图并开始" : "Choose the map and start"), OpenSurvivalWindow));
+			dXGridLayout.AddRow(Button((UiText.Chinese ? "读取存档开房" : "Host a saved game"), ShowSaves));
 			dXGridLayout.AddRow();
-			dXGridLayout.AddRow(Button("Leave multiplayer (restarts the game)", delegate
+			dXGridLayout.AddRow(Button((UiText.Chinese ? "退出联机（将重启游戏）" : "Leave multiplayer (restarts the game)"), delegate
 			{
 				Restart("menu");
 			}));
-			dXGridLayout.AddRow(Button("(Back)", BackToNewGame));
+			dXGridLayout.AddRow(Button((UiText.Chinese ? "（返回）" : "(Back)"), BackToNewGame));
 			return;
 		}
 		List<DXButton> list = new List<DXButton>();
 		if (instance != null && instance.IsClient)
 		{
-			list.Add(Button("Joining " + instance.Cfg.JoinAddress + " - the game loads when the host starts it", delegate
+			list.Add(Button(UiText.Chinese ? $"正在加入 {instance.Cfg.JoinAddress}，房主开局后将自动加载" : "Joining " + instance.Cfg.JoinAddress + " - the game loads when the host starts it", delegate
 			{
 			}));
 			list.Add(null);
-			list.Add(Button("Leave multiplayer (restarts the game)", delegate
+			list.Add(Button((UiText.Chinese ? "退出联机（将重启游戏）" : "Leave multiplayer (restarts the game)"), delegate
 			{
 				Restart("menu");
 			}));
-			list.Add(Button("(Back)", BackToNewGame));
+			list.Add(Button((UiText.Chinese ? "（返回）" : "(Back)"), BackToNewGame));
 			ShowRows(list);
 			return;
 		}
-		list.Add(Button("Host a new game", HostNew));
-		list.Add(Button("Host a saved game", ShowSaves));
-		list.Add(Button("Join a game", Join));
+		list.Add(Button((UiText.Chinese ? "创建新房间" : "Host a new game"), HostNew));
+		list.Add(Button((UiText.Chinese ? "读取存档开房" : "Host a saved game"), ShowSaves));
+		list.Add(Button((UiText.Chinese ? "加入房间" : "Join a game"), Join));
 		list.Add(null);
-		list.Add(Button("TABMP launcher", delegate
+		list.Add(Button((UiText.Chinese ? "TABMP 启动器" : "TABMP launcher"), delegate
 		{
 			Restart("launcher");
 		}));
-		list.Add(Button("(Back)", BackToNewGame));
+		list.Add(Button((UiText.Chinese ? "（返回）" : "(Back)"), BackToNewGame));
 		ShowRows(list);
 	}
 
@@ -515,7 +515,7 @@ public static class MainMenu
 			{
 				try
 				{
-					SetText(b, done ? "Invite link copied" : "No invite link (no network?)");
+					SetText(b, done ? (UiText.Chinese ? "已复制邀请链接" : "Invite link copied") : (UiText.Chinese ? "无法生成邀请链接，请检查网络" : "No invite link (no network?)"));
 				}
 				catch
 				{
@@ -639,7 +639,7 @@ public static class MainMenu
 				{
 					string name = Path.GetFileNameWithoutExtension(item.Name);
 					string arg = ((name.Length > 18) ? (name.Substring(0, 17) + ".") : name);
-					list.Add(Button($"{arg}  ({item.LastWriteTime:d MMM})", delegate
+					list.Add(Button(UiText.Chinese ? $"{arg}（{item.LastWriteTime:MM-dd}）" : $"{arg}  ({item.LastWriteTime:d MMM})", delegate
 					{
 						HostSave(name);
 					}));
@@ -652,11 +652,11 @@ public static class MainMenu
 		}
 		if (list.Count == 0)
 		{
-			list.Add(Button("(no saves yet)", delegate
+			list.Add(Button((UiText.Chinese ? "（暂无存档）" : "(no saves yet)"), delegate
 			{
 			}));
 		}
-		list.Add(Button("(Back)", ShowMultiplayer));
+		list.Add(Button((UiText.Chinese ? "（返回）" : "(Back)"), ShowMultiplayer));
 		ShowRows(list);
 	}
 
@@ -683,8 +683,8 @@ public static class MainMenu
 		Func<string, bool> func = (string text) => !string.IsNullOrWhiteSpace(text);
 		methodInfo.Invoke(null, new object[8]
 		{
-			"Join a game",
-			"Paste the host's invite link, or type its address (host or host:port)",
+			(UiText.Chinese ? "加入房间" : "Join a game"),
+			(UiText.Chinese ? "请粘贴邀请链接，或输入房主地址（IP 或 IP:端口）" : "Paste the host's invite link, or type its address (host or host:port)"),
 			text2 ?? "",
 			obj,
 			400,
@@ -746,10 +746,14 @@ public static class MainMenu
 	{
 		string text = TABMP.ModInfo.LauncherPath(Config.Current.ModDir);
 		List<string> list = new List<string> { "--from-menu", action };
+		// Keep one-run shortcut overrides if the in-game menu needs to restart the process.
+		if (Config.Current.MemoryRepair) list.Add("--memory-repair");
+		else if (Config.Current.RollingCheckpoints) list.Add("--rolling-checkpoints");
+		else if (Config.Current.BackgroundCatchUp) list.Add("--background-catchup");
 		list.AddRange(extra);
 		string text2 = string.Join(" ", list.Select(Quote));
 		Log.Info("Main menu: starting again - \"" + text + "\" " + text2);
-		ShowNoticeSafe((action == "launcher") ? "Opening the TABMP launcher..." : "The game restarts...");
+		ShowNoticeSafe((action == "launcher") ? (UiText.Chinese ? "正在打开 TABMP 启动器…" : "Opening the TABMP launcher...") : (UiText.Chinese ? "正在重启游戏…" : "The game restarts..."));
 		try
 		{
 			Process.Start(new ProcessStartInfo(text, text2)

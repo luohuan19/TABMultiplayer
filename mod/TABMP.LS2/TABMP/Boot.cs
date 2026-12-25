@@ -40,8 +40,10 @@ public sealed class Boot : MarshalByRefObject
 	/// <param name="gameDir">The folder of TheyAreBillions.exe.</param>
 	/// <param name="modDir">The mod's folder (logs, runs, engine files).</param>
 	/// <param name="configText">The launcher's <see cref="Config"/>, serialized.</param>
-	public int Run(string gameDir, string modDir, string configText)
+	/// <param name="chinese">Local UI preference, separate from the simulation settings.</param>
+	public int Run(string gameDir, string modDir, string configText, bool chinese = true)
 	{
+		UiText.Chinese = chinese;
 		Config config = (Config.Current = Config.Deserialize(configText));
 		Directory.SetCurrentDirectory(gameDir);
 		SetDllDirectory(gameDir);
@@ -85,7 +87,7 @@ public sealed class Boot : MarshalByRefObject
 		Log.Info("TheyAreBillions.exe md5 " + text3 + ((gameBuild != null) ? (" (" + gameBuild.Name + " build)") : (" - NOT a build the mod knows (" + ModInfo.SupportedList + ")")));
 		if (gameBuild == null)
 		{
-			MessageBox.Show("This TheyAreBillions.exe is not a build the mod is made for (" + ModInfo.SupportedList + ", 64-bit).\n\nmd5: " + text3, "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Hand);
+			MessageBox.Show(UiText.Chinese ? $"当前游戏版本不受支持。请使用 64 位 GOG V1.1.4 或 Steam 版《亿万僵尸》。\n\nMD5 {text3}" : "This TheyAreBillions.exe is not a build the mod is made for (" + ModInfo.SupportedList + ", 64-bit).\n\nmd5: " + text3, "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Hand);
 			return 1;
 		}
 		ModInfo.Build = gameBuild;
@@ -130,7 +132,7 @@ public sealed class Boot : MarshalByRefObject
 		catch (Exception ex)
 		{
 			Log.Error("Startup failed", ex);
-			MessageBox.Show("TABMP failed to start:\n\n" + ex, "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Hand);
+			MessageBox.Show((UiText.Chinese ? "TABMP 启动失败。\n\n" : "TABMP failed to start:\n\n") + ex, "TABMP", MessageBoxButtons.OK, MessageBoxIcon.Hand);
 			return 1;
 		}
 		AppDomain.CurrentDomain.ProcessExit += delegate
