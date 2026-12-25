@@ -1,13 +1,13 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
-**0.20.2-catchup.5** · [简体中文使用说明](mod/dist-files/README-zh-CN.txt) · [优先内存修复](docs/memory-repair.zh-CN.md) · [后台追帧](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
+**0.20.2-catchup.6** · [简体中文使用说明](mod/dist-files/README-zh-CN.txt) · [优先内存修复](docs/memory-repair.zh-CN.md) · [后台追帧](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
 
 This experimental branch of [Tanaille/TABMultiplayer](https://github.com/Tanaille/TABMultiplayer)
 offers a choice between a short synchronized repair and single-client background replay.
 In memory mode the host sends unit corrections to affected clients, with one snapshot retry before a full resync.
 The prototype has passed simulations and still needs testing in the game. Use a copy of your save.
 Build it once on Windows and share the same zip with the group.
-The optional relay builds separately on Linux.
+The same build bundles the Windows host helper and a Linux server zip for optional NetBird frame coordination.
 
 A fan-made co-op multiplayer mod for **They Are Billions**: two or more players run the same colony together over
 the internet or a LAN.
@@ -36,10 +36,10 @@ This mod adds co-op multiplayer functionality to They Are Billions.
 
 ## Installing and playing
 
-中文版直接双击 `They Are Billions Unofficial Multiplayer Mod.exe`。5～6 人共享基地时，所有人可在左侧“失步处理”中选择“优先内存修复”。初次试用请用存档副本。
+中文版直接双击 `They Are Billions Unofficial Multiplayer Mod.exe`。5～6 人共享基地时，所有人可在左侧“失步处理”中选择“优先内存修复”。初次试用请用存档副本。选择“网络模式 → 中心服务器同步”可通过 NetBird 联机。房主从“打开服务端目录”取得 `server/TABMP-server.zip`，在云主机部署一次后，用启动器测试连接并开房。详见[中心服务器说明](relay/README.md)。
 
 1. Follow [Building from source](#building-from-source) in this checkout. Give each player a copy of
-   `dist\TABMP-0.20.2-catchup.5.zip` to extract into a fresh folder.
+   `dist\TABMP-0.20.2-catchup.6.zip` to extract into a fresh folder.
 2. Open **They Are Billions Unofficial Multiplayer Mod.exe**. The launcher defaults to Simplified Chinese.
    Switch to English in **语言 / Language** on the left. Each PC remembers its language.
    Under **Desync recovery**, choose **Memory repair** on every PC to try a short synchronized hold for unit repairs.
@@ -90,13 +90,16 @@ See the [setup and test guide in Chinese](docs/party-repair.zh-CN.md).
 
 ### Optional party relay for a private NetBird network
 
-For a group of 3–8 players, the [standalone relay and host helper](relay/README.md) let a Linux VM distribute
-copies of commands, checksums and saves over NetBird. The host runs a small Windows helper alongside TABMP.
-Joiners use the VM's NetBird address in the existing launcher. Run `bash start-sync.sh` from the extracted zip
-on the VM for optional frame coordination. When every player has submitted a tick, the VM can deliver verified
-idle inputs early. Game orders and saves still come through the host. The relay can reduce upload traffic but
-adds a network hop and cannot repair simulation
-differences. Build the separate package with `./relay/build.sh` on Linux with Go 1.21+ and zip.
+For 3–8 players, choose **Network mode → Central server**. Open the server folder and upload only
+`server/TABMP-server.zip` to the [Linux NetBird peer](relay/README.md). Extract it and run
+`bash start-sync.sh` there. Enter the VM's private IPv4 on the host, test the server, then host and share
+the invite. The game opens a loopback listener and manages `relay/tabmp-relay.exe` automatically.
+Guests connect directly to the VM's player port using the invite. Direct / LAN remains the default.
+
+The VM distributes commands, checksums and saves. With frame coordination enabled, it can deliver verified
+idle inputs early once everyone has submitted a tick. The game host still handles orders, saves and repairs.
+The relay can reduce host uploads and adds a network hop. Test both routes with the same players and save.
+The standalone helper package remains available via `./relay/build.sh` on Linux with Go 1.21+ and zip.
 
 ## How it works (briefly)
 
@@ -114,8 +117,8 @@ The source is commented throughout. Good places to start are `TABMP.MP/Session.c
 
 ## Building from source
 
-You need Windows, the [.NET SDK](https://dotnet.microsoft.com/download) (any recent version; it builds for .NET
-Framework 4.8) and your own copy of They Are Billions (GOG V1.1.4 or Steam).
+On the build PC, install Windows, the [.NET SDK](https://dotnet.microsoft.com/download) targeting .NET
+Framework 4.8, [Go 1.21 or newer](https://go.dev/dl/) and your own copy of They Are Billions (GOG V1.1.4 or Steam).
 
 ```
 build.cmd -GameDir "C:\GOG Games\They Are Billions"
@@ -129,9 +132,18 @@ as the mod does at runtime, and keeps it in `refs/`, which is never committed. R
 game update. Harmony and Mono.Cecil come from NuGet. On Linux, `build.sh` builds the same, but it needs a
 `refs/DXVision.woven.dll` made on Windows.
 
-With the .NET 8 SDK, run `dotnet run --project tools/LauncherTests` for language and recovery settings,
+With the .NET 8 SDK, run `dotnet run --project tools/LauncherTests` for language, routing, invites and recovery settings,
 and `dotnet run --project tools/PartyRepairTests` for simulated multiplayer recovery. Both run without game files.
-Check the actual Windows launcher separately, including language switching, the lobby, and in-game text.
+After a Windows build, include the bundled processes in the launcher test by setting the following variable
+in a fresh PowerShell session. This uses loopback only and exercises lobby status, ping, reconnect and shutdown.
+
+```powershell
+$env:TABMP_TEST_RELAY_DIR = (Resolve-Path '.\dist\TABMP-0.20.2-catchup.6').Path
+dotnet run --project .\tools\LauncherTests
+```
+
+Check the actual Windows launcher separately, including language switching, switching network modes,
+sharing invitations, the lobby, the hidden helper and in-game status.
 
 ### Layout
 

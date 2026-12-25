@@ -4,7 +4,7 @@
 #
 # Output: dist\TABMP-<version>\ (the files to play with) and dist\TABMP-<version>.zip (the release zip).
 #
-# Needs the .NET SDK (any recent one; it builds .NET Framework 4.8) and your own copy of They Are Billions
+# Needs Go 1.21+ (for the bundled relay), the .NET SDK (any recent one; it builds .NET Framework 4.8) and your own copy of They Are Billions
 # (GOG V1.1.4 or Steam). The mod is compiled against the game's engine with the mod's hooks woven in; that engine is
 # the game's code, so it isn't in the repository: the first build makes it from your game with tools\MakeRefs and
 # keeps it in refs\ (never committed). -RefreshEngine makes it again (e.g. after a game update).
@@ -20,6 +20,9 @@ function Fail($msg) { Write-Host "BUILD FAILED: $msg" -ForegroundColor Red; exit
 
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
 	Fail "the .NET SDK isn't installed (https://dotnet.microsoft.com/download)"
+}
+if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
+	Fail "install Go 1.21+ to build the bundled relay (https://go.dev/dl/)"
 }
 $info = Get-Content 'mod\TABMP.LS2\TABMP\ModInfo.cs' -Raw
 $ver = [regex]::Match($info, 'Version = "([^"]+)"').Groups[1].Value
@@ -66,8 +69,20 @@ foreach ($f in 'They Are Billions Unofficial Multiplayer Mod.exe', 'TABMP.Multip
 	Copy-Item (Join-Path $bin $f) $out -ErrorAction Stop
 }
 Copy-Item 'mod\dist-files\*' $out -ErrorAction Stop
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path $out), (Join-Path (Resolve-Path 'dist') "TABMP-$ver.zip"))
+Write-Host "Building the Windows host helper and Linux server package ..."
+$target = (Resolve-Path $out -ErrorAction Stop).Path
+Push-Location 'relay' -ErrorAction Stop
+try {
+	go run ./cmd/bundle $target
+	if ($LASTEXITCODE -ne 0) { Fail "building relay components" }
+} finally {
+	Pop-Location
+}
+foreach ($file in 'relay\tabmp-relay.exe', 'server\TABMP-server.zip') {
+	if (-not (Test-Path (Join-Path $target $file) -PathType Leaf)) { Fail "missing $file" }
+}
+Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+try { [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path $out), (Join-Path (Resolve-Path 'dist') "TABMP-$ver.zip")) } catch { Fail $_ }
 
 $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 Write-Host ""

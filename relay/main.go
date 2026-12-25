@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/netip"
@@ -43,6 +44,7 @@ type server struct {
 	hostIP     netip.Addr
 	players    map[netip.Addr]string
 	syncInputs bool
+	playerPort int
 	mu         sync.Mutex
 	current    *room
 }
@@ -83,7 +85,7 @@ func (s *server) acceptHosts(l net.Listener) error {
 		s.mu.Lock()
 		busy := s.current != nil
 		s.mu.Unlock()
-		if busy || identify(conn, false) != nil {
+		if !s.acceptLink(conn, busy) {
 			conn.Close()
 			continue
 		}
@@ -124,6 +126,7 @@ func (s *server) acceptPlayers(l net.Listener) error {
 }
 
 func (s *server) serve(ctx context.Context, hosts, players net.Listener) error {
+	s.playerPort = players.Addr().(*net.TCPAddr).Port
 	defer hosts.Close()
 	defer players.Close()
 	defer func() {
@@ -144,15 +147,20 @@ func (s *server) serve(ctx context.Context, hosts, players net.Listener) error {
 	}
 }
 
-func bridge(ctx context.Context, addr string, port int) {
+func bridge(ctx context.Context, addr string, port int, status io.Writer) {
 	local := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	d := net.Dialer{Timeout: 5 * time.Second}
 	for ctx.Err() == nil {
+		start := time.Now()
 		conn, err := d.DialContext(ctx, "tcp4", addr)
 		if err == nil {
 			stop := context.AfterFunc(ctx, func() { conn.Close() })
-			if err = identify(conn, true); err == nil {
-				log.Printf("Relay connected. Host in TABMP on port %d and keep this window open.", port)
+			if err = identify(conn); err == nil {
+				if status != nil {
+					fmt.Fprintf(status, "READY %d\n", time.Since(start).Milliseconds())
+				} else {
+					log.Printf("Relay connected. Host in TABMP on port %d and keep this window open.", port)
+				}
 				err = newRoom(conn, local).run()
 			}
 			stop()
@@ -161,13 +169,28 @@ func bridge(ctx context.Context, addr string, port int) {
 		if ctx.Err() != nil {
 			return
 		}
-		log.Printf("Host link to %s unavailable (%v), retrying in 3s", addr, err)
+		if status != nil {
+			fmt.Fprintln(status, "RETRY")
+		} else {
+			log.Printf("Host link to %s unavailable (%v), retrying in 3s", addr, err)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(3 * time.Second):
 		}
 	}
+}
+
+// The mod owns the write end. EOF also stops a detached helper after a game crash.
+func managedHost(ctx context.Context, addr string, port int, owner io.Reader, status io.Writer) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		io.Copy(io.Discard, owner)
+		cancel()
+	}()
+	bridge(ctx, addr, port, status)
 }
 
 func run(ctx context.Context, args []string) error {
@@ -186,7 +209,7 @@ func run(ctx context.Context, args []string) error {
 	game := flags.Int("game-port", gamePort, "TABMP port (on this machine)")
 	link := flags.Int("link-port", linkPort, "server port for the host connection")
 	var bind, host, players, target string
-	var syncInputs bool
+	var syncInputs, managed bool
 	if args[0] == "server" {
 		flags.BoolVar(&syncInputs, "sync", false, "coordinate confirmed idle inputs for TABMP 0.20.2 parties")
 		flags.StringVar(&bind, "bind", "", "server NetBird IPv4")
@@ -194,6 +217,7 @@ func run(ctx context.Context, args []string) error {
 		flags.StringVar(&players, "players", "", "allowed joiners' NetBird IPv4 addresses, comma separated")
 	} else {
 		flags.StringVar(&target, "server", "", "server NetBird IPv4")
+		flags.BoolVar(&managed, "managed", false, "report link status to the mod and exit on stdin EOF")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
@@ -206,7 +230,11 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		bridge(ctx, address(ip, *link), *game)
+		if managed {
+			managedHost(ctx, address(ip, *link), *game, os.Stdin, os.Stdout)
+		} else {
+			bridge(ctx, address(ip, *link), *game, nil)
+		}
 		return nil
 	}
 	s, err := newServer(host, players)

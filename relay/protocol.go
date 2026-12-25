@@ -205,17 +205,40 @@ func readPacket(r io.Reader, receivingAtHost bool) (packet, error) {
 	return m, nil
 }
 
-func identify(conn net.Conn, host bool) error {
+// A launcher can check the host allowlist, server mode and advertised
+// player port without registering a room or displacing a connected host.
+const checkMagic = "TABMP-CHECK/1\n"
+
+func (s *server) acceptLink(conn net.Conn, busy bool) bool {
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	defer conn.SetDeadline(time.Time{})
-	write := func() error {
-		_, err := io.WriteString(conn, linkMagic)
-		return err
+	var b [len(linkMagic)]byte
+	if _, err := io.ReadFull(conn, b[:]); err != nil {
+		return false
 	}
-	if host {
-		if err := write(); err != nil {
-			return err
+	switch string(b[:]) {
+	case checkMagic:
+		mode := "RELAY"
+		if busy {
+			mode = "BUSY"
+		} else if s.syncInputs {
+			mode = "SYNC"
 		}
+		fmt.Fprintf(conn, "TABMP/1 %s %d\n", mode, s.playerPort)
+	case linkMagic:
+		if !busy {
+			_, err := io.WriteString(conn, linkMagic)
+			return err == nil
+		}
+	}
+	return false
+}
+
+func identify(conn net.Conn) error {
+	conn.SetDeadline(time.Now().Add(handshakeTimeout))
+	defer conn.SetDeadline(time.Time{})
+	if _, err := io.WriteString(conn, linkMagic); err != nil {
+		return err
 	}
 	var b [len(linkMagic)]byte
 	if _, err := io.ReadFull(conn, b[:]); err != nil {
@@ -223,9 +246,6 @@ func identify(conn net.Conn, host bool) error {
 	}
 	if string(b[:]) != linkMagic {
 		return errors.New("wrong TABMP relay protocol")
-	}
-	if !host {
-		return write()
 	}
 	return nil
 }

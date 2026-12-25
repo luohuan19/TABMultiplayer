@@ -47,7 +47,7 @@ func startPartyMode(t *testing.T, syncInputs bool) *testParty {
 	bridged := make(chan struct{})
 	go func() {
 		defer close(bridged)
-		bridge(ctx, link.Addr().String(), game.Addr().(*net.TCPAddr).Port)
+		bridge(ctx, link.Addr().String(), game.Addr().(*net.TCPAddr).Port, nil)
 	}()
 	t.Cleanup(func() {
 		cancel()

@@ -116,6 +116,8 @@ public static class Overlay
 		{
 			stringBuilder.Append(value).Append('\n').Append(instance.DisplayStatus);
 		}
+		string relay = instance.RelayStatus;
+		if (relay.Length > 0) stringBuilder.Append('\n').Append(relay);
 		return stringBuilder.ToString();
 	}
 

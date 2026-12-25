@@ -21,12 +21,12 @@ public sealed class PeerListener : IDisposable
 	public string Error;
 
 	/// <summary>Starts listening. The session decides who joins, so the handshake never reports "full" here.</summary>
-	public static PeerListener Start(int port)
+	public static PeerListener Start(int port, bool localOnly = false)
 	{
 		Secure.Full = (string ip) => false;
 		PeerListener pl = new PeerListener
 		{
-			_l = new TcpListener(IPAddress.Any, port)
+			_l = new TcpListener(localOnly ? IPAddress.Loopback : IPAddress.Any, port)
 		};
 		pl._l.Start();
 		Thread thread = new Thread((ThreadStart)delegate

@@ -28,6 +28,43 @@ internal static class LauncherText
 			: "Try to repair first. Resync with the host if necessary."
 	};
 
+	// Network routing
+	public static string NetworkMode => UiText.Chinese ? "网络模式" : "Network mode";
+	public static string DirectMode => UiText.Chinese ? "局域网 / 直连" : "Direct / LAN";
+	public static string RelayMode => UiText.Chinese ? "中心服务器同步" : "Central server";
+	public static string RelayAddress => UiText.Chinese ? "云服务器 NetBird IPv4" : "Server NetBird IPv4";
+	public static string RelayPort => UiText.Chinese ? "队友端口" : "Player port";
+	public static string LinkPort => UiText.Chinese ? "房主通道端口" : "Host link port";
+	public static string LocalPort => UiText.Chinese ? "本机端口" : "Local port";
+	public static string TestRelay => UiText.Chinese ? "测试服务器" : "Test server";
+	public static string ServerFolder => UiText.Chinese ? "打开服务端目录" : "Open server folder";
+	public static string RelayHint => UiText.Chinese
+		? "开房时自动连接，断线自动重试。首次使用请先在云主机部署服务端。"
+		: "Connects on hosting and retries automatically. Set up the Linux server first.";
+	public static string RelayJoinHint => UiText.Chinese
+		? "粘贴邀请链接，或填写云服务器的 NetBird 地址和队友端口。"
+		: "Paste an invite or enter the server's NetBird IPv4 and player port.";
+	public static string RelayInviteHint => UiText.Chinese
+		? "链接包含云端地址、队友端口、房主名称和房间密码。请仅发给队友。"
+		: "Share only with teammates. Includes server address, player port, host name and game password.";
+	public static string RelayInvalid => UiText.Chinese
+		? "请填写云服务器的 NetBird 内网 IPv4，例如 100.80.0.10。"
+		: "Enter the server's private NetBird IPv4, e.g. 100.80.0.10.";
+	public static string SamePorts => UiText.Chinese ? "队友端口和房主通道端口不能相同。" : "Player and host link ports must differ.";
+	public static string MissingHelper => UiText.Chinese ? "缺少 relay\\tabmp-relay.exe，请完整解压 Mod 安装包。" : "Missing relay\\tabmp-relay.exe. Extract the entire mod zip.";
+	public static string MissingServer => UiText.Chinese ? "请在完整安装包中查找 server\\TABMP-server.zip。" : "Look for server\\TABMP-server.zip in the full mod package.";
+	public static string RelayBusy => UiText.Chinese ? "已有房主连接。请关闭旧助手或上一个房间。" : "Host slot busy. Close the old helper or previous room.";
+	public static string ProbeError => UiText.Chinese
+		? "未收到响应。请检查 NetBird、房主白名单、通道端口和服务端版本。"
+		: "No reply. Check NetBird, host allowlist, link port and server version.";
+	public static string RelayLobbyError => UiText.Chinese
+		? "未找到房间。请确认房主已连接中心服务器、队友端口正确且你的 NetBird 地址在允许名单中。"
+		: "No room. Check the host's relay connection, player port and your NetBird address on the allowlist.";
+	public static string RelayPortMismatch(int port) => UiText.Chinese ? $"队友端口不匹配，请改为 {port}。" : $"Set the player port to {port} to match the server.";
+	public static string RelayReady(long ms, bool sync) => UiText.Chinese
+		? $"可用 · {(sync ? "已启用帧同步" : "仅转发指令")} · 探测耗时 {ms} ms"
+		: $"Available · {(sync ? "frame sync enabled" : "forwarding only")} · probe {ms} ms";
+
 	// Navigation and lobby
 	public static string Play => UiText.Chinese ? "联机大厅" : "Play";
 	public static string GameSetup => UiText.Chinese ? "开局设置" : "Game setup";

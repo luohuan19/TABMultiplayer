@@ -165,6 +165,8 @@ internal static class Program
 		}
 		string text11 = Config.DefaultPath(text);
 		Config config = Config.Load(text11);
+		// Only an explicit launcher/menu route may start a helper.
+		config.UseRelay = false;
 		// Never inject a test mismatch from a previous launch.
 		config.TestDesync = config.TestWoodTick = -1;
 		config.TestMemoryRetry = config.MemoryRepair = config.NoQuickRepair = config.BackgroundCatchUp = config.RollingCheckpoints = config.TestCheckpoint = false;
@@ -782,7 +784,7 @@ internal static class Program
 				}
 			}
 			// Only --menu options: start the game in the menu mode (the in-game Multiplayer menu) without the launcher.
-			if (config.Mode == Mode.Menu && !flag2 && text14 == null && LauncherSettings.MenuRequested(args))
+			if (config.Mode == Mode.Menu && !flag2 && text14 == null && LauncherSettings.MenuRequested(args) && settings.CanHost(text))
 			{
 				MainForm.ApplyMenu(config, settings);
 				config.ModDir = text;
@@ -1549,7 +1551,6 @@ internal static class Program
 			Invite invite = Invite.Find(text);
 			if (invite != null)
 			{
-				launcherSettings.JoinPort = invite.Port;
 				launcherSettings.JoinPassword = invite.Password;
 				string joinAddress = invite.Addresses[0];
 				if (invite.Addresses.Count > 1)
@@ -1563,7 +1564,7 @@ internal static class Program
 						}
 					}
 				}
-				launcherSettings.JoinAddress = joinAddress;
+				launcherSettings.SetJoinTarget(invite.Relay, joinAddress, invite.Port);
 			}
 			else
 			{
@@ -1571,25 +1572,28 @@ internal static class Program
 				{
 					return -1;
 				}
+				int port = launcherSettings.UseRelay ? launcherSettings.RelayPort : launcherSettings.JoinPort;
 				int num = text.LastIndexOf(':');
 				if (num > 0 && text.IndexOf(':') == num && int.TryParse(text.Substring(num + 1), out var result) && result > 0 && result < 65536)
 				{
-					launcherSettings.JoinPort = result;
+					port = result;
 					text = text.Substring(0, num);
 				}
-				launcherSettings.JoinAddress = text;
+				if (launcherSettings.UseRelay && !RelayEndpoint.ValidAddress(text)) return -1;
+				launcherSettings.SetJoinTarget(launcherSettings.UseRelay, text, port);
 			}
-			launcherSettings.Hosting = false;
-			launcherSettings.AddRecent(launcherSettings.JoinAddress);
+			if (!launcherSettings.UseRelay) launcherSettings.AddRecent(launcherSettings.JoinAddress);
 			break;
 		}
 		case "menu":
+			if (!launcherSettings.CanHost(modDir)) return -1;
 			MainForm.ApplyMenu(cfg, launcherSettings);
 			cfg.ModDir = modDir;
 			return RunGame(gameDir, modDir, cfg);
 		default:
 			return -1;
 		}
+		if (launcherSettings.Hosting && !launcherSettings.CanHost(modDir)) return -1;
 		try
 		{
 			launcherSettings.Save(path);

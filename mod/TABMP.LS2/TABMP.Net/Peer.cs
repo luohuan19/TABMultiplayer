@@ -78,10 +78,10 @@ public sealed class Peer : IDisposable
 	/// Host: listens on the port; each incoming connection is handshaken on its own thread and the first good one is
 	/// attached. Status queries (the lobby) are answered by the handshake and closed.
 	/// </summary>
-	public static Peer Listen(int port)
+	public static Peer Listen(int port, bool localOnly = false)
 	{
 		Peer p = new Peer();
-		p._listener = new TcpListener(IPAddress.Any, port);
+		p._listener = new TcpListener(localOnly ? IPAddress.Loopback : IPAddress.Any, port);
 		p._listener.Start();
 		// Tells the handshake whether the game is full - and flags a reconnect of the same player (or one replacing a silent connection).
 		Secure.Full = delegate(string ip)

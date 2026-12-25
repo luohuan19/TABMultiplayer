@@ -6,6 +6,7 @@
 # engine\DXVision.TABMP.dll. Harmony and Mono.Cecil come from NuGet.
 set -euo pipefail
 cd "$(dirname "$0")"
+command -v go >/dev/null || { echo "Install Go 1.21+ to build the bundled relay." >&2; exit 1; }
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
 VER=$(grep -oP 'Version = "\K[^"]+' mod/TABMP.LS2/TABMP/ModInfo.cs)
 EDITION=$(grep -oP 'Edition = "\K(?:stability|catchup)\.\d+' mod/TABMP.LS2/TABMP/ModInfo.cs)
@@ -16,6 +17,7 @@ dotnet build -c Release mod/TABMP.LS2.Launcher/TABMP.LS2.Launcher.csproj -v q -n
 B=mod/TABMP.LS2.Launcher/bin/Release/net48
 cp "$B/They Are Billions Unofficial Multiplayer Mod.exe" "$B/TABMP.Multiplayer.dll" "$B/0Harmony.dll" "$B/Mono.Cecil.dll" "$OUT/"
 cp mod/dist-files/* "$OUT/"
-(cd "$OUT" && zip -q -X -r "../TABMP-$VER.zip" .)
-(cd "$OUT" && md5sum *)
+(cd relay && go run ./cmd/bundle "../$OUT")
+(cd "$OUT" && zip -q -X -r - . > "../TABMP-$VER.zip")
+(cd "$OUT" && find . -type f -exec sha256sum {} +)
 echo "== $OUT"

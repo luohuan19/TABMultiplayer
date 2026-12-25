@@ -353,6 +353,12 @@ public sealed class Config
 	/// <summary>The co-op port (TCP).</summary>
 	public int Port = 27077;
 
+	// Local network route passed to the game AppDomain, never a game protocol option.
+	public bool UseRelay;
+	public string RelayAddress = "";
+	public int RelayPort = Net.RelayEndpoint.GamePort;
+	public int RelayLinkPort = Net.RelayEndpoint.LinkPort;
+
 	/// <summary>Join: the host's address.</summary>
 	public string JoinAddress = "127.0.0.1";
 
@@ -471,6 +477,10 @@ public sealed class Config
 	private void Set(string k, string v)
 	{
 		// 0.11.2 (added after the source was rebuilt from the binaries; the switch below is the compiler's)
+		if (k == "userelay") { UseRelay = v == "1"; return; }
+		if (k == "relayaddress") { RelayAddress = v; return; }
+		if (k == "relayport") { int.TryParse(v, out RelayPort); return; }
+		if (k == "relaylinkport") { int.TryParse(v, out RelayLinkPort); return; }
 		if (k == "resyncresume") { ResyncResume = v != "0"; return; }
 		if (k == "parallelcapture") { ParallelCapture = v != "0"; return; }
 		if (k == "repair") { Repair = v != "0"; return; }
@@ -1172,6 +1182,13 @@ public sealed class Config
 		A("drawtrace", DrawTrace ? 1 : 0);
 		A("windowpos", WindowPos);
 		A("port", Port);
+		if (UseRelay)
+		{
+			A("userelay", 1);
+			A("relayaddress", RelayAddress);
+			A("relayport", RelayPort);
+			A("relaylinkport", RelayLinkPort);
+		}
 		A("join", JoinAddress);
 		A("watch", Watch ? 1 : 0);
 		A("profile", Profile ? 1 : 0);

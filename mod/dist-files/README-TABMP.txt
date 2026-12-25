@@ -9,7 +9,7 @@ The mod contains none of the game's code or files: it uses the game installed on
 Start "They Are Billions Unofficial Multiplayer Mod.exe".
 The launcher defaults to Simplified Chinese. Use the Language selector on the left for English.
 See README-zh-CN.txt for the Chinese quick start.
-Local experimental build 0.20.2-catchup.5
+Local experimental build 0.20.2-catchup.6
 Base stability fork               https://github.com/luohuan19/TABMultiplayer/tree/develop
 Original project                  https://github.com/Tanaille/TABMultiplayer
 
@@ -29,7 +29,10 @@ If it cannot catch up, the host automatically resyncs all players from the curre
 A disconnected player must reconnect first. Ctrl+Shift+R on the host still requests a manual resync.
 Launch the exe normally for the existing party repair. Keep repair and automatic resync
 enabled. The host records repair results and wait times in logs\<map_time>\host\TABMP.stability.txt.
-See docs/background-catchup.zh-CN.md in the source archive. The NetBird relay is optional and runs separately.
+See docs/background-catchup.zh-CN.md in the source archive. For optional NetBird frame coordination, select
+Network mode > Central server. Upload server\TABMP-server.zip to the Linux NetBird peer, extract and run
+bash start-sync.sh there. Set the server NetBird IPv4 in the launcher, test, then host and share the invite.
+Keep relay\tabmp-relay.exe with the mod. The game starts and stops it automatically on the host.
 
 Original version history
 

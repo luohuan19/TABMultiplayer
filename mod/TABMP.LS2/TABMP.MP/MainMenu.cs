@@ -434,6 +434,7 @@ public static class MainMenu
 		Invite invite = Invite.Find(t);
 		if (invite != null)
 		{
+			c.UseRelay = invite.Relay;
 			c.Port = invite.Port;
 			c.Password = invite.Password;
 			string joinAddress = invite.Addresses[0];
@@ -449,6 +450,8 @@ public static class MainMenu
 				}
 			}
 			c.JoinAddress = joinAddress;
+			c.RelayAddress = invite.Relay ? joinAddress : "";
+			c.RelayPort = invite.Port;
 			return true;
 		}
 		if (t.StartsWith("tabmp://", StringComparison.OrdinalIgnoreCase) || t == "")
@@ -460,6 +463,12 @@ public static class MainMenu
 		{
 			c.Port = result;
 			t = t.Substring(0, num);
+		}
+		if (c.UseRelay)
+		{
+			if (!RelayEndpoint.ValidAddress(t)) return false;
+			c.RelayAddress = t;
+			c.RelayPort = c.Port;
 		}
 		c.JoinAddress = t;
 		return true;
@@ -484,12 +493,17 @@ public static class MainMenu
 				Password = (cfg.Password ?? ""),
 				Host = (cfg.PlayerName ?? "")
 			};
-			string text = PublicAddress();
-			if (text != null)
+			if (cfg.UseRelay)
 			{
-				invite.Addresses.Add(text);
+				if (!RelayEndpoint.ValidHost(cfg.RelayAddress, cfg.RelayPort, cfg.RelayLinkPort)) return;
+				invite.SetRelay(cfg.RelayAddress, cfg.RelayPort);
 			}
-			invite.Addresses.AddRange(LanAddresses().Take(2));
+			else
+			{
+				string text = PublicAddress();
+				if (text != null) invite.Addresses.Add(text);
+				invite.Addresses.AddRange(LanAddresses().Take(2));
+			}
 			string link = ((invite.Addresses.Count > 0) ? invite.ToLink() : null);
 			bool done = false;
 			if (link != null)
@@ -726,6 +740,11 @@ public static class MainMenu
 	{
 		try
 		{
+			if (_menuCfg != null && !string.IsNullOrEmpty(_menuCfg.MenuJoin))
+			{
+				var config = RoleConfig(host: false);
+				if (config.UseRelay) return $"{config.JoinAddress}:{config.Port}";
+			}
 			string[] array = File.ReadAllLines(Path.Combine(Config.Current.ModDir, "TABMP_launcher.ini"));
 			foreach (string text in array)
 			{

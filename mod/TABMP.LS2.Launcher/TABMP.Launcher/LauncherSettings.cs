@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using TABMP.Net;
 
 namespace TABMP.Launcher;
 
@@ -53,6 +54,44 @@ internal sealed class LauncherSettings
 	public int Port = 27077;
 
 	public int JoinPort = 27077;
+
+	public bool UseRelay;
+	public string RelayAddress = "";
+	public int RelayPort = RelayEndpoint.GamePort;
+	public int RelayLinkPort = RelayEndpoint.LinkPort;
+
+	// Menu-only shortcuts may bypass the form. Reopen it if the host
+	// settings are incomplete or the packaged helper is missing.
+	public bool CanHost(string modDir) => !UseRelay ||
+		(RelayEndpoint.ValidHost(RelayAddress, RelayPort, RelayLinkPort) && File.Exists(RelayEndpoint.Helper(modDir)));
+
+	public void ApplyNetwork(Config c)
+	{
+		c.Mode = Hosting ? Mode.Host : Mode.Join;
+		c.UseRelay = UseRelay;
+		c.RelayAddress = UseRelay ? RelayAddress : "";
+		c.RelayPort = RelayPort;
+		c.RelayLinkPort = RelayLinkPort;
+		c.Port = Hosting ? Port : (UseRelay ? RelayPort : JoinPort);
+		c.JoinAddress = UseRelay ? RelayAddress : JoinAddress;
+		c.Upnp = Hosting && !UseRelay && Upnp;
+	}
+
+	public void SetJoinTarget(bool relay, string address, int port)
+	{
+		Hosting = false;
+		UseRelay = relay;
+		if (relay)
+		{
+			RelayAddress = address;
+			RelayPort = port;
+		}
+		else
+		{
+			JoinAddress = address;
+			JoinPort = port;
+		}
+	}
 
 	/// <summary>Input delay in ticks: 0 = automatic, else 3, 6 or 9 (100, 200, 300 ms).</summary>
 	public int Delay;
@@ -227,6 +266,18 @@ internal sealed class LauncherSettings
 					break;
 				case "joinport":
 					launcherSettings.JoinPort = I(27077);
+					break;
+				case "userelay":
+					launcherSettings.UseRelay = B();
+					break;
+				case "relayaddress":
+					launcherSettings.RelayAddress = v;
+					break;
+				case "relayport":
+					launcherSettings.RelayPort = I(RelayEndpoint.GamePort);
+					break;
+				case "relaylinkport":
+					launcherSettings.RelayLinkPort = I(RelayEndpoint.LinkPort);
 					break;
 				case "inputdelay":
 					launcherSettings.Delay = I(0);
@@ -404,6 +455,10 @@ internal sealed class LauncherSettings
 			"players=" + Players,
 			"port=" + Port,
 			"joinport=" + JoinPort,
+			"userelay=" + b(UseRelay),
+			"relayaddress=" + RelayAddress,
+			"relayport=" + RelayPort,
+			"relaylinkport=" + RelayLinkPort,
 			"inputdelay=" + Delay,
 			"monitor=" + Monitor,
 			"join=" + JoinAddress,

@@ -28,7 +28,7 @@ namespace TABMP.Launcher;
 /// <para>The layout is written in 96-dpi units; the form scales itself (AutoScaleMode.Dpi). Controls added later at
 /// run time (list rows, prompts) are scaled by hand with <see cref="S"/>.</para>
 /// </summary>
-internal sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
 	// ---- Game setup page: what the host starts (new map / save / by hand), the saves, and the map list.
 	private Label _hostGameSummary;
@@ -966,22 +966,25 @@ internal sealed class MainForm : Form
 		SaveSettings();
 	}
 
-	/// <summary>Copies an invite link (public and LAN addresses, port, password, host name) to the clipboard.</summary>
+	/// <summary>Copies the chosen route's addresses, player port, password and host name to the clipboard.</summary>
 	private void CopyInvite(Button b)
 	{
+		RememberRoute();
+		if (!ValidateRoute(host: true)) return;
 		Invite invite = new Invite
 		{
 			Port = (int)_port.Value,
 			Password = _s.HostPassword,
-			Host = _s.Name
+			Host = _name.Text.Trim()
 		};
-		if (!string.IsNullOrEmpty(_publicIp))
+		if (_s.UseRelay)
 		{
-			invite.Addresses.Add(_publicIp);
+			invite.SetRelay(_s.RelayAddress, _s.RelayPort);
 		}
-		if (!_s.InviteNoLan)
+		else
 		{
-			invite.Addresses.AddRange(LanAddresses().Take(2));
+			if (!string.IsNullOrEmpty(_publicIp)) invite.Addresses.Add(_publicIp);
+			if (!_s.InviteNoLan) invite.Addresses.AddRange(LanAddresses().Take(2));
 		}
 		if (invite.Addresses.Count == 0)
 		{
@@ -1022,16 +1025,11 @@ internal sealed class MainForm : Form
 		_applyingInvite = true;
 		try
 		{
-			_s.Hosting = false;
-			UpdateHostJoin();
+			RememberRoute();
+			_s.SetJoinTarget(inv.Relay, inv.Addresses[0], inv.Port);
+			LoadRoute();
 			Show("play");
-			_joinPort.Value = Math.Max(_joinPort.Minimum, Math.Min(_joinPort.Maximum, inv.Port));
-			// 0.14.9: a port box the user had emptied keeps its old Value, so setting the same Value didn't redraw the
-			// number and the box stayed empty; the text is set explicitly.
-			_joinPort.Text = _joinPort.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
 			_joinPw.Text = inv.Password;
-			_joinAddr.SelectedIndex = -1;
-			_joinAddr.Text = inv.Addresses[0];
 			string from = inv.Host == "" ? "" : (UiText.Chinese ? "来自 " : " from ") + inv.Host;
 			_lobbyHead.Text = UiText.Chinese ? (from == "" ? "收到邀请" : from + " 的邀请") + "，正在检查地址…" : "Invite" + from + ": finding which address answers...";
 			_lobbyHead.ForeColor = Theme.Sub;
@@ -1045,6 +1043,7 @@ internal sealed class MainForm : Form
 			QueryLobby(userAsked: true);
 			return;
 		}
+		int generation = _routeGeneration;
 		Task.Run(delegate
 		{
 			foreach (string a in inv.Addresses.OrderBy((string x) => (!x.StartsWith("192.168.") && !x.StartsWith("10.") && !x.StartsWith("172.")) ? 1 : 0))
@@ -1055,6 +1054,7 @@ internal sealed class MainForm : Form
 					{
 						BeginInvoke((Action)delegate
 						{
+							if (generation != _routeGeneration) return;
 							_applyingInvite = true;
 							_joinAddr.SelectedIndex = -1;
 							_joinAddr.Text = a;
@@ -1073,7 +1073,7 @@ internal sealed class MainForm : Form
 			{
 				BeginInvoke((Action)delegate
 				{
-					QueryLobby(userAsked: true);
+					if (generation == _routeGeneration) QueryLobby(userAsked: true);
 				});
 			}
 			catch
@@ -1454,7 +1454,7 @@ internal sealed class MainForm : Form
 		{
 		}
 		Show(page ?? "play");
-		FetchPublicIp();
+		if (_s.Hosting && !_s.UseRelay && PendingInvite == null) FetchPublicIp();
 		_timer.Tick += delegate
 		{
 			if (_pages["play"].Visible && !_s.Hosting)
@@ -1615,18 +1615,8 @@ internal sealed class MainForm : Form
 		Panel panel3 = Theme.CardPanel(Txt.Game, 380, 92, 360, 96);
 		_bHost = Theme.Btn(Txt.Host, 16, 48, 160, 34);
 		_bJoin = Theme.Btn(Txt.Join, 184, 48, 160, 34);
-		_bHost.Click += delegate
-		{
-			_s.Hosting = true;
-			UpdateHostJoin();
-			CheckFirewall();
-		};
-		_bJoin.Click += delegate
-		{
-			_s.Hosting = false;
-			UpdateHostJoin();
-			QueryLobby(userAsked: false);
-		};
+		_bHost.Click += delegate { ChangeRole(hosting: true); };
+		_bJoin.Click += delegate { ChangeRole(hosting: false); };
 		panel3.Controls.Add(_bHost);
 		panel3.Controls.Add(_bJoin);
 		panel.Controls.Add(panel3);
@@ -1642,7 +1632,8 @@ internal sealed class MainForm : Form
 		_players.SelectedIndex = Math.Max(0, Math.Min(6, _s.Players - 2));
 		Theme.Tip.SetToolTip(_players, Txt.PlayersHint);
 		hp.Controls.Add(_players);
-		hp.Controls.Add(Theme.L(Txt.Port, 212, 46, Theme.Small, Theme.Sub));
+		_hostPortLabel = Theme.L(Txt.Port, 212, 46, Theme.Small, Theme.Sub);
+		hp.Controls.Add(_hostPortLabel);
 		_port = Theme.Num(_s.Port, 1025, 65000, 212, 64);
 		_port.ValueChanged += delegate
 		{
@@ -1690,6 +1681,7 @@ internal sealed class MainForm : Form
 			Size = new Size(680, 1),
 			BackColor = Theme.Border
 		});
+		int firstDirectControl = hp.Controls.Count;
 		hp.Controls.Add(new Panel
 		{
 			Location = new Point(356, 168),
@@ -1818,16 +1810,12 @@ internal sealed class MainForm : Form
 		};
 		_joinPanel.Controls.Add(button2);
 		Panel joinPanel = _joinPanel;
-		joinPanel.Controls.Add(Theme.L(Txt.HostAddress, 16, 46, Theme.Small, Theme.Sub));
+		_joinAddressLabel = Theme.L(Txt.HostAddress, 16, 46, Theme.Small, Theme.Sub);
+		joinPanel.Controls.Add(_joinAddressLabel);
 		_joinAddr = Theme.Combo(16, 64, 300, editable: true);
-		foreach (string recentHost in _s.RecentHosts)
-		{
-			_joinAddr.Items.Add(recentHost);
-		}
-		_joinAddr.Text = _s.JoinAddress;
 		_joinAddr.TextChanged += delegate
 		{
-			if (!_applyingInvite)
+			if (!_loadingRoute && !_applyingInvite)
 			{
 				Invite inv = Invite.Find(_joinAddr.Text);
 				if (inv != null)
@@ -1841,7 +1829,8 @@ internal sealed class MainForm : Form
 		};
 		Theme.Tip.SetToolTip(_joinAddr, Txt.AddressHint);
 		joinPanel.Controls.Add(_joinAddr);
-		joinPanel.Controls.Add(Theme.L(Txt.Port, 330, 46, Theme.Small, Theme.Sub));
+		_joinPortLabel = Theme.L(Txt.Port, 330, 46, Theme.Small, Theme.Sub);
+		joinPanel.Controls.Add(_joinPortLabel);
 		_joinPort = Theme.Num(_s.JoinPort, 1025, 65000, 330, 64, 100);
 		joinPanel.Controls.Add(_joinPort);
 		Button button3 = Theme.Btn(Txt.CheckHost, 446, 60, 130, 30);
@@ -1898,6 +1887,7 @@ internal sealed class MainForm : Form
 		panel.Controls.Add(button4);
 		_installLine = Theme.L(InstallSummary(out var ok), 30, 642, Theme.Small, ok ? Theme.Sub : Theme.Bad, 712);
 		panel.Controls.Add(_installLine);
+		BuildRouteControls(panel, firstDirectControl);
 		return panel;
 		Panel Sub(string title, int y, int h)
 		{
@@ -2030,7 +2020,7 @@ internal sealed class MainForm : Form
 	/// <summary>Checks in the background whether the host port is open in the firewall, and shows it with the add / remove buttons.</summary>
 	private void CheckFirewall(string note = null)
 	{
-		if (_fwStatus == null)
+		if (_s.UseRelay || PendingInvite?.Relay == true || _fwStatus == null)
 		{
 			return;
 		}
@@ -2118,6 +2108,17 @@ internal sealed class MainForm : Form
 	{
 		string host = _joinAddr.Text.Trim();
 		int port = (int)_joinPort.Value;
+		if (_applyingInvite || _s.Hosting || PendingInvite != null ||
+			host.IndexOf("tabmp://", StringComparison.OrdinalIgnoreCase) >= 0) return;
+		if (_s.UseRelay && !RelayEndpoint.ValidAddress(host))
+		{
+			if (userAsked)
+			{
+				_lobbyHead.Text = Txt.RelayInvalid;
+				_lobbyHead.ForeColor = Theme.Warn;
+			}
+			return;
+		}
 		if (host == "" || _querying)
 		{
 			if (userAsked && host == "")
@@ -2127,6 +2128,7 @@ internal sealed class MainForm : Form
 			}
 			return;
 		}
+		int generation = _routeGeneration;
 		_querying = true;
 		if (userAsked)
 		{
@@ -2137,11 +2139,16 @@ internal sealed class MainForm : Form
 		{
 			string err;
 			string text = StatusServer.Query(host, port, 2500, out err);
-			BeginInvoke((Action)delegate
+			try
 			{
-				_querying = false;
-				ShowLobby(host, text, err);
-			});
+				BeginInvoke((Action)delegate
+				{
+					if (generation != _routeGeneration) return;
+					_querying = false;
+					ShowLobby(host, text, err);
+				});
+			}
+			catch (InvalidOperationException) { } // The launcher has closed.
 		});
 	}
 
@@ -2151,7 +2158,7 @@ internal sealed class MainForm : Form
 		_lobbyRows.Controls.Clear();
 		if (text == null || !text.StartsWith("TABMP-STATUS"))
 		{
-			_lobbyHead.Text = UiText.Chinese
+			_lobbyHead.Text = _s.UseRelay ? Txt.RelayLobbyError : UiText.Chinese
 				? $"无法连接 {host}，{UiText.ConnectionError(err) ?? "对方未运行 TABMP"}。请确认房主已启动游戏且防火墙允许连接。"
 				: "Can't reach " + host + ": " + (err ?? "not a TABMP host") + ". The host's game must be running, and its firewall open.";
 			_lobbyHead.ForeColor = Theme.Bad;
@@ -2251,12 +2258,11 @@ internal sealed class MainForm : Form
 			select ch).ToArray());
 		_s.Players = _players.SelectedIndex + 2;
 		_s.Port = (int)_port.Value;
-		_s.JoinPort = (int)_joinPort.Value;
+		RememberRoute();
 		_s.Delay = ((_delay.SelectedIndex == 3) ? 9 : ((_delay.SelectedIndex == 2) ? 6 : ((_delay.SelectedIndex == 1) ? 3 : 0)));
 		_s.QuickStart = _dCoopQuick.Checked;
 		_s.QuickNoResearch = _dCoopQuickNoResearch.Checked;
 		_s.AutoResync = true;   // 0.14.8: always on (the checkbox is gone)
-		_s.JoinAddress = _joinAddr.Text.Trim();
 		_s.Window = (new string[4] { "", "1280x720", "1600x900", "1920x1080" })[Math.Max(0, _window.SelectedIndex)];
 		_s.Monitor = (int)_monitor.Value;
 		_s.ShowMoveMarkers = _oMove.Checked;
@@ -2325,6 +2331,7 @@ internal sealed class MainForm : Form
 			return;
 		}
 		Config cfg = _cfg;
+		if (!ValidateRoute(_s.Hosting)) return;
 		ApplyPlay(cfg, _s);
 		if (_s.Hosting && _s.HostGame == "load" && string.IsNullOrEmpty(_s.HostSave))
 		{
@@ -2334,12 +2341,12 @@ internal sealed class MainForm : Form
 		}
 		if (!_s.Hosting)
 		{
-			if (string.IsNullOrWhiteSpace(_s.JoinAddress))
+			if (string.IsNullOrWhiteSpace(cfg.JoinAddress))
 			{
 				_joinAddr.Focus();
 				return;
 			}
-			_s.AddRecent(_s.JoinAddress);
+			if (!_s.UseRelay) _s.AddRecent(_s.JoinAddress);
 			try
 			{
 				_s.Save(_settingsPath);
@@ -2370,6 +2377,7 @@ internal sealed class MainForm : Form
 			return;
 		}
 		Config cfg = _cfg;
+		if (!ValidateRoute(host: true)) return;
 		ApplyMenu(cfg, _s);
 		Result = cfg;
 		base.DialogResult = DialogResult.OK;
@@ -2412,8 +2420,7 @@ internal sealed class MainForm : Form
 	internal static void ApplyPlay(Config c, LauncherSettings _s)
 	{
 		ApplyOptions(c, _s);
-		c.Mode = (_s.Hosting ? Mode.Host : Mode.Join);
-		c.Port = (_s.Hosting ? _s.Port : _s.JoinPort);
+		_s.ApplyNetwork(c);
 		c.Players = _s.Players;
 		c.InputDelay = ((_s.Delay > 0) ? _s.Delay : 3);
 		c.AutoDelay = _s.Delay <= 0;
@@ -2421,10 +2428,8 @@ internal sealed class MainForm : Form
 		c.QuickTechs = !_s.QuickNoResearch;
 		c.MultiCore = _s.Hosting;
 		// 0.14.8: c.AutoResync is left as it is - on, unless --no-auto-resync (testing) turned it off; the checkbox is gone.
-		c.JoinAddress = _s.JoinAddress;
 		c.HostGame = (_s.Hosting ? _s.HostGame : "");
 		c.Password = (_s.Hosting ? _s.HostPassword : _s.JoinPassword);
-		c.Upnp = _s.Hosting && _s.Upnp;
 		c.NewGameName = _s.NewName;
 		c.NewTheme = _s.NewTheme;
 		c.NewSeed = (_s.SeedRandom ? "" : _s.NewSeed);

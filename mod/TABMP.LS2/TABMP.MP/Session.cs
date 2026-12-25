@@ -783,7 +783,7 @@ public sealed partial class Session
 	private void CoopInit()
 	{
 		Secure.Password = Cfg.Password ?? "";
-		if (HostMode && Cfg.Upnp && !_upnpStarted)
+		if (HostMode && !Cfg.UseRelay && Cfg.Upnp && !_upnpStarted)
 		{
 			_upnpStarted = true;
 			Upnp.OpenAsync(Cfg.Port);
@@ -805,7 +805,8 @@ public sealed partial class Session
 		{
 			if (HostMode)
 			{
-				_peer = Peer.Listen(Cfg.Port);
+				_peer = Peer.Listen(Cfg.Port, localOnly: Cfg.UseRelay);
+				StartRelay();
 				SetStatus($"Co-op host on port {Cfg.Port}: start a new game (or load one) - the other player joins when it's ready",
 					$"房主正在监听端口 {Cfg.Port}，请新建游戏或读取存档，队友将自动加入。");
 			}
@@ -879,6 +880,7 @@ public sealed partial class Session
 	/// <summary>Closes the connection and starts the network again (listen again / reconnect).</summary>
 	private void CoopRestartNetwork()
 	{
+		StopRelay();
 		try
 		{
 			_peer?.Dispose();
@@ -934,6 +936,7 @@ public sealed partial class Session
 	/// </summary>
 	private void CoopPump()
 	{
+		ReportRelayChanges();
 		GameLogs.Frame(HostMode, GameLogSend);
 		if (HostMode && Now - _statusAt > 1000.0)
 		{
@@ -2982,7 +2985,8 @@ public sealed partial class Session
 		}
 		try
 		{
-			_pl = PeerListener.Start(Cfg.Port);
+			_pl = PeerListener.Start(Cfg.Port, localOnly: Cfg.UseRelay);
+			StartRelay();
 			SetStatus($"Co-op host for {Cfg.Players} players on port {Cfg.Port}: start a new game (or load one) - the others join it",
 				$"{Cfg.Players} 人房间已开放（端口 {Cfg.Port}）。请新建游戏或读取存档。");
 			Log.Info("Co-op HOST (party, " + Cfg.Players + " players): " + Status);
@@ -5817,13 +5821,20 @@ public sealed partial class Session
 			{
 			}
 		}
-		if (State == SessionState.Running && Replaying)
+		try
 		{
-			FinishReplayNoExit(reason);
+			if (State == SessionState.Running && Replaying)
+			{
+				FinishReplayNoExit(reason);
+			}
+			else
+			{
+				End(reason);
+			}
 		}
-		else
+		finally
 		{
-			End(reason);
+			StopRelay();
 		}
 	}
 

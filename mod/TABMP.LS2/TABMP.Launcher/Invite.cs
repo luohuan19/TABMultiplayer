@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using Microsoft.Win32;
+using TABMP.Net;
 
 namespace TABMP.Launcher;
 
@@ -22,6 +23,17 @@ public sealed class Invite
 
 	public string Host = "";
 
+	public bool Relay { get; private set; }
+
+	public void SetRelay(string address, int port)
+	{
+		if (!RelayEndpoint.ValidAddress(address) || !RelayEndpoint.ValidPort(port)) throw new ArgumentException();
+		Relay = true;
+		Addresses.Clear();
+		Addresses.Add(address);
+		Port = port;
+	}
+
 	public const string Scheme = "tabmp";
 
 	/// <summary>The link text.</summary>
@@ -32,6 +44,7 @@ public sealed class Invite
 			"a=" + string.Join(",", Addresses.Select(Uri.EscapeDataString)),
 			"p=" + Port
 		};
+		if (Relay) list.Add("r=1");
 		if (!string.IsNullOrEmpty(Password))
 		{
 			list.Add("k=" + B64(Password));
@@ -62,6 +75,7 @@ public sealed class Invite
 			return null;
 		}
 		Invite invite = new Invite();
+		bool validPort = false;
 		string[] array = text2.Substring(num2 + 1).Split('&');
 		foreach (string text3 in array)
 		{
@@ -86,9 +100,14 @@ public sealed class Invite
 					if (int.TryParse(text5, out var result) && result > 0 && result < 65536)
 					{
 						invite.Port = result;
+						validPort = true;
 					}
 					break;
 				}
+				case "r":
+					if (text5 != "1") return null;
+					invite.Relay = true;
+					break;
 				case "k":
 					invite.Password = Clip(UnB64(text5), 64);
 					break;
@@ -101,7 +120,8 @@ public sealed class Invite
 			{
 			}
 		}
-		if (invite.Addresses.Count <= 0)
+		if (invite.Addresses.Count <= 0 || (invite.Relay &&
+			(!validPort || invite.Addresses.Count != 1 || !RelayEndpoint.ValidAddress(invite.Addresses[0]))))
 		{
 			return null;
 		}
