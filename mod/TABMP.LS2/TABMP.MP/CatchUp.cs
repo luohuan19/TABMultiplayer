@@ -91,10 +91,13 @@ internal sealed class CatchUpReplay : ILockstep
 	internal long Confirmed { get; private set; } = -1;
 	public long NextTick { get; private set; }
 
-	internal CatchUpReplay(LockstepN live, CatchUpJournal past, int round, long firstDifference, long start = 0)
+	internal CatchUpReplay(LockstepN live, CatchUpJournal past, int round, long firstDifference, long start = 0,
+		bool continueLive = false)
 	{
 		if (!past.Complete || past.End != live.NextTick || live.IsIn(live.Me) || live.Me == 0 ||
-			round <= 0 || start < past.Start || start > firstDifference || firstDifference >= past.End)
+			round <= 0 || firstDifference < 0 || firstDifference >= past.End || start < past.Start ||
+			(continueLive ? start != past.End || past.Read(start, 1) != null || past.Read(start, 2) != null
+				: start > firstDifference))
 			throw new InvalidDataException("No continuous history for this player");
 		Live = live;
 		_past = past;
@@ -210,6 +213,13 @@ internal sealed class CatchUpAttempt
 		if (Cut >= 0 || through < Difference || !host.Suspend(Slot, through)) return false;
 		Cut = through;
 		return true;
+	}
+
+	// Called only after the ordered acknowledgement that this client has switched to disk replay.
+	internal void RestartProof()
+	{
+		LastProof = -1;
+		Matches = Mismatches = 0;
 	}
 
 	internal bool Prove(int slot, int round, long tick, ulong value, long hostTick,

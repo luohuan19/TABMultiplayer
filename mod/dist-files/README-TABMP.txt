@@ -7,13 +7,15 @@ You need your own copy of They Are Billions (GOG V1.1.4 or the Steam version), a
 The mod contains none of the game's code or files: it uses the game installed on your PC.
 
 Start "They Are Billions Unofficial Multiplayer Mod.exe".
-Local experimental build 0.20.2-catchup.2
+Local experimental build 0.20.2-catchup.3
 Base stability fork               https://github.com/luohuan19/TABMultiplayer/tree/develop
 Original project                  https://github.com/Tanaille/TABMultiplayer
 
 Use a copy of your save. On a shared colony, run Start-Rolling-Checkpoints.cmd on each computer.
 Clients can save local checkpoints during existing pauses after 5,400 ticks of play. Use
-Start-Background-Catchup.cmd for replay without checkpoints. One client may reload while others continue.
+Start-Background-Catchup.cmd for replay without checkpoints. Both modes first try a small in-memory correction
+when only one client differs and unit hashes, counts and the next entity ID agree. Orders are briefly disabled on
+that PC. If it cannot verify the correction it reloads locally while the others continue.
 If it cannot catch up, the host automatically resyncs all players from the current host save.
 A disconnected player must reconnect first. Ctrl+Shift+R on the host still requests a manual resync.
 Launch the exe normally for the existing party repair. Keep repair and automatic resync

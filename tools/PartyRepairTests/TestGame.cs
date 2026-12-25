@@ -16,6 +16,7 @@ namespace TABMP.Net
 	{
 		internal readonly ConcurrentQueue<byte[]> Sent = new();
 		internal readonly ConcurrentQueue<byte[]> RecoveryMessages = new();
+		internal readonly ConcurrentQueue<byte[]> QuickMessages = new();
 		internal readonly ConcurrentQueue<string> Resyncs = new();
 		internal bool Connected = true;
 		public void Send(MsgType type, Action<BinaryWriter> write)
@@ -29,6 +30,7 @@ namespace TABMP.Net
 		{
 			if (type == MsgType.DesyncDump) Sent.Enqueue(data);
 			if (type == MsgType.CatchUp) RecoveryMessages.Enqueue(data);
+			if (type == MsgType.QuickRepair) QuickMessages.Enqueue(data);
 			if (type == MsgType.Resync)
 			{
 				using var reader = new BinaryReader(new MemoryStream(data));
@@ -41,7 +43,13 @@ namespace TABMP.Net
 namespace TABMP.Sim
 {
 	using DXVision;
-	internal sealed class Colony { public int Wood = 100; }
+	internal sealed class Colony
+	{
+		// Keep a real field for the full level serializer and expose its direct getter for quick repair.
+		public int Wood = 100;
+		public int Lumber => Wood;
+		public int Doubled => 2 * Wood;
+	}
 	internal sealed class World
 	{
 		public static World Active;
@@ -57,12 +65,15 @@ namespace TABMP.Sim
 
 	internal static class Checksum
 	{
+		internal static int HashedGlobals = 3;
+		internal static string[] GlobalNames = { "NextId", "Lumber", "Doubled" };
 		public static void Clear() {}
 		internal static int[,] Activity(object level) => null;
 		internal struct Row { internal ulong Id; internal uint X, Y; internal int Type; }
 		internal class Snapshot
 		{
 			internal ulong Hash, EntityHash;
+			internal long[] Globals;
 			internal Row[] Rows;
 			internal Row[] Buf => Rows;
 			internal int Count => Rows.Length;
@@ -72,6 +83,7 @@ namespace TABMP.Sim
 		{
 			var w = World.Active;
 			return new Snapshot {
+				Globals = new long[] { SimContext.NextId, w.Colony.Lumber, w.Colony.Doubled },
 				EntityHash = w.Position + (w.Missing ? 123UL : 0),
 				Hash = w.Position + ((ulong)(w.Colony.Wood - 100) << 32) + w.OtherState + (w.Missing ? 123UL : 0),
 				Rows = new[] { new Row { Id = w.Missing ? 3UL : 1UL, Type = 99, X = BitConverter.SingleToUInt32Bits(w.Position), Y = 0 } }
@@ -273,7 +285,7 @@ namespace TABMP.MP
 			public int Slot;
 			public string Label => Slot.ToString();
 			public bool Welcomed = true, InGame = true, CanRepairParty = true, CanRepairLevel = true;
-			public bool CanCatchUp = true;
+			public bool CanCatchUp = true, CanQuickRepair;
 			public Dictionary<long, ulong> Hashes = new();
 			public long Compared, FirstDesync = -1;
 		}
@@ -281,8 +293,8 @@ namespace TABMP.MP
 		private readonly List<PartyPeer> _pp = new();
 		private IEnumerable<PartyPeer> InGame => _pp.Where(p => p.InGame && p.P.Connected);
 		private readonly Peer _peer = new();
-		private (bool Repair, bool AutoResync, bool RepairNeighbours, bool BackgroundCatchUp, int ChecksumInterval, bool RollingCheckpoints, bool TestCheckpoint)
-			Cfg = (true, true, false, false, 1, false, false);
+		private (bool Repair, bool AutoResync, bool RepairNeighbours, bool BackgroundCatchUp, int ChecksumInterval, bool RollingCheckpoints, bool TestCheckpoint, bool NoQuickRepair)
+			Cfg = (true, true, false, false, 1, false, false, false);
 		private static string SaveDir() => Sim.World.SaveFolder;
 		private ulong _cSeed = 17;
 		private int _cDelay, _loadRetries, Me, _loads;

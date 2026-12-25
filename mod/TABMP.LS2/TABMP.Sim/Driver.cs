@@ -573,6 +573,7 @@ public static partial class Driver
 			return false;
 		}
 		Stalled = false;
+		if (!s.QuickBoundary(i)) return false;
 		// 0.17.0: tick i's physics (the canonical rebuild when due, then its steps) runs now, before its commands. With
 		// async physics the native step runs on a worker thread during this frame and the tick starts next frame.
 		if (_physicsDoneFor != i && PhysicsBefore(g, s, i))

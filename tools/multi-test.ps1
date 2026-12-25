@@ -3,9 +3,10 @@
 #
 #   .\multi-test.ps1 [-Clients 4] [-Minutes 5] [-ModDir "<TABMP folder>"] [-GameDir "<game folder>"]
 #                    [-Interval 3] [-Map 1] [-Days 100] [-Infected 2] [-Seed 0] [-Port 27077]
-#                    [-Window 640x360] [-NoQuickStart] [-MapScale 1] [-Extra "--some-switch ..."] [-TestPartyRepair | -TestColonyRepair | -TestBackgroundCatchUp | -TestRollingCheckpoint]
+#                    [-Window 640x360] [-NoQuickStart] [-MapScale 1] [-Extra "--some-switch ..."] [-TestPartyRepair | -TestColonyRepair | -TestQuickRepair | -TestBackgroundCatchUp | -TestRollingCheckpoint]
 # At tick 300, force one mismatch on C1 only. -TestPartyRepair moves one zombie.
 # -TestColonyRepair changes wood and expects a correction without an entity dump.
+# -TestQuickRepair requires one in-memory correction, continued host ticks and zero reloads.
 # -TestBackgroundCatchUp expects C1 alone to reload, replay and rejoin while others keep playing.
 # -TestRollingCheckpoint also requires C1 to save during a 7 s bot pause and use that checkpoint.
 #
@@ -35,6 +36,7 @@ param(
     [string]$Extra = "",
     [switch]$TestPartyRepair,
     [switch]$TestColonyRepair,
+    [switch]$TestQuickRepair,
     [switch]$TestBackgroundCatchUp,
     [switch]$TestRollingCheckpoint
 )
@@ -43,13 +45,15 @@ $ErrorActionPreference = "Stop"
 $exe = Join-Path $ModDir "They Are Billions Unofficial Multiplayer Mod.exe"
 if (-not (Test-Path $exe)) { throw "The launcher isn't in $ModDir (use -ModDir)." }
 if ($Clients -lt 1 -or $Clients -gt 7) { throw "-Clients must be 1 to 7 (8 players at most)." }
-if ($TestRollingCheckpoint) { $TestBackgroundCatchUp = $true }
+if (($TestQuickRepair -and ($TestRollingCheckpoint -or $TestBackgroundCatchUp)) -or
+    ($TestRollingCheckpoint -and $TestBackgroundCatchUp)) { throw "Choose one recovery test per run." }
+if ($TestRollingCheckpoint -or $TestQuickRepair) { $TestBackgroundCatchUp = $true }
 $testRepair = $TestPartyRepair -or $TestColonyRepair
 if (($TestPartyRepair -and $TestColonyRepair) -or ($TestBackgroundCatchUp -and $testRepair)) {
     throw "Choose one recovery test per run."
 }
 $testRecovery = $testRepair -or $TestBackgroundCatchUp
-if ($testRecovery -and ($Clients -lt 2 -or $Extra -match "--background-catchup|--rolling-checkpoints|--test-(checkpoint|desync|wood)|--no-repair(\s|$)|--no-auto-resync|--colonies")) {
+if ($testRecovery -and ($Clients -lt 2 -or $Extra -match "--no-quick-repair|--background-catchup|--rolling-checkpoints|--test-(checkpoint|desync|wood)|--no-repair(\s|$)|--no-auto-resync|--colonies")) {
     throw "Use at least two clients, one shared colony, automatic repair and no other forced mismatch."
 }
 $players = $Clients + 1
@@ -72,6 +76,7 @@ function Start-Instance([string]$name, [string[]]$roleArgs, [int]$index) {
         "--window", $Window, "--window-pos", (Pos $index), "--instance", $name, "--auto")
     if ($testRecovery) { $a += @("--colonies", "1") }
     if ($TestBackgroundCatchUp) { $a += "--background-catchup" }
+    if ($TestBackgroundCatchUp -and !$TestQuickRepair) { $a += "--no-quick-repair" }
     if ($TestRollingCheckpoint -and $index -le 1) { $a += "--test-checkpoint" }
     if ($TestRollingCheckpoint -and $index -eq 1) { $a += "--rolling-checkpoints" }
     if (($TestColonyRepair -or $TestBackgroundCatchUp) -and $index -eq 1) { $a += @("--test-wood", "300") }
@@ -129,6 +134,20 @@ foreach ($n in $names) {
         $expectedHost = [int]($n -eq "H")
         $injected = @($t | Select-String "Test key: \+10 wood after tick 300 ").Count
         $loading = @($t | Select-String "Background catch-up loading (cached start|rolling checkpoint)").Count
+        $expectedLoads = $expectedClient
+        if ($TestQuickRepair) {
+            $expectedLoads = 0
+            $quick = @($t | Select-String "Quick repair boundary verified at \d+, corrected [1-9]\d* fields").Count
+            $enabled = @($t | Select-String "Quick repair live without loading, orders enabled after ").Count
+            $quickReturn = @($t | Select-String "Quick repair returned slot ").Count
+            $skipped = @($t | Select-String "Quick repair (skipped|fallback|unavailable)").Count
+            $lines += "      verified: $quick, enabled: $enabled, quick return: $quickReturn, skipped: $skipped"
+            if ($quick -ne $expectedClient -or $enabled -ne $expectedClient -or
+                $quickReturn -ne $expectedHost -or $skipped -ne 0) {
+                $lines += "      Expected C1 to correct wood without any load or party hold."
+                $problems++
+            }
+        }
         if ($TestRollingCheckpoint) {
             $testPause = @($t | Select-String "Rolling checkpoint test pause").Count
             $captured = @($t | Select-String "Rolling checkpoint captured at ").Count
@@ -147,7 +166,7 @@ foreach ($n in $names) {
         $continued = @($t | Select-String "Background catch-up stable after 120 ticks").Count
         $failed = @($t | Select-String "Background catch-up (failed|stopped)|LockstepN: player \d+ input gap").Count
         $lines += "      forced: $injected, local loads: $loading, live: $live, rejoined: $returned, stable: $continued"
-        if ($injected -ne $expectedClient -or $loading -ne $expectedClient -or $live -ne $expectedClient -or
+        if ($injected -ne $expectedClient -or $loading -ne $expectedLoads -or $live -ne $expectedClient -or
             $returned -ne $expectedHost -or $continued -ne $expectedHost -or $failed -ne 0 -or
             $repair -ne 0 -or $resync -ne 0 -or $errors -ne 0) {
             $lines += "      Expected C1 alone to catch up, continuing host ticks and no full resync."

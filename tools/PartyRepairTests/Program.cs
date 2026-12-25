@@ -365,6 +365,15 @@ public sealed partial class Session
 		Check(report == stats.Report() && report.Contains("50.0%") && !report.Contains("private player name"),
 			"Report not finalized or private names included");
 		Console.WriteLine("PASS map report timing, pauses, failure, join, manual reload and final file");
+		var quickStats = new PartyStability(null, "catchup.test");
+		quickStats.Begin(0, 6, 6);
+		quickStats.BackgroundResult(1000, true, quick: true);
+		quickStats.QuickFallback();
+		quickStats.BackgroundResult(34000, true);
+		Check(quickStats.Report().Contains("免读档修复率 50.0%") && quickStats.QuickReturns == 1 &&
+			quickStats.Rejoined == 2 && quickStats.QuickFallbacks == 1 && quickStats.InterruptedMs == 0,
+			"Quick recovery counted twice or added to party interruptions");
+		Console.WriteLine("PASS quick recovery report separates local loads, no party wait");
 	}
 
 	private sealed class TemporaryReport : IDisposable
@@ -378,6 +387,14 @@ public sealed partial class Session
 	{
 		CatchUpGuards();
 		CheckpointGuards();
+		foreach (string fault in new[] { "delayed", "transient", "position", "missing unit", "next id", "schema",
+			"truncated", "absent packet", "rollback", "host physics", "client physics", "between", "post-check",
+			"disabled", "timeout" }) QuickGuards(fault);
+		SimulateCatchUp(3, 1, 300, 4, quick: true);
+		SimulateCatchUp(5, 3, 300, 4, quick: true);
+		SimulateCatchUp(6, 6, 300, 4, startAt: 18000, rolling: true, quick: true);
+		SimulateCatchUp(6, 6, 300, 4, startAt: 18000, rolling: true, quick: true, moved: true);
+		SimulateCatchUp(8, 9, 300, 4, quick: true);
 		SimulateCatchUp(3, 1, 15, 3);
 		SimulateCatchUp(5, 3, 60, 2);
 		SimulateCatchUp(6, 6, 300, 4);

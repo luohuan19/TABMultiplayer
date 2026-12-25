@@ -57,7 +57,7 @@ public sealed partial class Session
 		/// <summary>Advertised in Hello. Older 0.20.2 clients have no party repair extension.</summary>
 		public bool CanRepairParty;
 		public bool CanRepairLevel;
-		public bool CanCatchUp;
+		public bool CanCatchUp, CanQuickRepair;
 
 		/// <summary>The connection the save was sent to early (the rest goes to the same connection only).</summary>
 		public Peer Early;
@@ -988,7 +988,11 @@ public sealed partial class Session
 					{
 						w.Write(PartyRepairCapability);
 						w.Write(LevelRepairCapability);
-						if (Cfg.BackgroundCatchUp && Cfg.ChecksumInterval == 1) w.Write(BackgroundCapability);
+						if (Cfg.BackgroundCatchUp && Cfg.ChecksumInterval == 1)
+						{
+							w.Write(BackgroundCapability);
+							if (!Cfg.NoQuickRepair) w.Write(QuickCapability);
+						}
 					}
 				});
 			}
@@ -1312,6 +1316,8 @@ public sealed partial class Session
 			{
 				NotePeerEngine(Secure.Str(r), "the host");
 			}
+			_hostOffersQuick = _clientParty && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
+				&& r.ReadInt32() == QuickCapability;
 			_names[0] = PlayerName(text2);
 			_names[(!_clientParty) ? 1 : _slot] = MyName;
 			if (!num4)
@@ -1443,6 +1449,9 @@ public sealed partial class Session
 					ShowNotice("CO-OP CLIENT - in the game. The host unpauses (either player can pause).", 15000);
 				}
 			}
+			break;
+		case MsgType.QuickRepair:
+			OnQuickNumbers(r);
 			break;
 		case MsgType.CatchUp:
 			OnRecovery(r);
@@ -2095,6 +2104,13 @@ public sealed partial class Session
 			CoopNote(text);
 			Log.Warn("Co-op: " + text);
 			_resyncClock.Restart();
+			// Avoid a full entity dump on the ordered input stream for a single-client repair.
+			// A regular party hold requests its own fresh data if needed.
+			if (IsClient && _journal != null && _hostOffersQuick && !Cfg.NoQuickRepair && _repairR < 0)
+			{
+				ShowNotice("Checking sync with host...", 1500);
+				return;
+			}
 			DesyncDetected(tick);
 			if (Party && _repairR >= 0)
 			{
@@ -3128,6 +3144,8 @@ public sealed partial class Session
 				&& r.ReadInt32() == LevelRepairCapability;
 			pp.CanCatchUp = pp.CanRepairLevel && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
 				&& r.ReadInt32() == BackgroundCapability;
+			pp.CanQuickRepair = pp.CanCatchUp && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
+				&& r.ReadInt32() == QuickCapability;
 			string reason = ((num2 != 10) ? $"protocol {num2} (host {10})" : ((text != (TABMP.ModInfo.Version)) ? ("TABMP " + text + (" (host " + TABMP.ModInfo.Version + ")")) : EngineRefusal(text2)));
 			int slot = -1;
 			if (reason == null)
@@ -3154,6 +3172,8 @@ public sealed partial class Session
 				w.Write(Math.Max(slot, 1));
 				w.Write(value: true);
 				w.Write(EngineTag());   // 0.14.0
+				if (pp.CanQuickRepair && Cfg.BackgroundCatchUp && Cfg.AutoResync && Cfg.Repair &&
+					!Cfg.NoQuickRepair && Cfg.ChecksumInterval == 1) w.Write(QuickCapability);
 			});
 			if (reason != null)
 			{

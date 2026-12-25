@@ -261,7 +261,7 @@ public sealed class Config
 	public int TestWoodTick = -1;
 
 	/// <summary>Experimental shared-colony replay. Opt in on every player.</summary>
-	public bool BackgroundCatchUp;
+	public bool BackgroundCatchUp, NoQuickRepair;
 
 	/// <summary>Experimental local saves during existing pauses. The test pause is bot-only.</summary>
 	public bool RollingCheckpoints, TestCheckpoint;
@@ -476,6 +476,7 @@ public sealed class Config
 		if (k == "repair") { Repair = v != "0"; return; }
 		if (k == "rollingcheckpoints") { RollingCheckpoints = v == "1"; return; }
 		if (k == "testcheckpoint") { TestCheckpoint = v == "1"; return; }
+		if (k == "noquickrepair") { NoQuickRepair = v == "1"; return; }
 		if (k == "backgroundcatchup") { BackgroundCatchUp = v == "1"; return; }
 		if (k == "testwoodtick")
 		{
@@ -1184,6 +1185,7 @@ public sealed class Config
 		A("testdesync", TestDesync);
 		A("testwoodtick", TestWoodTick);
 		A("backgroundcatchup", BackgroundCatchUp ? 1 : 0);
+		A("noquickrepair", NoQuickRepair ? 1 : 0);
 		A("rollingcheckpoints", RollingCheckpoints ? 1 : 0);
 		A("testcheckpoint", TestCheckpoint ? 1 : 0);
 		A("resyncresume", ResyncResume ? 1 : 0);

@@ -29,11 +29,13 @@ public sealed partial class Session
 			Lock = new LockstepN(i, delay, 0, roster) }).ToArray();
 		var host = all[0];
 		foreach (int i in roster.Skip(1)) host._pp.Add(new PartyPeer { Slot = i });
+		SimContext.NextId = host._cNextId;
 		host._partyStats = new PartyStability(null, "catchup.test");
 		host._partyStats.Begin(host.Now, size, delay);
 		foreach (var s in all)
 		{
 			s.Cfg.BackgroundCatchUp = true;
+			s._hostOffersQuick = s.IsClient;
 			s.BeginBackground();
 		}
 		return all;
@@ -56,7 +58,7 @@ public sealed partial class Session
 	}
 
 	private static void SimulateCatchUp(int size, int delay, int loadingTicks, int rate, bool broken = false,
-		int rounds = 1, int startAt = 320, bool rolling = false)
+		int rounds = 1, int startAt = 320, bool rolling = false, bool quick = false, bool moved = false)
 	{
 		using var storage = new TemporaryReport();
 		World.SaveFolder = Path.GetDirectoryName(storage.LogFile);
@@ -66,6 +68,8 @@ public sealed partial class Session
 		var host = games[0];
 		var client = games[slot];
 		var sender = host._pp[slot - 1];
+		sender.CanQuickRepair = quick;
+		long enabled = -1, loadStarted = -1;
 		if (rolling)
 		{
 			client.Cfg.RollingCheckpoints = true;
@@ -116,12 +120,20 @@ public sealed partial class Session
 				foreach (var p in host._pp.Where(p => p != sender)) p.Hashes[tick-1] = host._myHashes[tick-1];
 				host.HostRecoveryPump();
 				Traffic();
-				Check(client.State == SessionState.Loading && games.Sum(g => g._loads) == client._loads, "Wrong client loaded");
+				if (quick)
+				{
+					Check(client._quick != null && client.State == SessionState.Running && client.CatchingUp,
+						"Failed to keep the scene");
+					client._world.Colony.Wood += 10;
+					replayState = hostState;
+				}
+				else Check(client.State == SessionState.Loading && games.Sum(g => g._loads) == client._loads, "Wrong client loaded");
 				Check(games.All(g => g.LiveParty.Players.Length == size - 1), "Still waiting for missing player");
 				Check(host._attempt.Cut == tick + delay - 1 && !host.AdmitRecoveryInput(sender, tick + delay),
 					"Stale submission accepted");
 			}
-			if (tick == isolate + loadingTicks)
+			if (client.State == SessionState.Loading && loadStarted < 0) loadStarted = tick;
+			if (loadStarted >= 0 && tick == loadStarted + loadingTicks)
 			{
 				TABMP.Sim.World.Active = client._world;
 				if (rolling)
@@ -143,6 +155,7 @@ public sealed partial class Session
 				Check(client.Lock is CatchUpReplay, "Fresh lockstep created for client");
 			}
 			client.ClientRecoveryPump();
+			if (tick >= isolate && !client.CatchingUp && enabled < 0) enabled = tick;
 			host.HostRecoveryPump();
 			Traffic();
 			if (host._attempt?.ReturnAt >= 0) first = host._attempt.ReturnAt;
@@ -163,12 +176,23 @@ public sealed partial class Session
 			{
 				foreach (int phase in new[] { 1, 2 })
 				{
-					if (!rolling || tick >= 16200) expectedEvents.Add($"{tick}/{phase}");
+					if (quick ? tick >= isolate : !rolling || tick >= 16200) expectedEvents.Add($"{tick}/{phase}");
 					if (client._replay == null) client._journal.Between(tick, phase, Event(tick, phase));
 					else client._replay.ReceiveBetween(tick, phase, Event(tick, phase));
 				}
 			}
 
+			if (quick && host._quick != null)
+			{
+				World.Active = host._world;
+				host._world.Position = hostState;
+				SimContext.Tick = tick - 1;
+				Driver.DeferredRanFor = tick;
+				Check(host.QuickBoundary(tick), "Host waited on quick repair");
+				Check(host._pp.Where(p => p != sender).All(p => p.P.QuickMessages.IsEmpty), "Sent numbers to a healthy peer");
+				while (sender.P.QuickMessages.TryDequeue(out var bytes))
+					client.OnQuickNumbers(new BinaryReader(new MemoryStream(bytes)));
+			}
 			// The live players issue one command each every tick, including during the load.
 			foreach (var game in games)
 			{
@@ -235,6 +259,22 @@ public sealed partial class Session
 						replay.RunBetween(n, phase, e => seenEvents.Add($"{BitConverter.ToInt64(e.Data)}/{e.Seq}"));
 						replay.RunBetween(n, phase, _ => throw new Exception("Duplicate event"));
 					}
+					if (client._quick != null)
+					{
+						World.Active = client._world;
+						client._world.Position = moved ? replayState + 1 : replayState;
+						SimContext.Tick = n - 1;
+						Driver.DeferredRanFor = n;
+						if (!client.QuickBoundary(n))
+						{
+							Check(moved && client._quick.Failure == "different units or positions",
+								"Quick repair failed: " + client._quick.Failure);
+							seenEvents.Clear();
+							replayed = 0;
+							break;
+						}
+						if (n >= client._quick.At) Check(client._world.Colony.Wood == 100, "Client stayed divergent");
+					}
 					var replayedCommands = replay.Take(n);
 					Check(Orders(replayedCommands) == history[(int)n], $"Lost, duplicated or reordered tick {n}");
 					replayState = Advance(replayState, n, replayedCommands);
@@ -247,16 +287,31 @@ public sealed partial class Session
 			}
 			if (returned >= 0 && tick > first + 120)
 			{
-				Check(!broken && host._partyStats.Rejoined == client._loads && host._partyStats.InterruptedMs == 0,
+				Check(!broken && host._partyStats.Rejoined == (quick ? 1 : client._loads) && host._partyStats.InterruptedMs == 0,
 					"Wrong outcome or interruption recorded");
 				Check(games.All(g => g.Resyncs == 0 && g._repairR == -1 && g.LiveParty.IsIn(slot)), "Hold or resync");
 				Check(seenEvents.SequenceEqual(expectedEvents), "Missing or reordered between-tick event");
 				Check(games.Sum(g => g._loads) == client._loads && client._journal.End == client.LiveParty.NextTick,
 					"Healthy player reloaded or history lost");
+				if (moved)
+				{
+					Check(host._partyStats.QuickFallbacks == 1 && host._partyStats.QuickReturns == 0 &&
+						client._loads == 1 && loadStarted > isolate, "Wrong quick fallback timeline");
+				}
+				if (quick && !moved)
+				{
+					Check(client._loads == 0 && host._partyStats.QuickReturns == 1 && host._partyStats.QuickFallbacks == 0 &&
+						host._quick == null && client._quick == null &&
+						client._world.Dumps == 0 && client._world.Applied == 0 && host._canCatchUp &&
+						enabled >= isolate + CatchUpAttempt.RequiredMatches && enabled < isolate + 30 &&
+						returned >= enabled && first == returned + delay, "Unexpected quick recovery timeline");
+					Console.WriteLine($"PASS quick {size} players, delay {delay}, isolated at {isolate}, orders enabled +{enabled-isolate}, first commit +{returned-isolate}, first order executed +{first-isolate} ticks, no loads or stalls");
+					return;
+				}
 				if (client._loads < rounds)
 				{
 					isolate = tick + 2;
-					first = returned = -1;
+					first = returned = enabled = loadStarted = -1;
 					replayed = 0;
 					replayState = 17;
 					seenEvents.Clear();
@@ -267,10 +322,10 @@ public sealed partial class Session
 				{
 					Check(returned - isolate < 1200 && client._restoring == null && client._badCheckpoint == null &&
 						Directory.GetFiles(World.SaveFolder).Length == 0, "Did not verify or clean up checkpoint");
-					Console.Write("PASS rolling checkpoint 16200, ");
+					Console.Write(moved ? "PASS quick rejected position, rolling checkpoint 16200, " : "PASS rolling checkpoint 16200, ");
 				}
 				else if (startAt == 18000) Check(returned - isolate > 3600, "Did not exercise extended recovery");
-				Console.WriteLine($"{(rolling ? "" : "PASS ")}{size} players, delay {delay}, isolated at {isolate}, simulated loading {loadingTicks} ticks, rate {rate}x, replayed {replayed}, host advanced {returned-isolate}, first input {first}, no stalls");
+				Console.WriteLine($"{(rolling ? "" : "PASS ")}{size} players, delay {delay}, isolated at {isolate}, simulated loading {loadingTicks} ticks, rate {rate}x, replayed {replayed}, host advanced {returned-isolate}, orders enabled +{enabled-isolate}, first input {first}, no stalls");
 				return;
 			}
 		}

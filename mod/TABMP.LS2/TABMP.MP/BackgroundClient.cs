@@ -19,6 +19,7 @@ public sealed partial class Session
 			_recoveryRound = _stoppingRound = round;
 			_returnAt = _lastLocalTick = -1;
 			_progressAt = 0;
+			_ordersStoppedAt = Now;
 			_hostPaused = DXGame.Current.Paused;
 			// Stop at the sender before acknowledging. TCP orders this after the last InputN.
 			ls.HoldAt = ls.NextTick;
@@ -34,6 +35,20 @@ public sealed partial class Session
 			EndLocalRecovery();
 			return;
 		}
+		if (op == Recovery.QuickAt && slot == Me && _stoppingRound == round && _replay == null &&
+			_quick == null && _hostOffersQuick)
+		{
+			if (Cfg.NoQuickRepair || tick <= ls.NextTick || tick - ls.NextTick > ls.Delay + 1)
+				SendRecovery(Recovery.UseSave, round, Me, tick);
+			else _quick = new QuickAttempt(tick, checked((long)value), Now);
+			return;
+		}
+		if (op == Recovery.UseSave && slot == Me && _stoppingRound == round && _quick != null &&
+			tick == _quick.At && _returnAt < 0)
+		{
+			_quick.Failure = "host rejected verification";
+			return;
+		}
 		if (op == Recovery.Suspend)
 		{
 			if (slot == Me ? _stoppingRound != round || _replay != null : round <= _recoveryRound) return;
@@ -46,12 +61,18 @@ public sealed partial class Session
 			}
 			ls.HoldAt = long.MaxValue;
 			long difference = checked((long)value);
-			_restoring = _checkpoints?.Select(_cSeed, difference, _journal);
-			if (_restoring == null && !StartFiles.All(f => File.Exists(Path.Combine(_recDir, f))))
-				throw new InvalidDataException("Cached start unavailable");
-			_replay = new CatchUpReplay(ls, _journal, round, difference, _restoring?.NextTick ?? 0);
-			if (_lastHostTick >= 0) _replay.Confirm(_lastHostTick);
-			StartLocalRecovery();
+			if (_quick != null && _quick.Difference == difference &&
+				_journal.Read(ls.NextTick, 1) == null && _journal.Read(ls.NextTick, 2) == null)
+			{
+				// Keep the live scene. Confirm gates every tick on the host's ordered stream.
+				_replay = new CatchUpReplay(ls, _journal, round, difference, ls.NextTick, continueLive: true);
+				if (_lastHostTick >= 0) _replay.Confirm(_lastHostTick);
+				Lock = _replay;
+				_progressAt = Now + 1500;
+				SetLocalPaused(false);
+				ShowNotice("Checking sync. Orders briefly disabled.", 1500);
+			}
+			else LoadForRecovery(ls, difference);
 			return;
 		}
 		if (op != Recovery.Resume || round != _recoveryRound) return;
@@ -65,6 +86,24 @@ public sealed partial class Session
 		if (_replay == null || !_replay.Matches(round) || _replay.NextTick != ls.NextTick)
 			throw new InvalidDataException("Return before live input boundary");
 		_returnAt = first;
+	}
+
+	private void LoadForRecovery(LockstepN ls, long difference)
+	{
+		if (_quick != null)
+		{
+			Log.Info($"Quick repair skipped at {_quick.At}: {_quick.Failure ?? "busy boundary"}");
+			SendRecovery(Recovery.UseSave, _stoppingRound, Me, _quick.At);
+			_quick = null;
+		}
+		_lastLocalTick = -1;
+		_progressAt = 0;
+		_restoring = _checkpoints?.Select(_cSeed, difference, _journal);
+		if (_restoring == null && !StartFiles.All(f => File.Exists(Path.Combine(_recDir, f))))
+			throw new InvalidDataException("Cached start unavailable");
+		_replay = new CatchUpReplay(ls, _journal, _stoppingRound, difference, _restoring?.NextTick ?? 0);
+		if (_lastHostTick >= 0) _replay.Confirm(_lastHostTick);
+		StartLocalRecovery();
 	}
 
 	private void StartLocalRecovery()
@@ -124,6 +163,14 @@ public sealed partial class Session
 		}
 		if (State == SessionState.Idle) { FailClientRecovery("local load failed"); return; }
 		if (State != SessionState.Running) return;
+		if (_quick != null && !_quick.Applied && _hostPaused) _quick.Since = Now;
+		if (_quick != null && (_quick.Failure != null || (!_quick.Applied && Now - _quick.Since > QuickTimeoutMs)))
+		{
+			_quick.Failure ??= "boundary timeout";
+			try { LoadForRecovery(_replay.Live, _quick.Difference); }
+			catch (Exception ex) { FailClientRecovery(ex.Message); }
+			return;
+		}
 		if (Now >= _progressAt)
 		{
 			_progressAt = Now + 2000;
@@ -149,11 +196,18 @@ public sealed partial class Session
 		DesyncReset();
 		SetLocalPaused(_hostPaused);
 		CoopNote($"Background catch-up live at {Lock.NextTick}, first new input {_returnAt}");
-		ShowNotice("Caught up. Your orders are enabled.", 5000);
+		if (_quick != null)
+		{
+			CoopNote($"Quick repair live without loading, orders enabled after {Now - _ordersStoppedAt:F0} ms");
+			_quick = null;
+			ShowNotice("In sync. Orders enabled.", 1000);
+		}
+		else ShowNotice("Caught up. Your orders are enabled.", 5000);
 	}
 
 	private void ReplayChecksum(long tick, ulong hash)
 	{
+		if (_quick != null && (!_quick.Applied || tick < _quick.At || _quick.Failure != null)) return;
 		if (!CheckEarlyReplay(tick, hash) || tick <= _lastLocalTick || !_replay.NearLive(tick)) return;
 		_lastLocalTick = tick;
 		if (_returnAt < 0) SendRecovery(Recovery.Proof, _stoppingRound, Me, tick, hash);

@@ -65,5 +65,7 @@ public enum MsgType : byte
 	/// <summary>0.20.0: the game's log folder and the players' logs for it (by kind byte, see TABMP.MP.GameLogs).</summary>
 	GameLog = 42,
 	/// <summary>Negotiated background recovery, scoped to the current Begin seed.</summary>
-	CatchUp = 43
+	CatchUp = 43,
+	/// <summary>Shared colony numbers for one suspended client before the specified tick.</summary>
+	QuickRepair = 44
 }

@@ -1,9 +1,10 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
-**0.20.2-catchup.2** · [后台追帧安装与测试](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
+**0.20.2-catchup.3** · [免读档快修与后台追帧](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
 
 This experimental branch of [Tanaille/TABMultiplayer](https://github.com/Tanaille/TABMultiplayer)
-adds opt-in background replay for one desynced client in a shared colony. The other players can keep playing.
+can correct a shared colony's public numbers on a single out-of-sync PC without reloading the map.
+If verification fails, that PC can load a local save and replay while the other players keep playing.
 The prototype has passed simulations and still needs testing in the game. Use a copy of your save.
 Build it once on Windows and share the same zip with the group.
 The optional relay builds separately on Linux.
@@ -37,9 +38,10 @@ This mod adds co-op multiplayer functionality to They Are Billions.
 ## Installing and playing
 
 1. Follow [Building from source](#building-from-source) in this checkout. Give each player a copy of
-   `dist\TABMP-0.20.2-catchup.2.zip` to extract into a fresh folder.
-2. Run **Start-Rolling-Checkpoints.cmd** on every PC to try local saves during existing pauses.
-   **Start-Background-Catchup.cmd** enables catch-up from the shared start only. For ordinary party repair,
+   `dist\TABMP-0.20.2-catchup.3.zip` to extract into a fresh folder.
+2. Run **Start-Rolling-Checkpoints.cmd** on every PC for in-memory repair and local saves during existing pauses.
+   **Start-Background-Catchup.cmd** also tries in-memory repair, then replays from the shared start if needed.
+   For ordinary party repair,
    start **They Are Billions Unofficial Multiplayer Mod.exe** directly. The first time it launches, it finds the game by itself or, failing that, lets
    you specify where it is installed.
 3. **Host:** pick Host, configure the map settings in **Game setup**, then copy the invite link and send it to the other player(s). Start a game.

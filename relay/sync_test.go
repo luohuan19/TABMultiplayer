@@ -68,7 +68,20 @@ func TestBackgroundCatchUp(t *testing.T) {
 			expect(t, players[i], data)
 		}
 	}
+	offer := recovery(8, 6, 2)
+	put(t, hosts[3], offer)
+	expect(t, players[3], offer)
 	broadcast(recovery(3, 7, 2))
+	// Only slot 3 receives the colony packet. Even at the size limit the
+	// confirmation must stay behind it. A fallback uses the same live stream.
+	numbers := le.AppendUint64(le.AppendUint32(make([]byte, 8), 1), 6)
+	numbers = append(numbers, bytes.Repeat([]byte{42}, 64*1024-len(numbers))...)
+	boundary := append(gameFrame(44, numbers), msgHash(6, 105)...)
+	put(t, hosts[3], boundary)
+	expect(t, players[3], boundary)
+	load := recovery(9, 6, 0)
+	put(t, players[3], load)
+	expect(t, hosts[3], load)
 	var traffic []byte
 	for tick := uint64(8); tick < 258; tick++ {
 		traffic = append(traffic, msgInput(0, tick)...)

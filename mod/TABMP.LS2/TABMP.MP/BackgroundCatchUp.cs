@@ -11,7 +11,7 @@ namespace TABMP.MP;
 public sealed partial class Session
 {
 	private const int BackgroundCapability = 0x31434254; // TBC1
-	private enum Recovery : byte { Stop = 1, Stopped, Suspend, Proof, Resume, Abort, Progress }
+	private enum Recovery : byte { Stop = 1, Stopped, Suspend, Proof, Resume, Abort, Progress, QuickAt, UseSave }
 
 	private int _recoveryRound;
 	private bool _canCatchUp;
@@ -39,6 +39,7 @@ public sealed partial class Session
 	private void ClearBackground()
 	{
 		ResetCheckpoints();
+		_quick = null;
 		_candidate = _recovering = _observing = null;
 		_attempt = null;
 		_canCatchUp = false;
@@ -65,6 +66,8 @@ public sealed partial class Session
 		}
 		_canCatchUp = Cfg.AutoResync && InGame.Count() >= 2 && InGame.All(p => p.CanCatchUp);
 		Log.Info("Background catch-up: " + (_canCatchUp ? "armed" : "unavailable for this roster"));
+		if (_canCatchUp && !Cfg.NoQuickRepair)
+			Log.Info($"Quick repair available for {InGame.Count(p => p.CanQuickRepair)}/{InGame.Count()} clients");
 	}
 
 	private void SendRecovery(Recovery op, int round, int slot, long tick, ulong value = 0, PartyPeer target = null)
@@ -192,12 +195,38 @@ public sealed partial class Session
 		{
 			if (!a.Detach(ls, tick)) { RequestRecoveryReload("commit boundary mismatch"); return; }
 			_detachedAt = ls.NextTick;
+			if (_recovering.CanQuickRepair && !Cfg.NoQuickRepair)
+			{
+				// Both machines can have started physics for their current tick. Use a fresh one.
+				long at = Math.Max(ls.NextTick + 1, a.Cut - ls.Delay + 2);
+				_quick = new QuickAttempt(at, a.Difference, Now);
+				SendRecovery(Recovery.QuickAt, a.Round, a.Slot, at, (ulong)a.Difference, _recovering);
+			}
 			SendRecovery(Recovery.Suspend, a.Round, a.Slot, a.Cut, (ulong)a.Difference);
 			CoopNote($"Background catch-up detached slot {a.Slot} through {tick}, host tick {_detachedAt}");
+			if (_quick == null) ShowNotice(_recovering.Label + " is catching up. Play continues.", 6000);
+		}
+		else if (op == Recovery.UseSave && _quick != null && tick == _quick.At && a.ReturnAt < 0)
+		{
+			// All proofs preceding this acknowledgement were for the in-memory state.
+			_quick = null;
+			a.RestartProof();
+			_partyStats?.QuickFallback();
+			Log.Info($"Quick repair fallback to local save for slot {a.Slot}");
 			ShowNotice(_recovering.Label + " is catching up. Play continues.", 6000);
 		}
-		else if (op == Recovery.Proof && a.Prove(a.Slot, a.Round, tick, value, ls.NextTick - 1, _myHashes))
+		else if (op == Recovery.Proof)
 		{
+			if (_quick != null && (_quick.Failure != null || !_quick.Sent || tick < _quick.At)) return;
+			if (!a.Prove(a.Slot, a.Round, tick, value, ls.NextTick - 1, _myHashes))
+			{
+				if (_quick != null && a.Mismatches > 0)
+				{
+					_quick.Failure = "post-repair mismatch";
+					SendRecovery(Recovery.UseSave, a.Round, a.Slot, _quick.At, target: _recovering);
+				}
+				return;
+			}
 			long first = a.Schedule(ls);
 			if (first < 0) { RequestRecoveryReload("unsafe return tick"); return; }
 			SendRecovery(Recovery.Resume, a.Round, a.Slot, a.Cut, (ulong)first);
@@ -215,13 +244,18 @@ public sealed partial class Session
 		var a = _attempt;
 		if (a.ReturnAt < 0 || tick != a.ReturnAt || a.Expired(Now)) return false;
 		CoopNote($"Background catch-up returned slot {p.Slot} at {tick}, host advanced {Lock.NextTick - _detachedAt} ticks in {(Now - a.Since) / 1000:F1} s");
-		_partyStats?.BackgroundResult(Now - a.Since, true);
+		_partyStats?.BackgroundResult(Now - a.Since, true, _quick != null);
 		p.Hashes.Clear();
 		p.FirstDesync = -1;
 		_observing = p;
 		_observedThrough = tick - 1;
 		_observedCount = 0;
-		ShowNotice(p.Label + " caught up and rejoined.", 5000);
+		if (_quick != null)
+		{
+			CoopNote($"Quick repair returned slot {p.Slot} without loading, first input after {Now - a.Since:F0} ms");
+			_quick = null;
+		}
+		else ShowNotice(p.Label + " caught up and rejoined.", 5000);
 		_attempt = null;
 		_recovering = null;
 		return true;
@@ -256,6 +290,7 @@ public sealed partial class Session
 			// Reloading cannot include a disconnected player. The ordinary
 			// mid-game join handler resyncs everyone when they reconnect.
 			_recoveryFailure = null;
+			_quick = null;
 			_partyStats?.BackgroundDisconnected(Now - _attempt.Since);
 			_recovering = null;
 			_attempt = null;

@@ -35,6 +35,8 @@ internal sealed class PartyStability
 	internal int ManualReloads { get; private set; }
 	internal int Drops { get; private set; }
 	internal int Rejoined { get; private set; }
+	internal int QuickReturns { get; private set; }
+	internal int QuickFallbacks { get; private set; }
 	internal int BackgroundReloads { get; private set; }
 	internal int BackgroundDrops { get; private set; }
 	internal double BackgroundMs { get; private set; }
@@ -121,11 +123,15 @@ internal sealed class PartyStability
 
 	internal void Drop() => Drops++;
 
-	internal void BackgroundResult(double elapsed, bool rejoined)
+	internal void QuickFallback() => QuickFallbacks++;
+
+	internal void BackgroundResult(double elapsed, bool rejoined, bool quick = false)
 	{
 		if (rejoined) Rejoined++; else BackgroundReloads++;
+		if (rejoined && quick) QuickReturns++;
 		BackgroundMs += Math.Max(0, elapsed);
-		_latest = rejoined ? "后台追帧完成，收到恢复后的首帧输入" : "追帧失败，正在全员重同步";
+		_latest = quick ? "快速校验通过，免读档恢复输入" :
+			rejoined ? "后台追帧完成，收到恢复后的首帧输入" : "追帧失败，正在全员重同步";
 		Write();
 	}
 
@@ -147,9 +153,9 @@ internal sealed class PartyStability
 	{
 		string Seconds(double ms) => (ms / 1000).ToString("0.00", CultureInfo.InvariantCulture);
 		string rate = PlayingMs > 0 ? (DesyncReloads * 3600000.0 / PlayingMs).ToString("0.00", CultureInfo.InvariantCulture) : "暂无数据";
-		string success = Recovered > Transient
-			? (100.0 * (Recovered - Transient) / (Recovered - Transient + DesyncReloads)).ToString("0.0", CultureInfo.InvariantCulture) + "%"
-			: DesyncReloads > 0 ? "0.0%" : "暂无数据";
+		int attempts = Recovered - Transient + Rejoined + DesyncReloads;
+		string success = attempts == 0 ? "暂无数据" :
+			(100.0 * (Recovered - Transient + QuickReturns) / attempts).ToString("0.0", CultureInfo.InvariantCulture) + "%";
 		return string.Join(Environment.NewLine, new[]
 		{
 			$"TABMP {_build}    房主联机统计    最近开局 {_players} 人    输入延迟 {_delay} 帧",
@@ -159,11 +165,12 @@ internal sealed class PartyStability
 			$"每小时失步重载 {rate}    免读档修复率 {success}",
 			$"发起比对 {Holds} 轮    原地恢复 {Recovered} 轮    其中自行恢复 {Transient} 轮",
 			$"后台追帧成功 {Rejoined} 次    转全员重载 {BackgroundReloads} 次    追帧断线 {BackgroundDrops} 次    追帧累计 {Seconds(BackgroundMs)} 秒（单独统计）",
+			$"后台恢复中，免读档回归 {QuickReturns} 次    快修转单机读档 {QuickFallbacks} 次",
 			$"成功修复 {PatchedPlayers} 台次    其中仅基地数值 {LevelOnly} 台次    其中内存快照重试 {Snapshots} 台次",
 			$"最近事件    {_latest}",
 			"",
 			"同一地图跨读档累计。等待、修复、重载互不重复，主动暂停不计入有效游戏时间。",
-			"免读档修复率按成功打补丁的轮数除以该轮数与失步重载次数之和计算。自行恢复、加入和手动重载不参与计算。",
+			"免读档修复率统计常规纠正和免读档回归占比。单机读档回归与失步全员重载计入分母。排除常规自行恢复、加入和手动重载。",
 			"本表只统计房主观察到的等待。当前文件会定期更新，逐次记录见同目录 TABMP 日志。"
 		});
 	}
