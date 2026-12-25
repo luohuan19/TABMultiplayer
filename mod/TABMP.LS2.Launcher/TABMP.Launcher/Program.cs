@@ -161,6 +161,8 @@ internal static class Program
 		}
 		string text11 = Config.DefaultPath(text);
 		Config config = Config.Load(text11);
+		// Never inject a test mismatch from a previous launch.
+		config.TestDesync = config.TestWoodTick = -1;
 		// --auto: the command line alone decides the test settings; the ones saved by the launcher are reset to their defaults.
 		if (args.Any((string x) => x.Equals("--auto", StringComparison.OrdinalIgnoreCase)))
 		{
@@ -192,6 +194,7 @@ internal static class Program
 			config.Affinity = config2.Affinity;
 			config.Players = config2.Players;
 			config.AutoResync = config2.AutoResync;
+			config.Repair = config2.Repair;
 			config.OrderMarkers = config2.OrderMarkers;
 			config.Fast = config2.Fast;
 			config.QuitAtEnd = config2.QuitAtEnd;
@@ -381,6 +384,9 @@ internal static class Program
 				break;
 			case "--test-desync":
 				config.TestDesync = int.Parse(next());
+				break;
+			case "--test-wood":
+				config.TestWoodTick = int.Parse(next());
 				break;
 			case "--no-resync-resume":
 				config.ResyncResume = false;

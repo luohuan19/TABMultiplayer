@@ -37,14 +37,17 @@ internal static class Updater
 		public long ZipSize;
 
 		public Version Version;
+
+		public string DisplayVersion => Version.ToString(3) + "-stability." + Version.Revision;
 	}
 
 	/// <summary>The GitHub repository (owner/name) the releases come from.</summary>
-	public const string Repo = "Tanaille/TABMultiplayer";
+	public const string Repo = "luohuan19/TABMultiplayer";
 
 	/// <summary>The first version number (2 to 4 parts) in a string such as "v0.13.8" or "TABMP 0.13.8", or null.</summary>
 	public static Version Parse(string v)
 	{
+		v = v?.Replace("-stability.", ".");
 		Match j = Regex.Match(v ?? "", "(\\d+)\\.(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?");
 		if (!j.Success)
 		{
@@ -93,7 +96,7 @@ internal static class Updater
 			string input;
 			using (WebClient webClient = Client())
 			{
-				input = webClient.DownloadString("https://api.github.com/repos/Tanaille/TABMultiplayer/releases/latest");
+				input = webClient.DownloadString("https://api.github.com/repos/" + Repo + "/releases/latest");
 			}
 			Dictionary<string, object> dictionary = new JavaScriptSerializer
 			{
@@ -112,7 +115,8 @@ internal static class Updater
 				foreach (Dictionary<string, object> item in arrayList)
 				{
 					string text = S(item, "name") ?? "";
-					if (text.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+					// The same release may also carry the relay kit and a source archive.
+					if (Regex.IsMatch(text, @"^TABMP-\d+\.\d+\.\d+-stability\.\d+\.zip$", RegexOptions.IgnoreCase))
 					{
 						release.ZipName = text;
 						release.ZipUrl = S(item, "browser_download_url");
@@ -147,6 +151,11 @@ internal static class Updater
 				why = "the latest release has no version number";
 				return null;
 			}
+			if (release.ZipName == null || Parse(release.ZipName) != release.Version)
+			{
+				why = "the release has no matching stability build";
+				return null;
+			}
 			return release;
 		}
 		catch (WebException ex) when (((Func<bool>)delegate
@@ -179,7 +188,7 @@ internal static class Updater
 	{
 		if (r?.Version != null)
 		{
-			return r.Version > (Parse((TABMP.ModInfo.Version)) ?? new Version(0, 0));
+			return r.Version > (Parse(TABMP.ModInfo.DisplayVersion) ?? new Version(0, 0));
 		}
 		return false;
 	}

@@ -3,7 +3,9 @@
 #
 #   .\multi-test.ps1 [-Clients 4] [-Minutes 5] [-ModDir "<TABMP folder>"] [-GameDir "<game folder>"]
 #                    [-Interval 3] [-Map 1] [-Days 100] [-Infected 2] [-Seed 0] [-Port 27077]
-#                    [-Window 640x360] [-NoQuickStart] [-MapScale 1] [-Extra "--some-switch ..."]
+#                    [-Window 640x360] [-NoQuickStart] [-MapScale 1] [-Extra "--some-switch ..."] [-TestPartyRepair | -TestColonyRepair]
+# At tick 300, force one mismatch on C1 only. -TestPartyRepair moves one zombie.
+# -TestColonyRepair changes wood and expects a correction without an entity dump.
 #
 # -ModDir is the TABMP folder (the one with the launcher exe); default: the current folder. -GameDir picks the game
 # for every instance (default: the mod folder's own TABMP_gamedir.txt). Each instance gets its own log
@@ -28,13 +30,20 @@ param(
     [string]$Window = "640x360",
     [switch]$NoQuickStart,
     [double]$MapScale = 1,
-    [string]$Extra = ""
+    [string]$Extra = "",
+    [switch]$TestPartyRepair,
+    [switch]$TestColonyRepair
 )
 
 $ErrorActionPreference = "Stop"
 $exe = Join-Path $ModDir "They Are Billions Unofficial Multiplayer Mod.exe"
 if (-not (Test-Path $exe)) { throw "The launcher isn't in $ModDir (use -ModDir)." }
 if ($Clients -lt 1 -or $Clients -gt 7) { throw "-Clients must be 1 to 7 (8 players at most)." }
+if ($TestPartyRepair -and $TestColonyRepair) { throw "Choose one repair test per run." }
+$testRepair = $TestPartyRepair -or $TestColonyRepair
+if ($testRepair -and ($Clients -lt 2 -or $Extra -match "--test-(desync|wood)|--no-repair(\s|$)|--no-auto-resync|--colonies")) {
+    throw "Use at least two clients, one shared colony, automatic repair and no other forced mismatch."
+}
 $players = $Clients + 1
 $logs = Join-Path $ModDir "logs"
 $started = Get-Date
@@ -53,6 +62,9 @@ function Pos([int]$i) {
 function Start-Instance([string]$name, [string[]]$roleArgs, [int]$index) {
     $a = @($roleArgs) + @("--bot", "--bot-minutes", "$Minutes", "--bot-interval", "$Interval",
         "--window", $Window, "--window-pos", (Pos $index), "--instance", $name, "--auto")
+    if ($testRepair) { $a += @("--colonies", "1") }
+    if ($TestColonyRepair -and $index -eq 1) { $a += @("--test-wood", "300") }
+    if ($TestPartyRepair -and $index -eq 1) { $a += @("--test-desync", "300") }
     if ($GameDir -ne "") { $a += @("--game-dir", "`"$GameDir`"") }
     if ($Extra -ne "") { $a += $Extra.Split(" ", [StringSplitOptions]::RemoveEmptyEntries) }
     Write-Host "Starting $name : $($a -join ' ')"
@@ -92,7 +104,7 @@ foreach ($n in $names) {
     $t = Get-Content $log.FullName
     $desync = ($t | Select-String "\[WRN\].*DESYNC").Count
     $resync = ($t | Select-String "RESYNC #").Count
-    $repair = ($t | Select-String "REPAIR:").Count
+    $repair = ($t | Select-String "Co-op: REPAIR:").Count
     $errors = ($t | Select-String "\[ERR\]").Count
     $lost = ($t | Select-String "connection .* lost|disconnected").Count
     $bot = ($t | Select-String "Bot: done").Line
@@ -101,10 +113,34 @@ foreach ($n in $names) {
     $lines += ("  {0}: sessions {1} (all matched {2}), desyncs {3}, repairs {4}, resyncs {5}, errors {6}, connection drops {7}" -f $n, $ends.Count, $matched, $desync, $repair, $resync, $errors, $lost)
     if ($bot) { $lines += "      " + ($bot -replace "^.*Bot: ", "bot: ") } else { $lines += "      bot: didn't finish (closed by the script, or never began)"; $problems++ }
     foreach ($e in ($t | Select-String "\[ERR\]" | Select-Object -First 3)) { $lines += "      " + $e.Line }
-    $problems += $desync + $errors
+    if ($testRepair) {
+        $desync = @($t | Select-String "\[WRN\].*Co-op: DESYNC:").Count
+        $verified = @($t | Select-String "REPAIRED - 1 of $Clients clients corrected").Count
+        $expectedPatch = [int]($n -eq "C1")
+        $entities = @($t | Select-String "Party repair applied:").Count
+        $levels = @($t | Select-String "Party repair colony verified:").Count
+        $snapshots = @($t | Select-String "Party repair snapshot applied:").Count
+        $patched = $entities + $levels
+        $injection = if ($TestColonyRepair) { "Test key: \+10 wood after tick 300 " } else { "Test desync: moved zombie .* after tick 300 " }
+        $nudged = @($t | Select-String $injection).Count
+        $expectedLevel = [int]$TestColonyRepair.IsPresent
+        $hostSummary = @($t | Select-String "Party repair verified at tick \d+: corrected=1 level=$expectedLevel snapshots=0").Count
+        $expectedDesync = [int]($n -eq "H" -or $n -eq "C1")
+        $lines += "      forced: $nudged, entities: $entities, colony: $levels, snapshots: $snapshots, confirmed: $verified"
+        if ($verified -ne 1 -or $resync -ne 0 -or $repair -ne 1 -or $desync -ne $expectedDesync -or
+            $nudged -ne $expectedPatch -or $patched -ne $expectedPatch -or $snapshots -ne 0 -or
+            $levels -ne ($expectedPatch * $expectedLevel) -or $hostSummary -ne [int]($n -eq "H")) {
+            $lines += "      Expected one confirmed repair for C1 and no full resync."
+            $problems++
+        }
+        $problems += $errors
+    } else {
+        $problems += $desync + $errors
+    }
 }
 $lines += if ($problems -eq 0) { "RESULT: OK" } else { "RESULT: $problems problem(s) - see the logs above" }
 $out = Join-Path $logs ("multi-test-" + $started.ToString("yyyyMMdd-HHmmss") + ".txt")
 $lines | Set-Content -Path $out -Encoding UTF8
 $lines | ForEach-Object { Write-Host $_ }
 Write-Host "Summary written to $out"
+if ($testRepair -and $problems -ne 0) { exit 1 }

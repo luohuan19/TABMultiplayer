@@ -287,7 +287,7 @@ internal sealed class MainForm : Form
 	/// <summary>A lobby query is under way.</summary>
 	private bool _querying;
 
-	private const string GitHubUrl = "https://github.com/Tanaille/TABMultiplayer";
+	private const string GitHubUrl = "https://github.com/" + Updater.Repo;
 
 	/// <summary>The bug report being made anonymizes its text files (<see cref="Scrub"/>).</summary>
 	private static bool _scrub;
@@ -1058,7 +1058,7 @@ internal sealed class MainForm : Form
 				{
 					bool flag = Updater.IsNewer(r);
 					_update = (flag ? r : null);
-					_updLabel.Text = (flag ? ("TABMP " + r.Version.ToString(3) + " is available") : "");
+					_updLabel.Text = (flag ? ("TABMP " + r.DisplayVersion + " is available") : "");
 					Label updLabel = _updLabel;
 					bool visible = (_updInstall.Visible = flag);
 					updLabel.Visible = visible;
@@ -1068,7 +1068,7 @@ internal sealed class MainForm : Form
 					}
 					if (_updStatus != null)
 					{
-						_updStatus.Text = ((r == null) ? ("Couldn't check: " + why) : (flag ? (r.Version.ToString(3) + " is available") : ("Up to date (" + TABMP.ModInfo.Version + ")")));
+						_updStatus.Text = ((r == null) ? ("Couldn't check: " + why) : (flag ? (r.DisplayVersion + " is available") : ("Up to date (" + TABMP.ModInfo.DisplayVersion + ")")));
 						_updStatus.ForeColor = ((r == null) ? Theme.Warn : (flag ? Theme.Accent : Theme.Good));
 					}
 				});
@@ -1083,7 +1083,7 @@ internal sealed class MainForm : Form
 	private void InstallUpdate()
 	{
 		Updater.Release r = _update;
-		if (r == null || MessageBox.Show(this, "Install TABMP " + r.Version.ToString(3) + "?\n\nThe launcher downloads it from GitHub, checks it, replaces its files (your settings, logs, recordings and maps stay) and restarts. Every player needs the same version.\n\nRelease page: " + r.Page, "TABMP - update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+		if (r == null || MessageBox.Show(this, "Install TABMP " + r.DisplayVersion + "?\n\nThe launcher downloads it from GitHub, checks it, replaces its files (your settings, logs, recordings and maps stay) and restarts. Every player needs the same version.\n\nRelease page: " + r.Page, "TABMP - update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
 		{
 			return;
 		}
@@ -1111,7 +1111,7 @@ internal sealed class MainForm : Form
 				if (err != null)
 				{
 					_updInstall.Enabled = true;
-					_updLabel.Text = "TABMP " + r.Version.ToString(3) + " is available";
+					_updLabel.Text = "TABMP " + r.DisplayVersion + " is available";
 					MessageBox.Show(this, "The update wasn't installed: " + err, "TABMP - update", MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
 				}
 				else
@@ -1289,7 +1289,7 @@ internal sealed class MainForm : Form
 		_settingsPath = Path.Combine(modDir, "TABMP_launcher.ini");
 		_s = LauncherSettings.Load(_settingsPath);
 		_s.Engine = "woven";
-		Text = (TABMP.ModInfo.ProductName + " " + TABMP.ModInfo.Version);
+		Text = (TABMP.ModInfo.ProductName + " " + TABMP.ModInfo.DisplayVersion);
 		Invite.RegisterLinkType(_exe);
 		Updater.CleanOld(modDir);
 		SuspendLayout();
@@ -1369,7 +1369,7 @@ internal sealed class MainForm : Form
 			_nav[item] = button;
 			num += 46;
 		}
-		panel.Controls.Add(Theme.L(("TABMP " + TABMP.ModInfo.Version + "  ·  protocol ") + 10, 22, 712, Theme.Small, Theme.Sub));
+		panel.Controls.Add(Theme.L("TABMP " + TABMP.ModInfo.DisplayVersion, 22, 712, Theme.Small, Theme.Sub));
 		_updLabel = Theme.L("", 22, 616, Theme.Small, Theme.Accent, 170);
 		_updInstall = Theme.Btn("Install update", 22, 652, 120, 28);
 		_updInstall.Click += delegate
@@ -2537,10 +2537,10 @@ internal sealed class MainForm : Form
 		panel4.Controls.Add(_dWithRuns);
 		panel4.Controls.Add(Theme.L("The bug report is a zip on your desktop with the chosen game's logs - yours and the other players'.", 16, 128, Theme.Body, Theme.Sub, 680));
 		panel4.Controls.Add(Divider(158));
-		panel4.Controls.Add(Theme.L("To report a bug, open an issue on GitHub (Issues > New issue), say what happened and what you were doing, and attach the zip:", 16, 168, Theme.Body, Theme.Sub, 680));
+		panel4.Controls.Add(Theme.L("When reporting a problem with this fork, include the build number and what happened. Review the zip before sharing it.", 16, 168, Theme.Body, Theme.Sub, 680));
 		LinkLabel linkLabel = new LinkLabel
 		{
-			Text = "https://github.com/Tanaille/TABMultiplayer",
+			Text = GitHubUrl,
 			Location = new Point(16, 210),
 			AutoSize = true,
 			Font = Theme.Bold,
@@ -2554,13 +2554,13 @@ internal sealed class MainForm : Form
 		{
 			try
 			{
-				Process.Start("https://github.com/Tanaille/TABMultiplayer/issues");
+				Process.Start(GitHubUrl);
 			}
 			catch
 			{
 			}
 		};
-		tip.SetToolTip(linkLabel, "Opens the project's GitHub issues page in your browser.");
+		tip.SetToolTip(linkLabel, "Opens this fork on GitHub in your browser.");
 		panel4.Controls.Add(linkLabel);
 		panel4.Controls.Add(Divider(242));
 		_dRuns = Theme.L("Runs folder: ...", 16, 258, Theme.Body, Theme.Sub, 270);

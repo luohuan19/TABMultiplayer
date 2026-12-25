@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Mod>../../mod/TABMP.LS2</Mod>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(Mod)/TABMP.MP/ILockstep.cs;$(Mod)/TABMP.MP/Lockstep.cs;$(Mod)/TABMP.MP/LockstepN.cs" />
+    <Compile Include="$(Mod)/TABMP.MP/Repair.cs;$(Mod)/TABMP.MP/PartyRepair.cs;$(Mod)/TABMP.MP/SessionState.cs" />
+    <Compile Include="$(Mod)/TABMP.Net/NetCommand.cs;$(Mod)/TABMP.Net/MsgType.cs" />
+    <Compile Include="$(Mod)/TABMP.MP/PartyStability.cs" />
+  </ItemGroup>
+</Project>

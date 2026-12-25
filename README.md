@@ -1,5 +1,11 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
+**0.20.2-stability.1** · [中文安装与测试指南](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md) · [对照测试方案](docs/coop-stability-plan.zh-CN.md)
+
+This experimental branch of [Tanaille/TABMultiplayer](https://github.com/Tanaille/TABMultiplayer)
+adds multiplayer repair and host reports. Build it once on Windows and share the same zip with the group.
+The optional relay builds separately on Linux.
+
 A fan-made co-op multiplayer mod for **They Are Billions**: two or more players run the same colony together over
 the internet or a LAN.
 
@@ -28,20 +34,44 @@ This mod adds co-op multiplayer functionality to They Are Billions.
 
 ## Installing and playing
 
-1. Download the latest release zip from [Releases](https://github.com/Tanaille/TABMultiplayer/releases) and unzip
-   it into any folder. It doesn't have to be inside the game folder.
+1. Download the [develop source](https://github.com/luohuan19/TABMultiplayer/archive/refs/heads/develop.zip),
+   extract it and follow [Building from source](#building-from-source). Give each player a copy of
+   `dist\TABMP-0.20.2-stability.1.zip` to extract into a fresh folder.
 2. Start **They Are Billions Unofficial Multiplayer Mod.exe**. The first time it launches, it finds the game by itself or, failing that, lets
    you specify where it is installed.
 3. **Host:** pick Host, configure the map settings in **Game setup**, then copy the invite link and send it to the other player(s). Start a game.
 
    **Join:** pick Join and paste the invite link, or type the host's address, port and (optional) password manually.
 
-Every player needs the same TABMP version. GOG and Steam players can play together. The host must let the launcher through the 
-Windows firewall, and needs its router port open. UPnP usually does this
+Every player needs the same TABMP build. GOG and Steam players can play together. For NetBird,
+use private addresses as described in the [relay guide](relay/README.md). For direct public hosting,
+allow the launcher through the Windows firewall and open its router port. UPnP usually does this
 automatically. If UPnP fails or the host uses a double-NATed network topology they will need to manually configure port
 forwarding. Consult your router/firewall manual for help configuring port forwarding.
 
 `README-TABMP.txt` in the release has the version history, and `COMMAND-LINE.txt` lists the command-line options.
+
+### Party repair in this source build
+
+For 3–8 players, build this checkout and use it on every PC. With automatic resync and repair enabled,
+the host holds everyone at one tick and sends corrections only to clients that still differ. For a shared
+colony with matching entity rows and next ID, the host can try colony values alone first. A client
+whose correction fails verification can request one in-memory snapshot of the existing entities.
+The host waits for all clients to verify. Repeated corrections are limited per player.
+The host falls back to a full save transfer on failure or if anyone runs the
+original 0.20.2 build. This works both directly and through the optional relay.
+The host records interruptions and recovery counts in `logs\<map_time>\host\TABMP.stability.txt`.
+See the [setup and test guide in Chinese](docs/party-repair.zh-CN.md).
+
+### Optional party relay for a private NetBird network
+
+For a group of 3–8 players, the [standalone relay and host helper](relay/README.md) let a Linux VM distribute
+copies of commands, checksums and saves over NetBird. The host runs a small Windows helper alongside TABMP.
+Joiners use the VM's NetBird address in the existing launcher. Run `bash start-sync.sh` from the extracted zip
+on the VM for optional frame coordination. When every player has submitted a tick, the VM can deliver verified
+idle inputs early. Game orders and saves still come through the host. The relay can reduce upload traffic but
+adds a network hop and cannot repair simulation
+differences. Build the separate package with `./relay/build.sh` on Linux with Go 1.21+ and zip.
 
 ## How it works (briefly)
 
@@ -89,13 +119,16 @@ mod/dist-files/           files shipped with the release
 tools/MakeRefs/           build tool: makes the engine to compile against from your game
 tools/multi-test.ps1      multi-player stability test: a host and several joining games played by the test bot
 tools/zombie-test.ps1     zombie population test: the same map with every combination of the larger-map options
+relay/                    optional private party relay, Windows host helper and TCP integration tests
 docs/                     player-facing write-ups (larger maps and zombie scaling)
 ```
 
 ## Bug reports
 
-Open an [issue](https://github.com/Tanaille/TABMultiplayer/issues). The launcher's **Diagnostics > Create bug
-report** makes a zip on your desktop with the logs and the latest recordings. By default it removes your user name,
-PC name and public IP address.
+Include the stability build number and the actions just before the problem. The launcher's **Diagnostics >
+Create bug report** makes a zip on your desktop with logs and optional recordings. Review it for personal
+information before sharing. Please keep issues specific to this fork separate from upstream reports.
+
+The project and the support link below are from the original TABMP author.
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/H8C52BME31)

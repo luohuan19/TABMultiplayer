@@ -1,0 +1,240 @@
+// TABMP game relay for a trusted NetBird network. One server instance
+// hosts one party. There is no public listener or arbitrary target mode.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"os/signal"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	gamePort = 27077
+	linkPort = 27078
+)
+
+var shared = netip.MustParsePrefix("100.64.0.0/10")
+
+func privateIP(s string) (netip.Addr, error) {
+	ip, err := netip.ParseAddr(strings.TrimSpace(s))
+	if err != nil || !ip.Is4() || !(ip.IsLoopback() || ip.IsPrivate() || shared.Contains(ip)) {
+		return netip.Addr{}, fmt.Errorf("expected a NetBird private IPv4 address, got %q", s)
+	}
+	return ip, nil
+}
+
+func address(ip netip.Addr, port int) string {
+	return net.JoinHostPort(ip.String(), strconv.Itoa(port))
+}
+
+type server struct {
+	hostIP     netip.Addr
+	players    map[netip.Addr]string
+	syncInputs bool
+	mu         sync.Mutex
+	current    *room
+}
+
+func newServer(host, players string) (*server, error) {
+	ip, err := privateIP(host)
+	if err != nil {
+		return nil, err
+	}
+	s := &server{hostIP: ip, players: make(map[netip.Addr]string)}
+	for i, value := range strings.Split(players, ",") {
+		p, err := privateIP(value)
+		if err != nil {
+			return nil, err
+		}
+		if s.players[p] != "" {
+			return nil, fmt.Errorf("duplicate player address %v", p)
+		}
+		s.players[p] = peerLabel(i)
+	}
+	return s, nil
+}
+
+func remote(conn net.Conn) netip.Addr {
+	return conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
+}
+
+func (s *server) acceptHosts(l net.Listener) error {
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			return err
+		}
+		if remote(conn) != s.hostIP {
+			conn.Close()
+			continue
+		}
+		s.mu.Lock()
+		busy := s.current != nil
+		s.mu.Unlock()
+		if busy || identify(conn, false) != nil {
+			conn.Close()
+			continue
+		}
+		r := newRoom(conn, "")
+		if s.syncInputs {
+			r.clock = &frameSync{stats: &r.stats}
+		}
+		s.mu.Lock()
+		s.current = r
+		s.mu.Unlock()
+		log.Print("Host link ready")
+		go func() {
+			err := r.run()
+			s.mu.Lock()
+			s.current = nil
+			s.mu.Unlock()
+			log.Printf("Host link closed (%v). Waiting for reconnect.", err)
+		}()
+	}
+}
+
+func (s *server) acceptPlayers(l net.Listener) error {
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			return err
+		}
+		name := s.players[remote(conn)]
+		s.mu.Lock()
+		r := s.current
+		s.mu.Unlock()
+		if name == "" || r == nil {
+			conn.Close()
+			continue
+		}
+		r.add(conn, 0, name)
+	}
+}
+
+func (s *server) serve(ctx context.Context, hosts, players net.Listener) error {
+	defer hosts.Close()
+	defer players.Close()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.current != nil {
+			s.current.close()
+		}
+	}()
+	errs := make(chan error, 2)
+	go func() { errs <- s.acceptHosts(hosts) }()
+	go func() { errs <- s.acceptPlayers(players) }()
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-errs:
+		return err
+	}
+}
+
+func bridge(ctx context.Context, addr string, port int) {
+	local := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	d := net.Dialer{Timeout: 5 * time.Second}
+	for ctx.Err() == nil {
+		conn, err := d.DialContext(ctx, "tcp4", addr)
+		if err == nil {
+			stop := context.AfterFunc(ctx, func() { conn.Close() })
+			if err = identify(conn, true); err == nil {
+				log.Printf("Relay connected. Host in TABMP on port %d and keep this window open.", port)
+				err = newRoom(conn, local).run()
+			}
+			stop()
+			conn.Close()
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("Host link to %s unavailable (%v), retrying in 3s", addr, err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func run(ctx context.Context, args []string) error {
+	if len(args) == 0 && runtime.GOOS == "windows" {
+		fmt.Print("Shanghai relay NetBird IPv4: ")
+		var ip string
+		if _, err := fmt.Scanln(&ip); err != nil {
+			return err
+		}
+		args = []string{"host", "-server", ip}
+	}
+	if len(args) == 0 || (args[0] != "server" && args[0] != "host") {
+		return errors.New("usage: tabmp-relay server -bind IP -host-ip IP -players IP,IP,... | tabmp-relay host -server IP")
+	}
+	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	game := flags.Int("game-port", gamePort, "TABMP port (on this machine)")
+	link := flags.Int("link-port", linkPort, "server port for the host connection")
+	var bind, host, players, target string
+	var syncInputs bool
+	if args[0] == "server" {
+		flags.BoolVar(&syncInputs, "sync", false, "coordinate confirmed idle inputs for TABMP 0.20.2 parties")
+		flags.StringVar(&bind, "bind", "", "server NetBird IPv4")
+		flags.StringVar(&host, "host-ip", "", "only this NetBird IPv4 may be the host")
+		flags.StringVar(&players, "players", "", "allowed joiners' NetBird IPv4 addresses, comma separated")
+	} else {
+		flags.StringVar(&target, "server", "", "server NetBird IPv4")
+	}
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || *game <= 0 || *game > 65535 || *link <= 0 || *link > 65535 {
+		return errors.New("unexpected arguments or invalid port")
+	}
+	if args[0] == "host" {
+		ip, err := privateIP(target)
+		if err != nil {
+			return err
+		}
+		bridge(ctx, address(ip, *link), *game)
+		return nil
+	}
+	s, err := newServer(host, players)
+	if err != nil {
+		return err
+	}
+	s.syncInputs = syncInputs
+	ip, err := privateIP(bind)
+	if err != nil {
+		return err
+	}
+	hosts, err := net.Listen("tcp4", address(ip, *link))
+	if err != nil {
+		return err
+	}
+	guests, err := net.Listen("tcp4", address(ip, *game))
+	if err != nil {
+		hosts.Close()
+		return err
+	}
+	log.Printf("TABMP relay listening: join %s | host link %s | %d allowed player addresses | sync=%t", guests.Addr(), hosts.Addr(), len(s.players), s.syncInputs)
+	return s.serve(ctx, hosts, guests)
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
+		log.Fatal(err)
+	}
+}

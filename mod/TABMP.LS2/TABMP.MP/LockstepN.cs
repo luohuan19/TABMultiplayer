@@ -36,6 +36,9 @@ public sealed class LockstepN : ILockstep
 
 	public long NextTick { get; private set; }
 
+	/// <summary>During a party repair, keep queuing future commits but do not run this tick until every peer is verified.</summary>
+	public long HoldAt { get; set; } = long.MaxValue;
+
 	public int[] Players
 	{
 		get
@@ -119,6 +122,10 @@ public sealed class LockstepN : ILockstep
 	{
 		lock (_lock)
 		{
+			if (tick >= HoldAt)
+			{
+				return false;
+			}
 			for (int i = 0; i < 8; i++)
 			{
 				if (!Ready(i, tick))

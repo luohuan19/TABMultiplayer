@@ -8,6 +8,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
 VER=$(grep -oP 'Version = "\K[^"]+' mod/TABMP.LS2/TABMP/ModInfo.cs)
+EDITION=$(grep -oP 'Edition = "\Kstability\.\d+' mod/TABMP.LS2/TABMP/ModInfo.cs)
+VER="$VER-$EDITION"
 OUT=dist/TABMP-$VER
 rm -rf "./$OUT"; mkdir -p "$OUT"
 dotnet build -c Release mod/TABMP.LS2.Launcher/TABMP.LS2.Launcher.csproj -v q -nologo 2>&1 | grep -E " error |Error\(s\)" | sort -u

@@ -54,6 +54,10 @@ public sealed partial class Session
 
 		public bool InGame;
 
+		/// <summary>Advertised in Hello. Older 0.20.2 clients have no party repair extension.</summary>
+		public bool CanRepairParty;
+		public bool CanRepairLevel;
+
 		/// <summary>The connection the save was sent to early (the rest goes to the same connection only).</summary>
 		public Peer Early;
 
@@ -804,7 +808,7 @@ public sealed partial class Session
 	/// Host: sends its current game to the other player(s) again: tells them, ends the running lockstep and makes a new
 	/// start state from the current game (<see cref="StartRecordingSave"/>).
 	/// </summary>
-	private void HostResync(string why)
+	private void HostResync(string why, PartyReload cause = PartyReload.Manual)
 	{
 		if (!HostMode || !InLevel() || EndGame.Active)
 		{
@@ -816,6 +820,7 @@ public sealed partial class Session
 			return;
 		}
 		Resyncs++;
+		_partyStats?.Reload(Now, cause, why);
 		if (!_resyncClock.IsRunning) _resyncClock.Restart();
 		Log.Info($"Co-op: RESYNC #{Resyncs} ({why})" + ResyncT);
 		CoopNote("resync (" + why + "): the host's game is sent to the other player again");
@@ -906,6 +911,7 @@ public sealed partial class Session
 		_peer = null;
 		_helloDone = false;
 		_sentHello = false;
+		if (IsClient) _partyRound = 0;
 		_announcedConnect = false;
 		_peerVersion = "";
 		CoopInit();
@@ -1015,6 +1021,12 @@ public sealed partial class Session
 					w.Write((TABMP.ModInfo.Version));
 					w.Write(EngineTag());
 					w.Write(MyName);
+					// Optional trailing capability. Older hosts ignore the remaining bytes of Hello.
+					if (Cfg.Repair)
+					{
+						w.Write(PartyRepairCapability);
+						w.Write(LevelRepairCapability);
+					}
 				});
 			}
 			MsgType type;
@@ -1863,6 +1875,7 @@ public sealed partial class Session
 		CoopFirstDesync = -1L;
 		_compareFrom = 0L;
 		RepairReset();
+		_partyRepairHistory.Clear();
 		_lastRepairAt = -1e9;   // a new start state: the repair guard starts over
 		Driver.RebuildPhysicsAt = -1L;
 		CoopCompared = 0L;
@@ -2093,6 +2106,12 @@ public sealed partial class Session
 			Log.Warn("Co-op: " + text);
 			_resyncClock.Restart();
 			DesyncDetected(tick);
+			if (Party && _repairR >= 0)
+			{
+				// The hold can arrive before this machine compares the desync tick.
+				_dumpTick = -1L;
+				return;
+			}
 			if (HostMode && Cfg.AutoResync && StartRepair(tick))
 			{
 				// 0.12.0: repaired in place (Repair.cs); the full resync if that fails
@@ -2119,6 +2138,11 @@ public sealed partial class Session
 	/// <summary>The co-op game ended: writes the summary and coop.txt, says Bye (unless the other player left or it's a resync), resets.</summary>
 	private void CoopEnd(string why)
 	{
+		if (_partyStats != null && !_partyStats.Reloading)
+		{
+			_partyStats.End(Now);
+			_partyStats = null;
+		}
 		if (State == SessionState.Running)
 		{
 			string[] array = new string[8];
@@ -2260,6 +2284,10 @@ public sealed partial class Session
 		if (IsClient && Cfg.TestDesync >= 0 && tick == Cfg.TestDesync)
 		{
 			TestNudge(tick);
+		}
+		if (IsClient && Cfg.TestWoodTick >= 0 && tick == Cfg.TestWoodTick)
+		{
+			TestWood(tick);
 		}
 		if (_testNudge != 0)
 		{
@@ -2412,28 +2440,6 @@ public sealed partial class Session
 		});
 	}
 
-	/// <summary>A DesyncDump message: kinds 1-2 are the desync report's material (host), 3 and up the repair's.</summary>
-	private void OnDesyncDump(BinaryReader r)
-	{
-		byte b = r.ReadByte();
-		long num = r.ReadInt64();
-		int num2 = r.ReadInt32();
-		if (num2 < 0 || num2 > 62914560)
-		{
-			return;
-		}
-		byte[] array = r.ReadBytes(num2);
-		if (b >= 3)
-		{
-			OnRepairMsg(b, num, array);
-			return;
-		}
-		if (HostMode)
-		{
-			OnDesyncMaterial(b, num, array);
-		}
-	}
-
 	/// <summary>Host: a piece of the desync report's material from the other player (1 positions, 2 field dump).</summary>
 	private void OnDesyncMaterial(byte b, long num, byte[] array)
 	{
@@ -2481,7 +2487,7 @@ public sealed partial class Session
 	}
 
 	/// <summary>Writes desync-report-&lt;tick&gt;.txt: the snapshot diff at the desync tick and the field diff at the dump tick.</summary>
-	private void WriteReport()
+	private void WriteReport(Dictionary<ulong, string> otherFields = null)
 	{
 		StringBuilder stringBuilder = new StringBuilder();
 		stringBuilder.AppendLine(string.Format("TABMP {0} desync report ({1} build), {2:yyyy-MM-dd HH:mm:ss}", (TABMP.ModInfo.Version), ModInfo.Build.Name, DateTime.Now));
@@ -2500,7 +2506,7 @@ public sealed partial class Session
 		}
 		stringBuilder.AppendLine();
 		stringBuilder.AppendLine($"== Fields at the end of tick {_myDeepTick}" + ((_theirDeepTick != _myDeepTick) ? $" (host) / {_theirDeepTick} (client) - NOT THE SAME TICK, expect extra differences" : ""));
-		Dictionary<ulong, string> theirs = StateDump.Unpack(_theirDeep);
+		Dictionary<ulong, string> theirs = otherFields ?? StateDump.Unpack(_theirDeep);
 		string value = StateDump.Diff(_myDeep, theirs, 40);
 		stringBuilder.Append(value);
 		string text = $"desync-report-{_desyncTick}.txt";
@@ -2975,6 +2981,12 @@ public sealed partial class Session
 		{
 			return;
 		}
+		if (_partyStats != null)
+		{
+			bool paused = DXGame.Current == null || DXGame.Current.Paused;
+			bool waiting = Driver.Stalled && Lock is LockstepN ls && ls.WaitingForPartner(ls.NextTick);
+			_partyStats.Frame(Now, paused, waiting);
+		}
 		Peer result;
 		while (_pl.Accepted.TryDequeue(out result))
 		{
@@ -3005,10 +3017,11 @@ public sealed partial class Session
 				PartyLost(item, "the connection was lost" + ((item.P.Error != null) ? (" (" + item.P.Error + ")") : ""));
 			}
 		}
+		RepairPump();
 		if (_resyncAt > 0.0 && Now >= _resyncAt)
 		{
 			_resyncAt = 0.0;
-			HostResync($"the states differed from tick {CoopFirstDesync}");
+			HostResync($"the states differed from tick {CoopFirstDesync}", PartyReload.Desync);
 		}
 		bool flag = Replay.IsRealKeyDown(DXKeys.ControlKey) && Replay.IsRealKeyDown(DXKeys.ShiftKey);
 		if (State == SessionState.Running && !EndGame.Active)
@@ -3120,6 +3133,10 @@ public sealed partial class Session
 			string text3 = Secure.Str(r);
 			pp.Version = text;
 			pp.Name = PlayerName(text3);
+			pp.CanRepairParty = r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
+				&& r.ReadInt32() == PartyRepairCapability;
+			pp.CanRepairLevel = pp.CanRepairParty && r.BaseStream.Length - r.BaseStream.Position >= sizeof(int)
+				&& r.ReadInt32() == LevelRepairCapability;
 			string reason = ((num2 != 10) ? $"protocol {num2} (host {10})" : ((text != (TABMP.ModInfo.Version)) ? ("TABMP " + text + (" (host " + TABMP.ModInfo.Version + ")")) : EngineRefusal(text2)));
 			int slot = -1;
 			if (reason == null)
@@ -3163,7 +3180,7 @@ public sealed partial class Session
 			// A player joining a running game gets in through a resync.
 			if (State == SessionState.Running && InLevel() && !EndGame.Active)
 			{
-				HostResync(pp.Label + " joined");
+				HostResync(pp.Label + " joined", PartyReload.Joined);
 			}
 			break;
 		}
@@ -3288,25 +3305,8 @@ public sealed partial class Session
 			ShowNotice(pp.Label + ": " + Secure.Str(r));
 			break;
 		case MsgType.DesyncDump:
-		{
-			// 0.20.1: the desync report's material from the player the report compares with (others' are dropped; no
-			// repairs in a 3+ player game)
-			byte kind = r.ReadByte();
-			long dtick = r.ReadInt64();
-			int len = r.ReadInt32();
-			if (len < 0 || len > 62914560)
-			{
-				break;
-			}
-			byte[] bytes = r.ReadBytes(len);
-			if (pp.Slot != _reportSlot || (kind != DumpSnap && kind != DumpDeep))
-			{
-				Log.Info($"Desync report: {pp.Label}'s {(kind == DumpSnap ? "positions" : "field dump")} of tick {dtick} not used (the report compares with {_reportWho})");
-				break;
-			}
-			OnDesyncMaterial(kind, dtick, bytes);
+			if (pp.InGame) OnDesyncDump(r, pp);
 			break;
-		}
 		case MsgType.GameLog:
 		{
 			// a player's logs: kept here and passed on to the other players
@@ -3340,6 +3340,7 @@ public sealed partial class Session
 			return;
 		}
 		Log.Info("Co-op: " + pp.Label + " " + why);
+		if (pp.InGame) _partyStats?.Drop();
 		if (pp.InGame && State == SessionState.Running && Lock is LockstepN lockstepN)
 		{
 			long t = lockstepN.Committed(pp.Slot);
@@ -3422,6 +3423,12 @@ public sealed partial class Session
 			item.FirstDesync = -1L;
 		}
 		Log.Info("Co-op: all players have loaded the start state; beginning with " + string.Join(", ", _roster.Select(Pings.NameOf)));
+		var unsupported = players.Where(p => !p.CanRepairParty).Select(p => p.Label).ToArray();
+		if (!_startIsResync || _partyStats == null) _partyStats = new PartyStability(Log.CopyPath, ModInfo.DisplayVersion);
+		_partyStats.Begin(Now, _roster.Length, _cDelay);
+		Log.Info($"Party build {ModInfo.DisplayVersion}, colony-only repair advertised by {players.Count(p => p.CanRepairLevel)}/{players.Count} clients");
+		Log.Info("Party repair: " + (!Cfg.AutoResync ? "automatic resync disabled" : !Cfg.Repair ? "disabled by host" :
+			unsupported.Length > 0 ? "unavailable for " + string.Join(", ", unsupported) : "enabled (in-memory retry offered)"));
 		BeginLockstep(_cSeed, _cNextId, _cDelay, paused: true, replay: false);
 		int[] roster = _roster;
 		PartyBroadcast(MsgType.Roster, delegate(BinaryWriter w)
@@ -3444,56 +3451,7 @@ public sealed partial class Session
 		ShowNotice($"CO-OP HOST - {roster.Length} players are in. Press Space to unpause and play (anyone can pause).", 15000);
 	}
 
-	/// <summary>Compares a player's checksum with the host's; a difference plans a full resync in 3 s (no repair with 3+ players).</summary>
-	private void PartyCompare(PartyPeer pp, long tick)
-	{
-		if (!_myHashes.TryGetValue(tick, out var value) || !pp.Hashes.TryGetValue(tick, out var value2))
-		{
-			return;
-		}
-		pp.Compared++;
-		CoopCompared = Math.Max(CoopCompared, pp.Compared);
-		if (tick % 300 == 0L)
-		{
-			foreach (long item in pp.Hashes.Keys.Where((long k) => k < tick - 600).ToList())
-			{
-				pp.Hashes.Remove(item);
-			}
-		}
-		if (value == value2 || pp.FirstDesync >= 0)
-		{
-			return;
-		}
-		pp.FirstDesync = tick;
-		if (CoopFirstDesync < 0)
-		{
-			CoopFirstDesync = tick;
-			QuietAutoDelay();
-			PartyDesyncDetected(pp, tick);
-		}
-		string text = $"DESYNC: {pp.Label}'s state first differs from the host's at tick {tick}";
-		CoopNote(text);
-		Log.Warn("Co-op: " + text);
-		if (Cfg.AutoResync)
-		{
-			if (_resyncAt <= 0.0)
-			{
-				_resyncAt = Now + 3000.0;
-			}
-			ShowNotice("CO-OP " + text + " - resyncing in 3 s", 10000);
-		}
-		else
-		{
-			ShowNotice("CO-OP " + text + ". Ctrl+Shift+R resyncs", 30000);
-		}
-	}
-
-	/// <summary>
-	/// 0.20.1: the desync report in a 3+ player game (host). Before, a 3+ player game wrote none, so a desync there left
-	/// nothing to find its cause with. The host keeps its snapshot of the desync tick and takes its field dump
-	/// <see cref="DumpLag"/> ticks later, as in a 2-player game; the first player whose checksum differed sends theirs
-	/// (DesyncDetected on their side), and the resync waits for them (<see cref="DesyncReportPending"/>).
-	/// </summary>
+	/// <summary>Keep the first diverging peer for the report. Party repair compares dumps at its hold.</summary>
 	private void PartyDesyncDetected(PartyPeer pp, long tick)
 	{
 		if (_desyncTick >= 0)
@@ -5722,6 +5680,7 @@ public sealed partial class Session
 	/// <summary>The game is closing: finishes a running replay (writing its report) or ends the game.</summary>
 	public void Shutdown(string reason)
 	{
+		if (_partyStats?.Reloading == true) _partyStats.End(Now);
 		// 0.20.0: the last of this PC's game logs go to the other players before the goodbye
 		_closing = true;
 		if (Coop && !Replaying)

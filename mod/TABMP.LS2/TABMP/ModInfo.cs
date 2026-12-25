@@ -8,6 +8,10 @@ public static class ModInfo
 	/// <summary>The mod version. Both players must run the same one (checked when they connect).</summary>
 	public const string Version = "0.20.2";
 
+	/// <summary>Fork build label. Keep Version on the wire for protocol-10 peers.</summary>
+	public const string Edition = "stability.1";
+	public const string DisplayVersion = Version + "-" + Edition;
+
 	/// <summary>The mod's name, as shown in window titles, the firewall rule and the router's port mapping.</summary>
 	public const string ProductName = "They Are Billions Unofficial Multiplayer Mod";
 

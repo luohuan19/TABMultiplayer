@@ -40,6 +40,9 @@ public static class Checksum
 
 		public ulong Hash;
 
+		/// <summary>IDs, types and position bits before globals are folded in. Local live snapshots only.</summary>
+		public ulong EntityHash;
+
 		/// <summary>The rows, in a buffer that may be longer than <see cref="Count"/> (buffers are reused).</summary>
 		public Row[] Buf;
 
@@ -380,6 +383,7 @@ public static class Checksum
 			num2 = (num2 ^ array[j].X) * 1099511628211L;
 			num2 = (num2 ^ array[j].Y) * 1099511628211L;
 		}
+		ulong entityHash = num2;
 		for (int k = 0; k < array2.Length && k < HashedGlobals; k++)
 		{
 			num2 = (num2 ^ (ulong)array2[k]) * 1099511628211L;
@@ -397,6 +401,7 @@ public static class Checksum
 		{
 			Tick = tick,
 			Hash = num2,
+			EntityHash = entityHash,
 			Buf = array,
 			Count = num,
 			Globals = array2

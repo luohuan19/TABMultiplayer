@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Start a foreground private TABMP room without modifying system services.
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+case "$(uname -m)" in
+    x86_64|amd64) exe=tabmp-relay-linux-amd64 ;;
+    aarch64|arm64) exe=tabmp-relay-linux-arm64 ;;
+    *) echo "只支持 Linux x86_64 或 ARM64。" >&2; exit 1 ;;
+esac
+if [[ ! -f "$exe" || ! -f SHA256SUMS ]]; then
+    echo "请完整解压 TABMP-relay.zip，并在解压目录运行 bash start-sync.sh。" >&2
+    exit 1
+fi
+grep -F "  $exe" SHA256SUMS | sha256sum -c -
+chmod u+x "$exe"
+
+echo "请使用各台设备的 NetBird IPv4（例如 100.80.0.10）。不需要房间密码或公网 IP。"
+detected=""
+if command -v netbird >/dev/null; then
+    detected="$(netbird status 2>/dev/null | awk '/^[[:space:]]*NetBird IP:/ {split($3,a,"/"); print a[1]; exit}' || true)"
+fi
+if [[ -n "$detected" ]]; then
+    read -r -p "云服务器的 NetBird IP [回车使用 $detected] > " server
+    if [[ -z "$server" ]]; then server="$detected"; fi
+else
+    read -r -p "云服务器的 NetBird IP > " server
+fi
+read -r -p "房主电脑的 NetBird IP > " host
+read -r -p "其余队友的 NetBird IP（用英文逗号隔开）> " players
+if [[ -z "$server" || -z "$host" || -z "$players" ]]; then
+    echo "请填齐三项，云服务器本身也需要加入 NetBird 网络。" >&2
+    exit 1
+fi
+echo "房主启动 tabmp-relay.exe，输入 $server。队友加入 $server:27077。"
+echo "开局后查看 Frame sync active。请保留当前终端，结束游戏后按 Ctrl+C 关闭。"
+exec "./$exe" server -sync -bind "$server" -host-ip "$host" -players "$players"

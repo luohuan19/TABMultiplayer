@@ -257,6 +257,9 @@ public sealed class Config
 	/// <summary>--test-desync N: the joining player's game moves a zombie after tick N (tests the desync report).</summary>
 	public int TestDesync = -1;
 
+	/// <summary>Joining test client only. Change the shared wood count once after this tick.</summary>
+	public int TestWoodTick = -1;
+
 	/// <summary>0.11.2: after a resync the game resumes by itself 3 s after both players are in.</summary>
 	public bool ResyncResume = true;
 
@@ -465,6 +468,11 @@ public sealed class Config
 		if (k == "resyncresume") { ResyncResume = v != "0"; return; }
 		if (k == "parallelcapture") { ParallelCapture = v != "0"; return; }
 		if (k == "repair") { Repair = v != "0"; return; }
+		if (k == "testwoodtick")
+		{
+			if (int.TryParse(v, out var woodTick)) TestWoodTick = woodTick;
+			return;
+		}
 		if (k == "bodyfix") { BodyFix = v != "0"; return; }
 		if (k == "skipintro") { SkipIntro = v != "0"; return; }
 		if (k == "repairneighbours") { RepairNeighbours = v != "0"; return; }
@@ -1165,6 +1173,7 @@ public sealed class Config
 		A("showbuildmarkers", ShowBuildMarkers ? 1 : 0);
 		A("showghosts", ShowGhosts ? 1 : 0);
 		A("testdesync", TestDesync);
+		A("testwoodtick", TestWoodTick);
 		A("resyncresume", ResyncResume ? 1 : 0);
 		A("parallelcapture", ParallelCapture ? 1 : 0);
 		A("repair", Repair ? 1 : 0);

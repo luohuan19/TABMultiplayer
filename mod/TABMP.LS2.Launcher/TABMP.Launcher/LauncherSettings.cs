@@ -134,7 +134,7 @@ internal sealed class LauncherSettings
 	public bool Upnp = true;
 
 	/// <summary>Check GitHub for a newer release at start.</summary>
-	public bool CheckUpdates = true;
+	public bool CheckUpdates = false;
 
 	/// <summary>Not used any more: a host always runs the multi-core simulation (kept so the file keeps its key).</summary>
 	public bool MultiCore;

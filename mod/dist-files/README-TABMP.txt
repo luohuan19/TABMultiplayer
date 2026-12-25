@@ -6,8 +6,15 @@ Games. "They Are Billions" is a trademark of Numantian Games.
 You need your own copy of They Are Billions (GOG V1.1.4 or the Steam version), and so does every other player.
 The mod contains none of the game's code or files: it uses the game installed on your PC.
 
-Start "They Are Billions Unofficial Multiplayer Mod.exe". Source code and bug reports:
-https://github.com/Tanaille/TABMultiplayer
+Start "They Are Billions Unofficial Multiplayer Mod.exe".
+Stability fork 0.20.2-stability.1   https://github.com/luohuan19/TABMultiplayer/tree/develop
+Original project                  https://github.com/Tanaille/TABMultiplayer
+
+Use the same stability build on every computer for 3 to 8 player repair. Keep repair and automatic resync
+enabled. The host records repair results and wait times in logs\<map_time>\host\TABMP.stability.txt.
+Try a copy of your save first. The NetBird relay is optional and runs separately.
+
+Original version history
 
 TABMP 0.20.2: multi-colony games no longer desync when the second player pauses, or after a reload once a colony
 has picked up supply crates. Each player now sees only their own colony's announcements (buildings finished, units

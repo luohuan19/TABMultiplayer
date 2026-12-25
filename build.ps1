@@ -21,8 +21,12 @@ function Fail($msg) { Write-Host "BUILD FAILED: $msg" -ForegroundColor Red; exit
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
 	Fail "the .NET SDK isn't installed (https://dotnet.microsoft.com/download)"
 }
-$ver = [regex]::Match((Get-Content 'mod\TABMP.LS2\TABMP\ModInfo.cs' -Raw), 'Version = "([^"]+)"').Groups[1].Value
+$info = Get-Content 'mod\TABMP.LS2\TABMP\ModInfo.cs' -Raw
+$ver = [regex]::Match($info, 'Version = "([^"]+)"').Groups[1].Value
 if (-not $ver) { Fail "couldn't read the version from ModInfo.cs" }
+$edition = [regex]::Match($info, 'Edition = "(stability\.\d+)"').Groups[1].Value
+if (-not $edition) { Fail "couldn't read the stability build number" }
+$ver = "$ver-$edition"
 Write-Host "TABMP $ver"
 
 # 1. The engine to compile against (refs\DXVision.woven.dll), made from your own game.

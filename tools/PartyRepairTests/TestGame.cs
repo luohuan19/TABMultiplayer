@@ -1,0 +1,245 @@
+// Stand-ins for the proprietary engine, session UI and network. The real locksteps, repair protocol,
+// per-entity diff, correction framing and level serializer are linked by the project.
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading.Tasks;
+using TABMP.Net;
+
+namespace TABMP.Net
+{
+	internal sealed class Peer
+	{
+		internal readonly ConcurrentQueue<byte[]> Sent = new();
+		internal bool Connected = true;
+		public void Send(MsgType type, Action<BinaryWriter> write)
+		{
+			using var bytes = new MemoryStream();
+			using var writer = new BinaryWriter(bytes);
+			write(writer);
+			if (type == MsgType.DesyncDump) Sent.Enqueue(bytes.ToArray());
+		}
+	}
+}
+
+namespace TABMP.Sim
+{
+	internal sealed class Colony { public int Wood = 100; }
+	internal sealed class World
+	{
+		public static World Active;
+		public readonly Colony Colony = new();
+		public ulong Position = 42;
+		public ulong OtherState;
+		public bool Missing, IgnorePatch;
+		public int Dumps, Applied, PathResets, SnapshotCaptures, SnapshotApplies;
+		public bool ExtraOnSnapshot;
+		public long Rebuild = -1;
+	}
+
+	internal static class Checksum
+	{
+		internal static int[,] Activity(object level) => null;
+		internal struct Row { internal ulong Id; internal uint X, Y; internal int Type; }
+		internal class Snapshot
+		{
+			internal ulong Hash, EntityHash;
+			internal Row[] Rows;
+			internal Row[] Buf => Rows;
+			internal int Count => Rows.Length;
+		}
+		internal static Snapshot Get(long tick) => Take(tick);
+		internal static Snapshot Take(long tick)
+		{
+			var w = World.Active;
+			return new Snapshot {
+				EntityHash = w.Position + (w.Missing ? 123UL : 0),
+				Hash = w.Position + ((ulong)(w.Colony.Wood - 100) << 32) + w.OtherState + (w.Missing ? 123UL : 0),
+				Rows = new[] { new Row { Id = w.Missing ? 3UL : 1UL, Type = 99, X = BitConverter.SingleToUInt32Bits(w.Position), Y = 0 } }
+			};
+		}
+	}
+	internal static class StateDump
+	{
+		internal static Dictionary<ulong,string> Take()
+		{
+			World.Active.Dumps++;
+			return new() { [World.Active.Missing ? 3UL : 1UL] = World.Active.Position.ToString(), [2] = "fixed" };
+		}
+		internal static byte[] Pack(Dictionary<ulong,string> dump) => System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(dump);
+		internal static Dictionary<ulong,string> Unpack(byte[] data) => System.Text.Json.JsonSerializer.Deserialize<Dictionary<ulong,string>>(data);
+	}
+	internal static class StateSync
+	{
+		internal static byte[] Capture()
+		{
+			World.Active.SnapshotCaptures++;
+			return BitConverter.GetBytes(World.Active.Position)
+				.Concat(BitConverter.GetBytes(World.Active.OtherState)).ToArray();
+		}
+		internal static byte[] Capture(HashSet<ulong> ids)
+		{
+			if (ids.Count == 0) return Array.Empty<byte>();
+			if (!ids.SetEquals(new ulong[] { 1 })) throw new Exception("Patch includes unchanged units");
+			return BitConverter.GetBytes(World.Active.Position);
+		}
+		internal static string Apply(byte[] data, bool complete, out int missing, out int extra)
+		{
+			if (complete)
+			{
+				if (data.Length != 16) throw new Exception("Incomplete snapshot");
+				World.Active.SnapshotApplies++;
+			}
+			World.Active.Applied++;
+			missing = 0;
+			extra = complete && World.Active.ExtraOnSnapshot ? 1 : 0;
+			if (data.Length > 0 && !World.Active.IgnorePatch) World.Active.Position = BitConverter.ToUInt64(data);
+			if (data.Length == 16 && !World.Active.IgnorePatch) World.Active.OtherState = BitConverter.ToUInt64(data, 8);
+			return "applied";
+		}
+	}
+	internal static class GridSync
+	{
+		public static byte[] Capture() => Array.Empty<byte>();
+		public static string CompareAndApply(byte[] grid, bool apply) => "same";
+	}
+	internal static class Paths { public static int ClearCache() => ++World.Active.PathResets; }
+	internal static class Driver
+	{
+		public static bool InTick => false;
+		public static long RebuildPhysicsAt { set => World.Active.Rebuild = value; }
+	}
+	internal static class SimContext
+	{
+		public static bool IsPrivate(ulong id) => false;
+		public static long NextId { get; set; }
+	}
+}
+
+namespace DXVision
+{
+	internal enum DXBodyType { Static = 1 }
+	internal class DXGame
+	{
+		public static DXGame Current => new();
+		public DXEntity GetEntityByID(ulong id) => new();
+	}
+	internal class DXPhysicBody
+	{
+		public IntPtr Handle => IntPtr.Zero;
+		public void TeleportTo(System.Drawing.PointF p) {}
+	}
+	internal class DXEntity
+	{
+		public bool Disposed => false;
+		public ulong ID => 0;
+		public DXBodyType PhysicalType => 0;
+		public DXPhysicBody Body => null;
+		public System.Drawing.PointF Position
+		{
+			get => new(TABMP.Sim.World.Active.Position, 0);
+			set => TABMP.Sim.World.Active.Position = (ulong)value.X;
+		}
+	}
+}
+
+namespace TABMP.Game
+{
+	using DXVision;
+	internal static class Engine
+	{
+		public static Task TaskLogic(DXGame game) => null;
+		public static DXEntity[] Entities(DXGame game) => Array.Empty<DXEntity>();
+	}
+	internal static class G
+	{
+		public static FieldInfo F(string key) => null;
+		public static string NeutralTypeName(Type t) => t.Name;
+		public static string NeutralFieldName(FieldInfo f) => f.Name;
+		public static string ReadableFieldName(string name, string field) => field;
+	}
+	internal static class Hud
+	{
+		public static Type ZXEntityType => typeof(DXEntity);
+		public static object LevelState() => TABMP.Sim.World.Active.Colony;
+	}
+}
+
+namespace TABMP.MP
+{
+	internal static class Ownership { public static bool On; public static int Enter(int id) => 0; public static void Restore(int id) {} }
+	internal static class Colonies
+	{
+		public static bool On => false;
+		public static int Players => 1;
+		public static object StateOf(int i) => null;
+		public static IEnumerable<(string name, object value, FieldInfo f)> PlayerValues(int i) => Array.Empty<(string, object, FieldInfo)>();
+	}
+	internal static class EndGame { public static bool Active => false; }
+	internal static class Log
+	{
+		public static void Info(string text) {}
+		public static void Warn(string text) {}
+		public static void Error(string text, Exception e) => throw new Exception(text, e);
+	}
+
+	public sealed partial class Session
+	{
+		private sealed class PartyPeer
+		{
+			public Peer P = new();
+			public int Slot;
+			public string Label => Slot.ToString();
+			public bool InGame = true, CanRepairParty = true, CanRepairLevel = true;
+			public Dictionary<long, ulong> Hashes = new();
+			public long Compared, FirstDesync = -1;
+		}
+
+		private readonly List<PartyPeer> _pp = new();
+		private IEnumerable<PartyPeer> InGame => _pp.Where(p => p.InGame && p.P.Connected);
+		private readonly Peer _peer = new();
+		private (bool Repair, bool AutoResync, bool RepairNeighbours) Cfg = (true, true, false);
+		private readonly Dictionary<long,ulong> _myHashes = new();
+		private readonly Stopwatch _resyncClock = new();
+		private const byte DumpSnap = 1, DumpDeep = 2;
+		private int _reportSlot, Resyncs;
+		private string _lastResync;
+		private bool _reportDone { get; set; }
+		private long _dumpTick, _myDeepTick, _theirDeepTick, _compareFrom, CoopFirstDesync = -1, CoopCompared;
+		private double Now = 1000, _resyncAt;
+		private string ResyncT => "";
+		private Dictionary<ulong,string> _myDeep;
+		private byte[] _theirDeep;
+		private ILockstep Lock;
+		private SessionState State = SessionState.Running;
+		private bool Party => Lock is LockstepN;
+		private bool HostMode;
+		private bool IsClient => !HostMode;
+		private bool InLevel() => true;
+		private void PartyBroadcast(MsgType type, Action<BinaryWriter> write)
+		{
+			foreach (var p in InGame) p.P.Send(type, write);
+		}
+		private void HostResync(string reason, PartyReload cause = PartyReload.Manual)
+		{
+			_partyStats?.Reload(Now, cause, reason);
+			_lastResync = reason; Resyncs++; State = SessionState.Saving; RepairReset();
+		}
+		private void PartyDesyncDetected(PartyPeer p, long tick) => _reportSlot = p.Slot;
+		private void CoopNote(string text) {}
+		private void ShowNotice(string text, int time) {}
+		private void QuietAutoDelay() {}
+		private void WriteReport(Dictionary<ulong, string> otherFields = null) {}
+		private void DesyncReset() {}
+		private void OnDesyncMaterial(byte kind, long tick, byte[] data) {}
+		private void SendCommit(long tick, List<NetCommand> commands) {}
+		private void SendDump(byte kind, long tick, byte[] data) => _peer.Send(MsgType.DesyncDump, w =>
+		{
+			w.Write(kind); w.Write(tick); w.Write(data.Length); w.Write(data);
+		});
+	}
+}

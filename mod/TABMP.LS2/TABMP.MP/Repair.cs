@@ -25,7 +25,7 @@ namespace TABMP.MP;
 /// After a repair both games rebuild the physics world at tick R and forget their recent paths, so neither carries
 /// hidden state from before the repair.
 /// The repair's two dumps also make the desync report. --no-repair turns it off (full resync, as before).
-/// Messages ride on MsgType.DesyncDump (kinds 3 to 9), so the network protocol is unchanged.
+/// The two-player messages use MsgType.DesyncDump kinds 3 to 9. PartyRepair.cs coordinates 3+ players using kind 10.
 /// </summary>
 public sealed partial class Session
 {
@@ -35,6 +35,7 @@ public sealed partial class Session
 	/// success (7) or give-up (8).
 	/// </summary>
 	private const byte RepHold = 3, RepTheirs = 4, RepData = 5, RepResult = 6, RepDone = 7, RepAbort = 8;
+	private const int MaxDumpBytes = 60 * 1024 * 1024;
 
 	/// <summary>The host gives up a repair (and resyncs) if it isn't done in this time.</summary>
 	private const double RepairTimeoutMs = 12000.0;
@@ -53,6 +54,9 @@ public sealed partial class Session
 	private Dictionary<ulong, string> _repairMine;
 
 	private byte[] _repairTheirs;
+
+	/// <summary>The same colony and grid go to every corrected player in a given hold.</summary>
+	private byte[] _repairLevel, _repairGrid;
 
 	/// <summary>Entities sent in the running repair (for the notice).</summary>
 	private int _repairCount;
@@ -114,10 +118,10 @@ public sealed partial class Session
 	{
 		why = null;
 		if (!Cfg.Repair) { why = "repair is off (--no-repair)"; return false; }
-		if (Party || !(Lock is Lockstep)) { why = "not a 2-player game"; return false; }
+		if (Party ? !(Lock is LockstepN) : !(Lock is Lockstep)) { why = "no active lockstep"; return false; }
 		if (EndGame.Active) { why = "the game has ended"; return false; }
-		// 0.12.1: 20 s (was a minute), and not for desyncs made on purpose with the test keys
-		if (Now - _lastRepairAt < 20000.0 && Now - _testNudgeAt > 3000.0) { why = "a second desync within 20 s of a repair"; return false; }
+		// Only the two-player protocol shares a cooldown. Parties count actual corrections per peer.
+		if (!Party && Now - _lastRepairAt < 20000.0 && Now - _testNudgeAt > 3000.0) { why = "a second desync within 20 s of a repair"; return false; }
 		return true;
 	}
 
@@ -129,6 +133,7 @@ public sealed partial class Session
 			Log.Info("Co-op: repair not tried: " + why);
 			return false;
 		}
+		if (Party) return StartPartyRepair((LockstepN)Lock, desyncTick);
 		Lockstep ls = (Lockstep)Lock;
 		_repairR = ls.Committed(ls.Me) + 1;
 		ls.HoldAt = _repairR;
@@ -153,16 +158,14 @@ public sealed partial class Session
 	/// <summary>Ends the repair state on this machine and releases the hold on the lockstep.</summary>
 	private void RepairReset()
 	{
-		if (_repairR >= 0)
-		{
-			// Round trips measured during the hold are not normal network delay: the automatic input delay ignores them.
-			QuietAutoDelay();
-		}
+		// Round trips measured during the hold are not normal network delay.
 		QuietAutoDelay();
 		_repairR = -1L;
 		_repairDumped = false;
 		_repairMine = null;
 		_repairTheirs = null;
+		_repairLevel = _repairGrid = null;
+		ResetPartyRepair();
 		if (Lock is Lockstep ls)
 		{
 			ls.HoldAt = long.MaxValue;
@@ -189,6 +192,11 @@ public sealed partial class Session
 	{
 		if (_repairR < 0)
 		{
+			return;
+		}
+		if (Party)
+		{
+			PartyRepairPump();
 			return;
 		}
 		if (HostMode && Now - _repairStarted > RepairTimeoutMs)
@@ -227,7 +235,33 @@ public sealed partial class Session
 		}
 	}
 
-	/// <summary>Repair messages (OnDesyncDump, kinds 3 to 8).</summary>
+	/// <summary>Report and repair messages. The party host identifies senders by connection, never by a slot in the packet.</summary>
+	private void OnDesyncDump(BinaryReader r, PartyPeer sender = null)
+	{
+		byte kind = r.ReadByte();
+		long tick = r.ReadInt64();
+		int size = r.ReadInt32();
+		if (size < 0 || size > MaxDumpBytes || size != r.BaseStream.Length - r.BaseStream.Position) return;
+		if (kind == DumpSnap || kind == DumpDeep)
+		{
+			if (HostMode && (sender == null || sender.Slot == _reportSlot))
+				OnDesyncMaterial(kind, tick, r.ReadBytes(size));
+		}
+		else if (!Party)
+		{
+			OnRepairMsg(kind, tick, r.ReadBytes(size));
+		}
+		else if (kind == PartyRepairKind && size >= 5)
+		{
+			OnPartyRepair(sender, tick, r.ReadInt32(), r.ReadByte(), r.ReadBytes(size - 5));
+		}
+		else if (kind == RepTestKey && sender?.InGame == true)
+		{
+			_testNudgeAt = Now;
+		}
+	}
+
+	/// <summary>Two-player repair messages (OnDesyncDump, kinds 3 to 9).</summary>
 	private void OnRepairMsg(byte kind, long tick, byte[] b)
 	{
 		switch (kind)
@@ -323,36 +357,41 @@ public sealed partial class Session
 		{
 			return;
 		}
-		Dictionary<ulong, string> theirs;
 		try
 		{
-			theirs = StateDump.Unpack(_repairTheirs);
+			SendDump(RepData, _repairR - 1, BuildCorrections(_repairTheirs, true, out _repairCount));
 		}
 		catch (Exception e)
 		{
-			Log.Error("Repair: the other player's dump couldn't be read", e);
-			RepairFail("the other player's dump couldn't be read");
-			return;
+			Log.Error("Repair: building corrections failed", e);
+			RepairFail(e.Message);
 		}
-		// the desync report, from the repair's dumps
-		try
+	}
+
+	/// <summary>Compare one peer to the held host. Only the first diverging peer supplies the desync report.</summary>
+	private byte[] BuildCorrections(byte[] packed, bool report, out int count)
+	{
+		var theirs = StateDump.Unpack(packed);
+		if (report)
 		{
-			_myDeep = _repairMine;
-			_theirDeep = _repairTheirs;
-			_myDeepTick = _theirDeepTick = _repairR - 1;
-			WriteReport();
-		}
-		catch (Exception e2)
-		{
-			Log.Warn("Repair: the desync report failed: " + e2.Message);
+			try
+			{
+				_myDeep = _repairMine;
+				_theirDeep = packed;
+				_myDeepTick = _theirDeepTick = _repairR - 1;
+				WriteReport(theirs);
+			}
+			catch (Exception e)
+			{
+				Log.Warn("Repair: the desync report failed: " + e.Message);
+			}
 		}
 		var onlyMine = _repairMine.Keys.Where(k => !theirs.ContainsKey(k)).ToList();
 		var onlyTheirs = theirs.Keys.Where(k => !_repairMine.ContainsKey(k)).ToList();
 		if (onlyMine.Count > 0 || onlyTheirs.Count > 0)
 		{
 			Log.Info($"Repair: {onlyMine.Count} entities exist only here, {onlyTheirs.Count} only on the other PC (first: {string.Join(", ", onlyMine.Concat(onlyTheirs).Take(5).Select(i => i.ToString("X")))})");
-			RepairFail("units exist on one PC only (the repair can't create or remove units)");
-			return;
+			throw new InvalidDataException("units exist on one PC only (the repair can't create or remove units)");
 		}
 		List<ulong> ids = _repairMine.Where(kv => theirs[kv.Key] != kv.Value && SimOnly(theirs[kv.Key]) != SimOnly(kv.Value)).Select(kv => kv.Key).ToList();
 		int visualOnly = _repairMine.Count(kv => theirs[kv.Key] != kv.Value) - ids.Count;
@@ -362,21 +401,16 @@ public sealed partial class Session
 		}
 		int neighbours = Cfg.RepairNeighbours ? AddNeighbours(ids) : 0;
 		var sw = System.Diagnostics.Stopwatch.StartNew();
-		byte[] state, level, grid;
-		try
-		{
-			state = StateSync.Capture(new HashSet<ulong>(ids));
-			level = LevelBytes();
-			grid = GridSync.Capture();
-		}
-		catch (Exception e3)
-		{
-			Log.Error("Repair: capture failed", e3);
-			RepairFail("capturing the repair failed");
-			return;
-		}
-		_repairCount = ids.Count;
+		byte[] state = StateSync.Capture(new HashSet<ulong>(ids));
+		byte[] level = _repairLevel ??= LevelBytes();
+		byte[] grid = _repairGrid ??= GridSync.Capture();
+		count = ids.Count;
 		Log.Info($"Repair: {ids.Count - neighbours} entities differ, {neighbours} units next to them sent too ({string.Join(", ", ids.Take(8).Select(i => i.ToString("X")))}{(ids.Count > 8 ? ", ..." : "")}); sending their state ({state.Length / 1024} KB), the level state and the grid (captured in {sw.ElapsedMilliseconds} ms)" + ResyncT);
+		return PackCorrections(state, level, grid);
+	}
+
+	private static byte[] PackCorrections(byte[] state, byte[] level, byte[] grid)
+	{
 		using (var ms = new MemoryStream())
 		{
 			using (var w = new BinaryWriter(ms))
@@ -385,7 +419,7 @@ public sealed partial class Session
 				w.Write(level.Length); w.Write(level);
 				w.Write(grid.Length); w.Write(grid);
 			}
-			SendDump(RepData, _repairR - 1, ms.ToArray());
+			return ms.ToArray();
 		}
 	}
 
@@ -397,19 +431,7 @@ public sealed partial class Session
 		ulong hash = 0;
 		try
 		{
-			byte[] state, level, grid;
-			using (var r = new BinaryReader(new MemoryStream(b)))
-			{
-				state = r.ReadBytes(r.ReadInt32());
-				level = r.ReadBytes(r.ReadInt32());
-				grid = r.ReadBytes(r.ReadInt32());
-			}
-			string s1 = StateSync.Apply(state, complete: false, out int missing, out int _);
-			string s2 = ApplyLevel(level);
-			string s3 = GridSync.CompareAndApply(grid, apply: true);
-			hash = Checksum.Take(_repairR - 1).Hash;
-			summary = $"units: {s1}; level: {s2}; grid: {s3}";
-			if (missing > 0) summary = $"{missing} units missing here; " + summary;
+			hash = ApplyCorrections(b, out summary);
 		}
 		catch (Exception e)
 		{
@@ -423,6 +445,29 @@ public sealed partial class Session
 		BitConverter.GetBytes(hash).CopyTo(payload, 0);
 		text.CopyTo(payload, 8);
 		SendDump(RepResult, _repairR - 1, payload);
+	}
+
+	private ulong ApplyCorrections(byte[] b, out string summary, bool complete = false)
+	{
+		using var r = new BinaryReader(new MemoryStream(b));
+		byte[] ReadPart()
+		{
+			int len = r.ReadInt32();
+			if (len < 0 || len > r.BaseStream.Length - r.BaseStream.Position)
+				throw new InvalidDataException("Invalid repair data length");
+			return r.ReadBytes(len);
+		}
+		byte[] state = ReadPart(), level = ReadPart(), grid = ReadPart();
+		if (r.BaseStream.Position != r.BaseStream.Length)
+			throw new InvalidDataException("Unexpected trailing repair data");
+		string s1 = StateSync.Apply(state, complete, out int missing, out int extra);
+		if (Party && missing > 0) throw new InvalidDataException($"{missing} units missing here");
+		if (complete && extra > 0) throw new InvalidDataException($"{extra} units only here");
+		string s2 = ApplyLevel(level);
+		string s3 = GridSync.CompareAndApply(grid, apply: true);
+		summary = $"units: {s1}; level: {s2}; grid: {s3}";
+		if (missing > 0) summary = $"{missing} units missing here; " + summary;
+		return Checksum.Take(_repairR - 1).Hash;
 	}
 
 	/// <summary>
@@ -564,12 +609,12 @@ public sealed partial class Session
 	}
 
 	/// <summary>The colony's numbers (every primitive field of the level state), its noise grid and the next id.</summary>
-	private static byte[] LevelBytes()
+	private static byte[] LevelBytes(bool includeActivity = true)
 	{
 		int savedActing = Ownership.Enter(0);
 		try
 		{
-			return LevelBytes0();
+			return LevelBytes0(includeActivity);
 		}
 		finally
 		{
@@ -577,7 +622,7 @@ public sealed partial class Session
 		}
 	}
 
-	private static byte[] LevelBytes0()
+	private static byte[] LevelBytes0(bool includeActivity)
 	{
 		object ls = Hud.LevelState();
 		using var ms = new MemoryStream();
@@ -594,7 +639,7 @@ public sealed partial class Session
 				w.Write(f.FieldType == typeof(float) ? BitConverter.ToInt32(BitConverter.GetBytes((float)v), 0)
 					: f.FieldType == typeof(double) ? BitConverter.DoubleToInt64Bits((double)v) : 0L);
 			}
-			int[,] act = Checksum.Activity(ls);
+			int[,] act = includeActivity ? Checksum.Activity(ls) : null;
 			if (act == null)
 			{
 				w.Write(-1);
