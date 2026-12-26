@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -14,8 +15,31 @@ using static TABMP.MP.AuthorityWire;
 
 static partial class Program
 {
+    static void ConnectionDiagnostics()
+    {
+        const string details = @"private-host:8212 C:\private-path\seat-1.zip private-ticket";
+        Exception Diagnose(Exception failure)
+        {
+            var result = RoomProbe.ConnectionError("公网直连", "TLS 握手", 1234, failure);
+            Require(result.Message.Contains("公网直连") && result.Message.Contains("TLS 握手") &&
+                    result.Message.Contains("1234 ms") && !result.Message.Contains("private-"));
+            return result;
+        }
+
+        var reset = new SocketException((int)SocketError.ConnectionReset);
+        var error = Diagnose(new IOException(details, new IOException(details, reset)));
+        Require(error is IOException && error.Message.Contains("ConnectionReset") &&
+                error.Message.Contains(reset.ErrorCode.ToString()));
+        var native = new System.ComponentModel.Win32Exception(unchecked((int)0x80090326), details);
+        var tls = Diagnose(new AuthenticationException(details, native));
+        Require(tls.Message.Contains("TLS 验证失败") && tls.Message.Contains("0x80090326"));
+        var timeout = Diagnose(new TimeoutException(details));
+        Require(timeout is TimeoutException && timeout.Message.Contains("超时"));
+    }
+
     static void PublicRoomChecks()
     {
+        ConnectionDiagnostics();
         // All TLS sockets in these checks are local pairs. The public literal
         // exercises parsing only, and is never a connection destination.
         const string host = "8.8.8.8";
@@ -49,8 +73,13 @@ static partial class Program
         Reject(() => RoomProbe.Check(IPAddress.Loopback, 8212, Guid.NewGuid(), 1, 1, 240, Guid.NewGuid(), 100, gateway));
         Pair((server, client) =>
         {
-            try { gateway.Protect(client.GetStream(), 100); }
-            catch (TimeoutException) { return; }
+            var stages = new List<string>();
+            try { gateway.Protect(client.GetStream(), 100, stages.Add); }
+            catch (TimeoutException)
+            {
+                Require(stages.Count == 1 && stages[0] == "TLS 握手");
+                return;
+            }
             throw new Exception("TLS handshake had no deadline");
         });
 
@@ -88,7 +117,9 @@ static partial class Program
                     var ack = new BinaryReader(engine.GetStream());
                     Require(ack.ReadByte() == 2 && ack.ReadInt64() == 0 && ack.ReadUInt64() == 42);
                 });
-                using var stream = gateway.Protect(client.GetStream(), 5000);
+                var stages = new List<string>();
+                using var stream = gateway.Protect(client.GetStream(), 5000, stages.Add);
+                Require(stages.Count == 2 && stages[0] == "TLS 握手" && stages[1] == "发送公网通行凭证");
                 if (join)
                 {
                     JoinSeat(stream, ticket, 42, world, 240, 1, 1);

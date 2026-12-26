@@ -82,17 +82,19 @@ namespace TABMP.MP
             }
         }
 
-        internal SslStream Protect(NetworkStream stream, int timeoutMs)
+        internal SslStream Protect(NetworkStream stream, int timeoutMs, Action<string> stage = null)
         {
             var watch = Stopwatch.StartNew();
             var tls = new SslStream(stream, false, Pinned);
             try
             {
+                stage?.Invoke("TLS 握手");
                 var handshake = tls.BeginAuthenticateAsClient("tabmp-room", null, SslProtocols.Tls12, false, null, null);
                 using (var wait = handshake.AsyncWaitHandle)
                     if (!wait.WaitOne(RoomProbe.Remaining(watch, timeoutMs)))
                         throw new TimeoutException("公网房间 TLS 握手超时。");
                 tls.EndAuthenticateAsClient(handshake);
+                stage?.Invoke("发送公网通行凭证");
                 tls.WriteTimeout = RoomProbe.Remaining(watch, timeoutMs);
                 tls.Write(pass, 0, pass.Length);
                 return tls;
@@ -163,7 +165,8 @@ namespace TABMP.MP
             return (int)left;
         }
 
-        internal static Stream Connect(TcpClient socket, IPAddress address, int port, int timeoutMs, PublicRoom gateway)
+        internal static Stream Connect(TcpClient socket, IPAddress address, int port, int timeoutMs, PublicRoom gateway,
+                                       Action<string> stage = null)
         {
             if (timeoutMs <= 0 || port < 1 || port > 65535 ||
                 (gateway == null ? !Allowed(address) : !gateway.Address.Equals(address) || gateway.Port != port))
@@ -177,35 +180,53 @@ namespace TABMP.MP
             socket.NoDelay = true;
             var stream = socket.GetStream();
             if (gateway == null) return stream;
-            return gateway.Protect(stream, Remaining(watch, timeoutMs));
+            return gateway.Protect(stream, Remaining(watch, timeoutMs), stage);
+        }
+
+        // Only emit fixed stage labels and numeric codes. Socket and TLS
+        // messages may contain the endpoint, machine name or local paths.
+        internal static Exception ConnectionError(string route, string stage, long ms, Exception error)
+        {
+            string code = error.GetType().Name;
+            for (var inner = error; inner != null; inner = inner.InnerException)
+            {
+                if (inner is SocketException socket)
+                {
+                    code = socket.SocketErrorCode + " " + socket.ErrorCode;
+                    break;
+                }
+                if (inner is System.ComponentModel.Win32Exception native)
+                    code = "Windows 0x" + native.NativeErrorCode.ToString("X8", CultureInfo.InvariantCulture);
+            }
+            string reason = error is AuthenticationException ? "TLS 验证失败，请核对系统时间及本局席位包" :
+                            error is TimeoutException ? "房间验证超时" :
+                            error is EndOfStreamException ? "连接提前关闭" : "房间验证中断";
+            string message = $"{reason}（{route}，{stage}，{ms} ms，{code}）。";
+            if (error is TimeoutException) return new TimeoutException(message, error);
+            return new IOException(message, error);
         }
 
         internal static void Check(IPAddress address, int port, Guid token, int slot, int players,
                                    int ticks, Guid module, int timeoutMs, PublicRoom gateway = null)
         {
             var watch = Stopwatch.StartNew();
+            string route = gateway != null ? "公网直连" : IPAddress.Loopback.Equals(address) ? "本机隧道" : "NetBird";
+            string stage = "TCP 连接";
+            Action<string> at = label => stage = label;
             using (var socket = new TcpClient(AddressFamily.InterNetwork))
             {
                 try
                 {
-                    using (var stream = Connect(socket, address, port, timeoutMs, gateway))
-                        Authenticate(stream, token, slot, players, ticks, module, 0, null, Remaining(watch, timeoutMs));
+                    using (var stream = Connect(socket, address, port, timeoutMs, gateway, at))
+                    {
+                        Authenticate(stream, token, slot, players, ticks, module, 0, null, Remaining(watch, timeoutMs), at);
+                        stage = "预检结束";
+                    }
                 }
-                catch (AuthenticationException ex)
+                catch (Exception ex) when (ex is AuthenticationException || ex is SocketException ||
+                                            ex is IOException || ex is TimeoutException)
                 {
-                    throw new IOException("公网房间 TLS 验证失败，请检查系统时间并核对本局席位包。", ex);
-                }
-                catch (SocketException ex)
-                {
-                    throw new IOException("无法连接房间，请检查地址、隧道或房间是否已关闭。", ex);
-                }
-                catch (EndOfStreamException ex)
-                {
-                    throw new IOException("房间已关闭、席位无效或服务端版本过旧，请向房主确认。", ex);
-                }
-                catch (IOException ex)
-                {
-                    throw new IOException("房间验证中断或超时，请检查连接和房间版本。", ex);
+                    throw ConnectionError(route, stage, watch.ElapsedMilliseconds, ex);
                 }
             }
         }
@@ -225,7 +246,8 @@ namespace TABMP.MP
         }
 
         internal static void Authenticate(Stream stream, Guid token, int slot, int players, long ticks,
-                                          Guid module, ulong seed, byte[] world, int timeoutMs)
+                                          Guid module, ulong seed, byte[] world, int timeoutMs,
+                                          Action<string> stage = null)
         {
             if (token == Guid.Empty || module == Guid.Empty || players < 1 || players > 6 ||
                 slot < 1 || slot > players || ticks < 240 || ticks > 100000 || (world != null && world.Length != 32))
@@ -243,16 +265,22 @@ namespace TABMP.MP
                 writer.Write(Nonce());
                 hello = bytes.ToArray();
             }
+            stage?.Invoke("发送房间预检");
             stream.WriteTimeout = Remaining(watch, timeoutMs);
             stream.Write(hello, 0, hello.Length);
+            stage?.Invoke("等候房间应答");
             byte[] nonce = Read(stream, NonceSize, watch, timeoutMs);
+            stage?.Invoke("接收房间签名");
             byte[] server = Read(stream, MacSize, watch, timeoutMs);
             if (!Matches(server, Mac(token, Step.Challenge, hello, nonce, seed, world)))
                 throw new InvalidDataException("房间验证失败，请核对服务地址、席位包和版本。");
             byte[] proof = Mac(token, Step.Client, hello, nonce, seed, world);
+            stage?.Invoke("发送席位验证");
             stream.WriteTimeout = Remaining(watch, timeoutMs);
             stream.Write(proof, 0, proof.Length);
+            stage?.Invoke("等候席位结果");
             var result = (Status)BitConverter.ToInt32(Read(stream, 4, watch, timeoutMs), 0);
+            stage?.Invoke("接收席位确认");
             byte[] confirmation = Read(stream, MacSize, watch, timeoutMs);
             if (!Matches(confirmation, Mac(token, Step.Result, hello, nonce, seed, world, result)))
                 throw new InvalidDataException("无法验证房间确认消息。");

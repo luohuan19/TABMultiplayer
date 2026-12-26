@@ -43,7 +43,7 @@ internal static class JoinRoom
         public bool Tunnel => !Public && Ssh != null && IPAddress.IsLoopback(Address);
         public int Slot = 1;
         public int? Fps;
-        public bool Headless, TestOrders, Compact, Classic;
+        public bool Headless, TestOrders, Compact, Classic, CheckOnly;
 
         public void Validate()
         {
@@ -193,17 +193,40 @@ internal static class JoinRoom
         return game.TrimEnd('\\', '/') + "\\.";
     }
 
+    // .NET Framework rejects loading the same assembly from a second byte
+    // array in the reflection-only context. Keep only the first inspection,
+    // and never use its MVID to preflight a different image on a retry.
+    static readonly object InspectionLock = new object();
+    static byte[] inspectedImage;
+    static Guid inspectedModule;
+
+    static Guid ModVersion(byte[] image)
+    {
+        lock (InspectionLock)
+        {
+            if (inspectedImage == null)
+            {
+                var assembly = Assembly.ReflectionOnlyLoad(image);
+                inspectedImage = image;
+                if (assembly.GetType("TABMP.MP.SeatTicket") != null)
+                    inspectedModule = assembly.ManifestModule.ModuleVersionId;
+            }
+            else if (!inspectedImage.SequenceEqual(image))
+                throw new InvalidDataException("实验包已更换，请关闭并重新打开加入程序。");
+            if (inspectedModule == Guid.Empty)
+                throw new InvalidDataException("请使用独立实验包内的程序，不能与普通 Mod 混用。");
+            return inspectedModule;
+        }
+    }
+
     static int Run(Request request, Action<string> progress, Action<string> report)
     {
         request.Validate();
-        progress("正在检查游戏和实验包版本…");
-        string game = GameFolder(request.Game);
+        progress(request.CheckOnly ? "正在检查实验包版本…" : "正在检查游戏和实验包版本…");
+        string game = request.CheckOnly ? null : GameFolder(request.Game);
         // Check the exact module that the game will load. Never load its dependencies into the GUI.
         byte[] modBytes = File.ReadAllBytes(Path.Combine(Source, Mod));
-        var assembly = Assembly.ReflectionOnlyLoad(modBytes);
-        if (assembly.GetType("TABMP.MP.SeatTicket") == null)
-            throw new InvalidDataException("请使用独立实验包内的程序，不能与普通 Mod 混用。");
-        Guid module = assembly.ManifestModule.ModuleVersionId;
+        Guid module = ModVersion(modBytes);
         string zip = request.Zip;
         bool download = string.IsNullOrEmpty(zip);
         if (download) progress("正在通过 SSH 获取本次房间的席位 " + request.Slot + "…");
@@ -240,6 +263,11 @@ internal static class JoinRoom
                     string reason = tunnel?.Failure();
                     if (reason != null) throw new IOException(reason, error);
                     throw;
+                }
+                if (request.CheckOnly)
+                {
+                    progress("连接检查通过，席位 " + seat.Slot + " 可用。本次检查未占用席位。");
+                    return 0;
                 }
                 progress("预检通过，正在载入席位 " + seat.Slot + " / " + seat.Players + "。请等待游戏窗口。");
                 return Launch(request, game, archive, seat, modBytes, port, progress, report);
@@ -408,7 +436,7 @@ internal static class JoinRoom
         // Keep automated runs free of GUI initialisation, including under Wine without DISPLAY.
         try
         {
-            const string usage = "JoinRoom.exe --game-dir <GOG> (--seat <ZIP> [--ssh <alias> | --netbird <IP> | --public] | " +
+            const string usage = "JoinRoom.exe (--game-dir <GOG> | --check-only) (--seat <ZIP> [--ssh <alias> | --netbird <IP> | --public] | " +
                                  "--ssh <alias> [--slot <1..6>] [--netbird <IP> | --public]) [--port <1..65535>] [--compact] " +
                                  "[[--classic] [--fps <0|60|90|120>] | --headless [--test-orders]]";
             var options = new Dictionary<string, string>();
@@ -416,7 +444,8 @@ internal static class JoinRoom
             {
                 string key = args[i];
                 if (options.ContainsKey(key)) throw new ArgumentException(usage);
-                if (key == "--headless" || key == "--test-orders" || key == "--compact" || key == "--classic" || key == "--public") options.Add(key, "");
+                if (key == "--headless" || key == "--test-orders" || key == "--compact" || key == "--classic" ||
+                    key == "--public" || key == "--check-only") options.Add(key, "");
                 else if ((key == "--game-dir" || key == "--seat" || key == "--port" || key == "--ssh" ||
                           key == "--netbird" || key == "--slot" || key == "--fps") && ++i < args.Length && args[i].Length > 0)
                     options.Add(key, args[i]);
@@ -425,13 +454,15 @@ internal static class JoinRoom
             bool ssh = options.ContainsKey("--ssh"), direct = options.ContainsKey("--netbird");
             bool overInternet = options.ContainsKey("--public");
             bool file = options.ContainsKey("--seat");
-            if (!options.ContainsKey("--game-dir") || (!file && !ssh) ||
+            bool check = options.ContainsKey("--check-only");
+            if (check == options.ContainsKey("--game-dir") || (!file && !ssh) ||
+                (check && options.Keys.Any(k => k == "--classic" || k == "--compact" || k == "--headless" || k == "--fps")) ||
                 (overInternet && (direct || options.ContainsKey("--port") || (file && ssh))) ||
                 (options.ContainsKey("--slot") && file) || (ssh && (direct ? file : options.ContainsKey("--port"))) ||
                 (options.ContainsKey("--test-orders") && !options.ContainsKey("--headless")))
                 throw new ArgumentException(usage);
             var request = new Request {
-                Game = options["--game-dir"], Zip = file ? options["--seat"] : null,
+                Game = check ? null : options["--game-dir"], CheckOnly = check, Zip = file ? options["--seat"] : null,
                 Ssh = ssh ? RoomTunnel.Alias(options["--ssh"]) : null,
                 Public = overInternet,
                 Address = direct ? NetBird(options["--netbird"]) : IPAddress.Loopback,
@@ -466,6 +497,7 @@ internal static class JoinRoom
         readonly TextBox results = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, Visible = false };
         readonly Label hint = Paragraph(), status = Paragraph(), seatInfo = Paragraph();
         readonly Button join = new Button { Text = "加入测试", AutoSize = true, Padding = new Padding(14, 3, 14, 3) };
+        readonly Button check = new Button { Text = "只检查连接", AutoSize = true, Padding = new Padding(8, 3, 8, 3) };
         readonly TableLayoutPanel fields = new TableLayoutPanel { Dock = DockStyle.Top, ColumnCount = 3, AutoSize = true };
         readonly Label aliasLabel, portLabel, addressLabel;
         Seat preview;
@@ -515,13 +547,17 @@ internal static class JoinRoom
             Wide(seatInfo);
             Wide(status);
             Wide(results);
-            Wide(join);
+            var actions = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+            actions.Controls.Add(join);
+            actions.Controls.Add(check);
+            Wide(actions);
             seatInfo.ForeColor = Color.FromArgb(32, 90, 126);
             clear.Click += delegate { zip.Clear(); preview = null; RefreshControls(); };
             foreach (var box in new[] { game, port, alias, address }) box.TextChanged += delegate { RefreshControls(); };
             route.SelectedIndexChanged += delegate { RefreshControls(); };
             slot.ValueChanged += delegate { RefreshControls(); };
             join.Click += Join;
+            check.Click += Join;
             AcceptButton = join;
             FormClosing += delegate(object sender, FormClosingEventArgs e) {
                 if (!fields.Enabled && e.CloseReason == CloseReason.UserClosing)
@@ -616,7 +652,7 @@ internal static class JoinRoom
                 "已选席位 " + preview.Slot + " / " + preview.Players + "，共 " + preview.Ticks + " 帧。";
             status.Text = "";
             results.Visible = false;
-            join.Enabled = false;
+            join.Enabled = check.Enabled = false;
             join.Text = "加入测试";
             try
             {
@@ -626,7 +662,8 @@ internal static class JoinRoom
                 if (Manual)
                     command.Text = "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:" + Number(LocalPort(request.Port, preview))
                         + ":127.0.0.1:" + Number(preview.Port) + " " + RoomTunnel.Alias(alias.Text.Trim());
-                if (request.Game.Length == 0) status.Text = "请选择包含 TheyAreBillions.exe 的 GOG 游戏目录。";
+                check.Enabled = true;
+                if (request.Game.Length == 0) status.Text = "可先检查连接。加入游戏前请选择包含 TheyAreBillions.exe 的 GOG 游戏目录。";
                 else
                 {
                     status.Text = "加入前会先检查房间和席位，预检不会占用席位。";
@@ -641,15 +678,17 @@ internal static class JoinRoom
             string root = null;
             fields.Enabled = false;
             results.Visible = false;
-            join.Text = "重试";
+            bool checkOnly = sender == check;
+            if (!checkOnly) join.Text = "重试";
             try
             {
                 var request = Selection();
+                request.CheckOnly = checkOnly;
                 Action<string> progress = text => Invoke((Action)(() => status.Text = text));
                 int result = await Task.Run(() => Run(request, progress, path => root = path));
                 if (result == 0) join.Text = "加入测试";
             }
-            catch (Exception error) { status.Text = "未能加入。 " + error.Message; }
+            catch (Exception error) { status.Text = (checkOnly ? "检查失败。 " : "未能加入。 ") + error.Message; }
             finally
             {
                 fields.Enabled = true;

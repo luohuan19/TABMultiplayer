@@ -55,6 +55,48 @@ static partial class Program
             return client;
         }
 
+        // Close the server's send side at each read boundary. Exercise the
+        // actual preflight wrapper, including which stage survives a short read.
+        void Interrupt(string stage, Action<TcpClient> respond)
+        {
+            var probe = Task.Run(() =>
+            {
+                try { Check(tickets[0], 1, module); }
+                catch (IOException ex) when (ex.InnerException is EndOfStreamException)
+                {
+                    Require(ex.Message.Contains("本机隧道") && ex.Message.Contains(stage) &&
+                            ex.Message.Contains("连接提前关闭") && !ex.Message.Contains("127.0.0.1") &&
+                            !ex.Message.Contains(tickets[0].ToString()));
+                    return;
+                }
+                throw new Exception("Accepted an incomplete preflight");
+            });
+            Require(SpinWait.SpinUntil(listener.Pending, 3000));
+            using var host = listener.AcceptTcpClient();
+            Configure(host);
+            respond(host);
+            host.Client.Shutdown(SocketShutdown.Send);
+            Require(probe.Wait(3000));
+        }
+        void ReadHello(TcpClient host) => host.GetStream().ReadExactly(new byte[RoomProbe.HelloSize]);
+        void ReadProof(TcpClient host)
+        {
+            new Greeting(host, 0).Challenge(tickets, 111, world);
+            host.GetStream().ReadExactly(new byte[RoomProbe.MacSize]);
+        }
+        Interrupt("等候房间应答", ReadHello);
+        Interrupt("接收房间签名", host =>
+        {
+            ReadHello(host);
+            host.GetStream().Write(RoomProbe.Nonce());
+        });
+        Interrupt("等候席位结果", ReadProof);
+        Interrupt("接收席位确认", host =>
+        {
+            ReadProof(host);
+            host.GetStream().Write(BitConverter.GetBytes((int)RoomProbe.Status.Ready));
+        });
+
         // Inspect a real launcher greeting before answering. No ticket bytes
         // go to a server that hasn't shown it can authenticate the greeting.
         var wrongServer = Task.Run(() => Reject(() => Check(tickets[0], 1, module)));
