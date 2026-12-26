@@ -14,6 +14,8 @@ internal static class AuthorityBenchmark
 {
     internal static bool Baseline { get; private set; }
     internal static bool Paced { get; private set; }
+    internal static bool Cold { get; private set; }
+    internal static bool Smooth { get; private set; }
     internal static int Workers { get; private set; }
     internal static long Sorted, Skipped;
 
@@ -30,6 +32,10 @@ internal static class AuthorityBenchmark
         Workers = Option("WORKERS", 4);
         Baseline = Option("BASELINE", 1) == 1;
         Paced = benchmark && Option("PACED", 1) == 1;
+        Cold = benchmark && Option("COLD", 1) == 1;
+        Smooth = Option("SMOOTH", 1) == 1;
+        if (Smooth && (Baseline || (benchmark && !Paced)))
+            throw new InvalidDataException("Smoothing requires a paced optimized server");
         // --parallel can change the update order. Only change the number of
         // workers available to maps that already use the tiled algorithm.
         if (Workers > 0) cfg.Parallel = Workers;
@@ -67,17 +73,21 @@ public sealed partial class Session
         int baseline = AuthorityBenchmark.Baseline ? 1 : 0;
         int paced = AuthorityBenchmark.Paced ? 1 : 0;
         AuthorityBenchmark.Sorted = AuthorityBenchmark.Skipped = 0;
+        OrderTrace.Start();
         Log.Info($"BENCH START workers={workers} baseline={baseline} paced={paced}");
         double due = 0;
+        var pacing = AuthorityBenchmark.Smooth ? new AuthorityPacing() : null;
         var clock = Stopwatch.StartNew();
         for (int i = 0; i < limit; i++)
         {
-            if (paced != 0) PaceAuthority(clock, ref due);
+            bool physics = pacing != null && Driver.AuthorityPhysicsDue(i);
+            if (paced != 0) PaceAuthority(clock, ref due, pacing, i, physics);
             long start = clock.ElapsedTicks;
             var orders = _refCmds.TryGetValue(i, out var phases) ? phases[0] : empty;
             ulong hash = AuthorityStep(game, i, orders);
             AuthorityWire.Complete(i, hash, orders);
             long end = clock.ElapsedTicks;
+            pacing?.Observe(i, physics, orders.Count != 0, (end - start) * 1000.0 / Stopwatch.Frequency);
             elapsed[i] = end * 1000000 / Stopwatch.Frequency;
             work[i] = elapsed[i] - start * 1000000 / Stopwatch.Frequency;
             if (!_refHashes.TryGetValue(i, out var expected) || expected.Hash != hash)
@@ -87,6 +97,7 @@ public sealed partial class Session
             if (i == 0 && paced != 0) due = clock.Elapsed.TotalMilliseconds + 1000.0 / 30;
         }
         clock.Stop();
+        if (pacing != null) Log.Info(pacing.Report);
         ReportElapsed(clock, limit);
         Log.Info($"BENCH END tileWorkers={TilePhase.Threads} sorted={AuthorityBenchmark.Sorted} skipped={AuthorityBenchmark.Skipped}");
         NullPlatform.Report();
@@ -98,6 +109,7 @@ public sealed partial class Session
             file.WriteLine("tick,work_us,elapsed_us");
             for (int i = 0; i < limit; i++) file.WriteLine($"{i},{work[i]},{elapsed[i]}");
         }
+        OrderTrace.Write(_runDir);
         FinishReplay("single-engine authority benchmark");
     }
 }

@@ -118,8 +118,34 @@ static class Program
         }
     }
 
+    static void Pacing()
+    {
+        var pacing = new AuthorityPacing();
+        for (int i = 0; i < 10; i++)
+        {
+            pacing.Observe(i, false, false, 1);
+            pacing.Observe(i + 10, true, true, 55);
+            pacing.Observe(i + 10, true, false, 100);
+        }
+        Require(pacing.WakeAt(30, true, 100, 80) == 100);
+        for (int i = 0; i < 8; i++)
+        {
+            pacing.Observe(i + 10, false, false, 24);
+            pacing.Observe(i + 18, true, false, 36);
+        }
+        Require(pacing.WakeAt(29, true, 100, 80) == 100);
+        Require(pacing.WakeAt(30, false, 100, 80) == 100);
+        Require(pacing.WakeAt(30, true, 100, 105) == 100);
+        Require(pacing.WakeAt(30, true, 100, 98) == 98);
+        Require(pacing.WakeAt(33, true, 200, 150) == 192);
+        Require(pacing.Report == "PACE SMOOTH advanced=2 maxLeadUs=8000");
+        for (int i = 0; i < 32; i++) pacing.Observe(i + 34, true, false, 20);
+        Require(pacing.WakeAt(68, true, 300, 250) == 300);
+    }
+
     static void Main()
     {
+        Pacing();
         EntityTests.Run();
         var cmd = new NetCommand { Player = 1, Kind = 2, IssueTime = 1, Seq = 1, Data = new byte[69] };
         var orders = new List<NetCommand> { cmd };
@@ -175,6 +201,6 @@ static class Program
         });
 
         SixSeats();
-        Console.WriteLine("PASS  entity checks, authority protocol, malformed input, duplicate and six-seat backlog checks");
+        Console.WriteLine("PASS  pacing, entity checks, authority protocol, malformed input, duplicate and six-seat backlog checks");
     }
 }

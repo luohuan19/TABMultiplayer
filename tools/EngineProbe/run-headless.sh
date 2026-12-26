@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 if [[ ( $# != 3 && $# != 4 ) || ! $3 =~ ^[1-9][0-9]{0,5}$ ]] || (( 10#$3 > 100000 )); then
-    echo "Usage: $0 GAME_DIRECTORY RECORDING_COPY TICKS [--fast|--record|--capture|--resume|--recover|--authority|--benchmark|--warm-projectile] (1..100000)" >&2
+    echo "Usage: $0 GAME_DIRECTORY RECORDING_COPY TICKS [--fast|--record|--capture|--resume|--recover|--authority|--benchmark|--extend|--sample|--warm-projectile] (1..100000)" >&2
     exit 2
 fi
 
@@ -14,7 +14,7 @@ ticks=$3
 start=0
 case ${4:-} in
     '') export TABMP_ENGINE_PROBE=headless ;;
-    --fast|--record|--capture|--recover|--resume|--authority|--benchmark|--warm-projectile) export TABMP_ENGINE_PROBE="headless-${4:2}" ;;
+    --fast|--record|--capture|--recover|--resume|--authority|--benchmark|--extend|--sample|--warm-projectile) export TABMP_ENGINE_PROBE="headless-${4:2}" ;;
     *) echo 'Unknown probe mode' >&2; exit 2 ;;
 esac
 if [[ ${4:-} == --resume || ${4:-} == --recover ]]; then
@@ -36,6 +36,15 @@ if [[ ${4:-} == --record ]]; then
         exit 2
     fi
     args=(--record --bot-seed 451 --continue)
+elif [[ ${4:-} == --sample ]]; then
+    if (( ticks < 240 )) || [[ ${TABMP_PROBE_BASELINE:-} != 1 ]] ||
+       [[ -n $(find "$recording" -mindepth 1 -maxdepth 1 ! -name session.zxsav ! -name session.zxcheck \
+              ! -name header.txt ! -name start.bin ! -name grid.bin ! -name console.log -print -quit) ]]; then
+        echo 'Use extend.py --from-start on a fresh start directory for at least 240 ticks' >&2
+        exit 2
+    fi
+    inputs+=("$recording"/{header.txt,start.bin,grid.bin})
+    args=(--bot-seed 451 --replay)
 elif [[ ${4:-} == --authority ]]; then
     if [[ ! ${TABMP_PROBE_SLOT:-} =~ ^[0-6]$ || ! ${TABMP_PROBE_PLAYERS:-} =~ ^[2-6]$ ]] ||
        (( ticks < 240 || TABMP_PROBE_SLOT > TABMP_PROBE_PLAYERS )); then
@@ -47,7 +56,7 @@ elif [[ ${4:-} == --authority ]]; then
     timeout_base=480
 else
     inputs+=("$recording"/{header.txt,hashes.bin})
-    if [[ ${4:-} == --benchmark ]]; then
+    if [[ ${4:-} == --benchmark || ${4:-} == --extend ]]; then
         inputs+=("$recording"/{start.bin,grid.bin,commands.bin})
     fi
     args=(--replay)
@@ -58,7 +67,13 @@ for file in "$bin/$exe" "$bin/TABMP.Multiplayer.dll" "$game/TheyAreBillions.exe"
         exit 2
     fi
 done
-if [[ ${4:-} != --record && ${4:-} != --authority ]] && (( $(stat -c %s "$recording/hashes.bin") < ticks * 528 )); then
+if [[ ${4:-} == --extend ]]; then
+    size=$(stat -c %s "$recording/hashes.bin")
+    if (( size % 528 != 0 || size >= ticks * 528 )) || [[ ${TABMP_PROBE_BASELINE:-} != 1 ]]; then
+        echo "Use extend.py with a shorter, complete reference" >&2
+        exit 2
+    fi
+elif [[ ${4:-} != --record && ${4:-} != --authority && ${4:-} != --sample ]] && (( $(stat -c %s "$recording/hashes.bin") < ticks * 528 )); then
     echo "Recording contains fewer than $ticks complete checksums" >&2
     exit 2
 fi
@@ -90,6 +105,16 @@ log="$bin/logs/TABMP_replay_woven_$instance.log"
 cp "$log" "${results[0]%/*}/probe-replay.log"
 if (( status )); then exit "$status"; fi
 if [[ ${4:-} == --authority ]]; then exit 0; fi  # authority.py compares independent runs.
+if [[ ${4:-} == --sample ]]; then
+    grep -Eq "SAMPLE GENERATED seed=451 orders=[1-9][0-9]* ticks=$ticks " "$log"
+    exit 0
+fi
+if [[ ${4:-} == --extend ]]; then
+    # Only the prefix is known here. extend.py checks the generated journal
+    # and starts a separate process to verify every frame before publishing.
+    grep -q "EXTEND GENERATED prefix=$((size / 528)) ticks=$ticks " "$log"
+    exit 0
+fi
 if [[ ${4:-} == --warm-projectile ]]; then
     grep -q 'CLOCK PROBE projectile template ready before tick 0, NextId=' "$log" || exit 1
 fi

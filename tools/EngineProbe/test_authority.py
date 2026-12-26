@@ -4,23 +4,46 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from authority import START, prepare_seat, progress, seat_settings, verify_engine, verify_orders, verify_start
+from authority import START, check_smoothing, prepare_seat, progress, seat_settings, verify_engine, verify_orders, verify_start
 
 
 class AuthorityTest(TestCase):
     def test_require_correct_engine_for_each_slot(self):
-        server = '[INF] AUTH ENGINE slot=0 optimized=True workers=3\n'
-        client = '[INF] AUTH ENGINE slot=1 optimized=False workers=0\n'
+        warm = 'ORDER PREP enabled=1 methods=31 elapsedUs=15900\n'
+        cold = 'ORDER PREP enabled=0 methods=0 elapsedUs=0\n'
+        server = warm + '[INF] AUTH ENGINE slot=0 optimized=True workers=3\n'
+        client = cold + '[INF] AUTH ENGINE slot=1 optimized=False workers=0\n'
         verify_engine(server, 0, 3)
         verify_engine(client, 1, 3)
-        for log in ('', client, server + server, server.replace('True', 'False'), server.replace('=3', '=2')):
+        with self.assertRaises(ValueError):
+            verify_engine(client.replace(cold, warm), 1, 3)
+        for log in ('', client, server + server, server.replace(warm, cold), server.replace('True', 'False'),
+                    server.replace('workers=3', 'workers=2')):
             with self.assertRaises(ValueError):
                 verify_engine(log, 0, 3)
 
     def test_only_server_uses_tuned_path_and_worker_override(self):
-        self.assertEqual(seat_settings(0, 3), {'TABMP_PROBE_WORKERS': '3', 'TABMP_PROBE_BASELINE': '0'})
-        for slot in range(1, 7):
-            self.assertEqual(seat_settings(slot, 3), {'TABMP_PROBE_WORKERS': '0', 'TABMP_PROBE_BASELINE': '1'})
+        for smooth in (False, True):
+            self.assertEqual(seat_settings(0, 3, smooth), {
+                'TABMP_PROBE_WORKERS': '3', 'TABMP_PROBE_BASELINE': '0', 'TABMP_PROBE_SMOOTH': str(int(smooth))})
+            for slot in range(1, 7):
+                self.assertEqual(seat_settings(slot, 3, smooth), {
+                    'TABMP_PROBE_WORKERS': '0', 'TABMP_PROBE_BASELINE': '1', 'TABMP_PROBE_SMOOTH': '0'})
+        self.assertEqual(seat_settings(0, 3)['TABMP_PROBE_SMOOTH'], '0')
+
+    def test_only_enabled_server_can_report_bounded_pacing_once(self):
+        line = 'PACE SMOOTH advanced=599 maxLeadUs=8000'
+        empty = 'PACE SMOOTH advanced=0 maxLeadUs=0'
+        self.assertEqual(check_smoothing('[INF] ' + line + '\r\n', 600, True), line)
+        self.assertEqual(check_smoothing(empty, 600, True), empty)
+        self.assertIsNone(check_smoothing('AUTH COMPLETE ticks=600 slot=0', 600, False))
+        for log in ('', line + '\n' + line, line + ' invalid', line.replace('599', '600'),
+                    line.replace('599', '-1'), line.replace('8000', '8001'), line.replace('8000', '-1')):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                check_smoothing(log, 600, True)
+        for log in (empty, line, 'PACE SMOOTH'):
+            with self.assertRaises(ValueError):
+                check_smoothing(log, 600, False)
 
     def test_first_tick_requires_every_seat_and_the_recorded_hash_before_orders(self):
         start = '[INF] AUTH START verified=2 tick=0 hash=000000000000002A\r\n'

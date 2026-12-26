@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from xml.etree import ElementTree
 import shutil
+import re
 
 from check_replay import ROW, check_clock, compare
 from prepare import prepare
@@ -66,6 +67,17 @@ class ReplayChecks(TestCase):
 
 
 class IsolatedBuild(TestCase):
+    def test_command_preparation_targets_exist_in_both_maps(self):
+        root = Path(__file__).resolve().parents[2]
+        code = (root / 'tools/EngineProbe/OrderTrace.cs').read_text()
+        targets = re.findall(r'"([\w.]+::\w+)"', code)
+        self.assertTrue(targets)
+        self.assertEqual(len(set(targets)), len(targets))
+        for name in ('TABMP.namemap.tsv', 'TABMP.namemap.steam.tsv'):
+            lines = (root / 'mod/TABMP.LS2' / name).read_text(encoding='utf-8-sig').splitlines()
+            methods = {line.split('\t')[1] for line in lines if line.startswith('M\t')}
+            self.assertEqual(set(targets) - methods, set(), name)
+
     def test_copy_only(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -78,6 +90,9 @@ class IsolatedBuild(TestCase):
                         'mod/TABMP.LS2/TABMP.Sim/Driver.cs',
                         'tools/EngineProbe/AuthorityWire.cs',
                         'tools/EngineProbe/AuthorityBenchmark.cs', 'tools/EngineProbe/EntityChecks.cs',
+                        'tools/EngineProbe/OrderTrace.cs', 'tools/EngineProbe/Extension.cs',
+                        'tools/EngineProbe/AuthorityPacing.cs',
+                        'mod/TABMP.LS2/TABMP.MP/Replay.cs', 'mod/TABMP.LS2/TABMP.MP/Builds.cs',
                         'mod/TABMP.LS2/TABMP.Sim/Profiler.cs', 'mod/TABMP.LS2/TABMP.Sim/Checksum.cs',
                         'tools/EngineProbe/ProbeRecording.cs',
                         'tools/EngineProbe/Continuation.cs', 'tools/EngineProbe/ReplayClock.cs'):
@@ -93,6 +108,15 @@ class IsolatedBuild(TestCase):
             self.assertTrue((mod / 'Continuation.cs').exists())
             self.assertTrue((mod / 'AuthorityWire.cs').exists())
             self.assertTrue((mod / 'AuthorityProbe.cs').exists())
+            self.assertTrue((mod / 'Extension.cs').exists())
+            for file, parts in [('TABMP.MP/Replay.cs', ['Lookup', 'Diagnose', 'HudCall', 'HudCall']),
+                                ('TABMP.MP/Builds.cs', ['Overlap', 'Site', 'Refund']),
+                                ('TABMP.Sim/Driver.cs', ['Deferred', 'Dispatch'])]:
+                code = (mod / file).read_text()
+                self.assertEqual(code.count('OrderTrace.Measure('), len(parts))
+                for part in set(parts):
+                    self.assertEqual(code.count('OrderTrace.Part.' + part), parts.count(part))
+                self.assertNotIn('OrderTrace', (root / 'mod/TABMP.LS2' / file).read_text())
             session = Path('TABMP.MP/Session.cs')
             for hook in ('ReplayClock.Streaming', 'ProbeSubmit', 'if (!ReplayClock.Benchmark) Lock.Preload'):
                 self.assertIn(hook, (mod / session).read_text())
@@ -103,6 +127,8 @@ class IsolatedBuild(TestCase):
                 self.assertEqual((mod / file).read_text().count('ReplayClock.IsUnit(dXEntity)'), 2)
                 self.assertNotIn('ReplayClock.IsUnit', (root / 'mod/TABMP.LS2' / file).read_text())
             driver = Path('TABMP.Sim/Driver.cs')
+            self.assertIn('AuthorityPhysicsDue(long i) => TickTime(i) - DXPhysicWorld.LastGameTimeUpdatePhysics',
+                          (mod / driver).read_text())
             self.assertIn('!near && !_tileRev && _orderSeed == 0 && ReplayClock.Optimize',
                           (mod / driver).read_text())
             self.assertNotIn('EntityChecks.ScheduleTiles', (root / 'mod/TABMP.LS2' / driver).read_text())

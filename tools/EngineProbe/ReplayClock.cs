@@ -23,6 +23,8 @@ internal static class ReplayClock
     internal static bool RestoringCheckpoint => resume;
     internal static bool Streaming { get; private set; }
     internal static bool Benchmark { get; private set; }
+    internal static bool Extending { get; private set; }
+    internal static bool Sampling { get; private set; }
     internal static bool Optimize => Streaming && !AuthorityBenchmark.Baseline;
     internal static Func<DXEntity, bool> IsUnit { get; private set; }
 
@@ -34,7 +36,9 @@ internal static class ReplayClock
         resume = mode == "headless-resume";
         recover = mode == "headless-recover";
         warmProjectile = mode == "headless-warm-projectile";
-        Benchmark = mode == "headless-benchmark";
+        Sampling = mode == "headless-sample";
+        Extending = mode == "headless-extend" || Sampling;
+        Benchmark = mode == "headless-benchmark" || Extending;
         Streaming = mode == "headless-authority" || Benchmark;
         headless = Streaming || warmProjectile || recording || capture || resume || recover ||
                    mode == "headless" || mode == "headless-fast";
@@ -91,6 +95,7 @@ internal static class ReplayClock
         if (first != 0)
             throw new InvalidOperationException($"Replay advanced {first} ticks before takeover");
         if (Optimize) IsUnit = EntityChecks.TypeTest<DXEntity>(Hud.ZXEntityType);
+        if (Streaming) OrderWarmup.Prepare(Optimize && !AuthorityBenchmark.Cold);
         if (warmProjectile)
         {
             // A template created on the first shot can consume a simulation ID
@@ -118,6 +123,11 @@ internal static class ReplayClock
         if (headless) NullPlatform.Report();
         var timer = Stopwatch.StartNew();
         Log.Info($"CLOCK PROBE took over at {first}, thread={Thread.CurrentThread.ManagedThreadId}");
+        if (Extending)
+        {
+            Session.Instance.RunAuthorityExtension(game, limit);
+            return;
+        }
         if (Benchmark)
         {
             Session.Instance.RunAuthorityBenchmark(game, limit);

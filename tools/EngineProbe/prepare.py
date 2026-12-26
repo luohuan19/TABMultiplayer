@@ -26,7 +26,8 @@ def prepare(root):
     lab = project / 'mod' / 'TABMP.LS2'
     (lab / 'TABMP' / 'Boot.cs').write_text(prefix + anchor + body, encoding='utf-8')
     for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe',
-                 'AuthorityWire', 'AuthorityBenchmark', 'EntityChecks'):
+                 'AuthorityWire', 'AuthorityBenchmark', 'EntityChecks', 'OrderTrace', 'Extension',
+                 'AuthorityPacing'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -83,6 +84,39 @@ def prepare(root):
     # draws and immediately waits for each tick, so avoid a thread handoff.
     # Leave normal replay unchanged as an independent check of the journal.
     driver = lab / 'TABMP.Sim' / 'Driver.cs'
+    # Reuse the driver's actual physics threshold, including the tolerance.
+    # Looking ahead must not consume a step or advance the game clock.
+    condition = 'tickTime - DXPhysicWorld.LastGameTimeUpdatePhysics >= 83.33323333333333'
+    if driver.read_text(encoding='utf-8').count(f'while ({condition})') != 1:
+        raise ValueError('Unexpected physics cadence')
+    tick_time = 'private static double TickTime(long i)'
+    patch_once(driver, tick_time, 'internal static bool AuthorityPhysicsDue(long i) => '
+               + condition.replace('tickTime', 'TickTime(i)') + ';\n\n\t' + tick_time)
+    # Trace only the synchronous order path. Site/refund timings are nested
+    # inside the game's HUD call. The driver can dispatch several orders per tick.
+    replay = lab / 'TABMP.MP' / 'Replay.cs'
+    builds = lab / 'TABMP.MP' / 'Builds.cs'
+    patch_once(driver, 'Replay.Execute(item, s.Me);',
+               'OrderTrace.Begin(i, item);\n\t\t\t\t\tusing (OrderTrace.Measure(OrderTrace.Part.Dispatch)) Replay.Execute(item, s.Me);')
+    patch_once(driver, '\n\t\t\tDeferred.RunDue(i);\n',
+               '\n\t\t\tusing (OrderTrace.Measure(OrderTrace.Part.Deferred)) Deferred.RunDue(i);\n\t\t\tOrderTrace.End();\n')
+    for part, call in (
+        ('Lookup', 'Hud.F_Command.SetValue(obj, Hud.CommandFromId(s.CommandId, list));'),
+        ('Diagnose', 'Diagnose(obj, list, s);'),
+        ('HudCall', 'Hud.ExecuteCommand.Invoke(obj, new object[1] { s.Flag });'),
+        ('HudCall', 'Hud.RightClick.Invoke(obj, new object[1]);'),
+    ):
+        patch_once(replay, call, f'using (OrderTrace.Measure(OrderTrace.Part.{part})) {call}')
+    for part, signature in (
+        ('Overlap', 'public static bool SiteHasPlayerStructure(object boxedTarget, DXEntity builder, out string what)'),
+        ('Site', 'public static bool SiteCheck(object e, int x, int y)'),
+    ):
+        head = signature + '\n\t{'
+        patch_once(builds, head, head + f'\n\t\tusing var timer = OrderTrace.Measure(OrderTrace.Part.{part});')
+    refund = ('object obj = _costOf.Invoke(null, new object[1] { __2 });\n'
+              '\t\t\t\t_refund.Invoke(Hud.LevelState(), new object[1] { obj });')
+    patch_once(builds, refund, 'using (OrderTrace.Measure(OrderTrace.Part.Refund)) {\n'
+               + '\t\t\t\t' + refund + '\n\t\t\t\t}')
     # Only dispatch regular unit updates by load. Preserve the sprite pass
     # and the engine's explicit reverse/shuffle determinism tests.
     colour = 'TilePhase.RunColour(array[i], num, _runOrder, _tileEnts, body, ThreadsWanted);'

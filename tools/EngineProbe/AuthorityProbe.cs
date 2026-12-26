@@ -144,9 +144,10 @@ public sealed partial class Session
         Log.Info($"CLOCK PROBE tick={ticks} advanced={ticks} elapsedMs={clock.ElapsedMilliseconds}");
     }
 
-    static void PaceAuthority(Stopwatch clock, ref double due)
+    static void PaceAuthority(Stopwatch clock, ref double due, AuthorityPacing pacing, long tick, bool physics)
     {
-        while (clock.Elapsed.TotalMilliseconds < due) Thread.Sleep(1);
+        double wake = pacing?.WakeAt(tick, physics, due, clock.Elapsed.TotalMilliseconds) ?? due;
+        while (clock.Elapsed.TotalMilliseconds < wake) Thread.Sleep(1);
         double now = clock.Elapsed.TotalMilliseconds;
         if (now - due > 100) due = now;
         due += 1000.0 / 30;
@@ -163,9 +164,12 @@ public sealed partial class Session
             uint sequence = 0;
             var clock = Stopwatch.StartNew();
             double due = 0;
+            var pacing = AuthorityBenchmark.Smooth ? new AuthorityPacing() : null;
             for (long tick = 0; tick < limit; tick++)
             {
-                PaceAuthority(clock, ref due);
+                bool physics = pacing != null && Driver.AuthorityPhysicsDue(tick);
+                PaceAuthority(clock, ref due, pacing, tick, physics);
+                long begin = clock.ElapsedTicks;
                 var orders = new List<NetCommand>();
                 foreach (var peer in peers)
                 {
@@ -178,6 +182,8 @@ public sealed partial class Session
                 }
                 ulong hash = AuthorityStep(game, tick, orders);
                 var packet = AuthorityWire.Complete(tick, hash, orders);
+                pacing?.Observe(tick, physics, orders.Count != 0,
+                    (clock.ElapsedTicks - begin) * 1000.0 / Stopwatch.Frequency);
                 if (orders.Count != 0)
                 {
                     journal.Write(tick);
@@ -195,6 +201,7 @@ public sealed partial class Session
                 }
             }
             ReportElapsed(clock, limit);
+            if (pacing != null) Log.Info(pacing.Report);
             // The final drain is outside the measured simulation. A lost seat
             // invalidates this test, but does not interrupt any previous tick.
             WaitFor(() => peers.All(p => p.VerifiedTick == limit - 1 || p.Failure != null), 15000);

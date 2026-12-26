@@ -45,13 +45,14 @@ def clone(prefix, program, scratch, slot):
     return dict(os.environ, WINEPREFIX=str(copy), TABMP_PROBE_SLOT=str(slot), TABMP_PROBE_BIN=str(binary))
 
 
-def seat_settings(slot, server_workers):
+def seat_settings(slot, server_workers, smooth=False):
     # Keep both clients on the original code path as independent controls.
     return dict(TABMP_PROBE_WORKERS=str(server_workers if slot == 0 else 0),
+                TABMP_PROBE_SMOOTH='1' if slot == 0 and smooth else '0',
                 TABMP_PROBE_BASELINE='0' if slot == 0 else '1')
 
 
-def run(game, source, room, ticks, players, pin_cores, server_workers=0):
+def run(game, source, room, ticks, players, pin_cores, server_workers=0, smooth=False):
     prefix = Path(os.environ['WINEPREFIX']).resolve(strict=True)
     program = Path(os.environ.get('TABMP_PROBE_BIN', HERE)).resolve(strict=True)
     if room.is_relative_to(prefix) or not (prefix / 'system.reg').is_file():
@@ -68,7 +69,7 @@ def run(game, source, room, ticks, players, pin_cores, server_workers=0):
         try:
             for slot, (seat, env) in enumerate(zip(seats, envs)):
                 env['TABMP_PROBE_PLAYERS'] = str(players)
-                env.update(seat_settings(slot, server_workers))
+                env.update(seat_settings(slot, server_workers, smooth))
                 with (seat / 'console.log').open('wb') as log:
                     args = ['bash', HERE / 'run-headless.sh', game, seat, str(ticks), '--authority']
                     if cores:
@@ -110,6 +111,7 @@ def replay(game, room, ticks):
     program = Path(os.environ.get('TABMP_PROBE_BIN', HERE)).resolve(strict=True)
     with TemporaryDirectory(dir=room) as tmp:
         env = clone(prefix, program, Path(tmp), 0)
+        env['TABMP_PROBE_SMOOTH'] = '0'
         try:
             with (proof / 'console.log').open('wb') as log:
                 subprocess.run(['bash', HERE / 'run-headless.sh', game, proof, str(ticks), '--fast'],
@@ -119,6 +121,7 @@ def replay(game, room, ticks):
     result, = proof.glob('replay-*')
     log = (result / 'probe-replay.log').read_text(encoding='utf-8-sig', errors='replace')
     elapsed, _ = check_clock(log, ticks)
+    check_smoothing(log, ticks, False)
     check_dispatch(read_hud((proof / 'commands.bin').read_bytes(), ticks), log)
     if (result / 'probe-replayed.bin').read_bytes() != (authority / 'probe-replayed.bin').read_bytes():
         raise ValueError('Server journal replay produced a different final snapshot')
@@ -180,13 +183,49 @@ def verify_orders(logs, events, ticks):
             raise ValueError(f'Incomplete responses for slot {slot}')
 
 
+def check_loaded(log):
+    # The offline loader can log an application error and carry on. Two
+    # independent processes could otherwise agree on the same wrong start.
+    state = re.findall(r'Recorded start state applied: ([^\r\n]*)', log)
+    grid = re.findall(r'World grid vs the recording: ([^\r\n]*)', log)
+    if ('Applying the recorded start state failed' in log or len(state) != 1 or
+            not re.match(r'\d+ values corrected on [1-9]\d* entities \(0 missing here, 0 only here, ', state[0])):
+        raise ValueError('Start state missing or entity set differs')
+    if (len(grid) != 1 or not re.match(r"(identical|\d+ cells differed - replaced with the recording's): grid ", grid[0])
+            or any(s in grid[0] for s in ('missing or', 'not fixed', 'no terrain resource map'))):
+        raise ValueError('Grid data missing, incompatible or not applied')
+
+
+def check_preparation(log, enabled):
+    lines = re.findall(r'ORDER PREP[^\r\n]*', log)
+    expected = (r'ORDER PREP enabled=1 methods=[1-9][0-9]* elapsedUs=[1-9][0-9]*' if enabled else
+                r'ORDER PREP enabled=0 methods=0 elapsedUs=0')
+    if len(lines) != 1 or not re.fullmatch(expected, lines[0]):
+        raise ValueError('Missing or incorrect order preparation')
+    return lines[0]
+
+
+def check_smoothing(log, ticks, enabled):
+    lines = re.findall(r'PACE SMOOTH[^\r\n]*', log)
+    if not enabled:
+        if lines:
+            raise ValueError('Unexpected pacing adjustment')
+        return None
+    pattern = r'PACE SMOOTH advanced=([0-9]+) maxLeadUs=([0-9]+)'
+    result = re.fullmatch(pattern, lines[0]) if len(lines) == 1 else None
+    if not result or int(result[1]) >= ticks or int(result[2]) > 8000:
+        raise ValueError('Missing or invalid pacing adjustment')
+    return lines[0]
+
+
 def verify_engine(log, slot, server_workers):
+    check_preparation(log, slot == 0)
     expected = f'AUTH ENGINE slot={slot} optimized={slot == 0} workers={server_workers if slot == 0 else 0}'
     if re.findall(r'AUTH ENGINE [^\r\n]*', log) != [expected]:
         raise ValueError(f'Unexpected engine configuration for slot {slot}')
 
 
-def verify(room, ticks, players, server_workers=0):
+def verify(room, ticks, players, server_workers=0, smooth=False):
     runs = []
     logs = []
     for slot in range(players+1):
@@ -195,12 +234,15 @@ def verify(room, ticks, players, server_workers=0):
         runs.append(run)
         log = (run / 'probe-replay.log').read_text(encoding='utf-8-sig', errors='replace')
         logs.append(log)
+        check_loaded(log)
         verify_engine(log, slot, server_workers)
+        adjustment = check_smoothing(log, ticks, slot == 0 and smooth)
         elapsed, _ = check_clock(log, ticks, slot=slot)
         if (run / 'hashes.bin').stat().st_size != ROW.size * ticks:
             raise ValueError('Wrong number of checksums')
         if slot == 0:
             duration = elapsed
+            pacing = adjustment
             final = (run / 'probe-replayed.bin').read_bytes()
             snapshot(final)
         else:
@@ -221,6 +263,8 @@ def verify(room, ticks, players, server_workers=0):
     live = [t for t, s, _, _ in events if s == 1 and first[0] < t <= last[0]]
     if not live:
         raise ValueError('No command from player 1 during the stall')
+    if pacing:
+        print(pacing)
     for slot, log in enumerate(logs[1:], 1):
         times = [ms for _, ms in matches(r'AUTH RESPONSE seq=(\d+) elapsedMs=(\d+)', log)]
         print(f'INPUT  slot {slot}, {len(times)} orders, median {median(times)} ms, max {max(times)} ms')
@@ -244,6 +288,7 @@ def main():
     parser.add_argument('--pin-cores', action='store_true', help='Pin each engine to a distinct CPU for this run')
     parser.add_argument('--server-workers', type=int, choices=range(1, 5), default=0,
                         help='Tile workers on the server only, default automatic')
+    parser.add_argument('--smooth', action='store_true', help='Advance heavy ticks on the server by up to 8 ms')
     parser.add_argument('--replay', action='store_true', help='Verify the server journal in a fresh offline process')
     args = parser.parse_args()
     if not 240 <= args.ticks <= 100000:
@@ -252,8 +297,9 @@ def main():
         args.output.mkdir(exist_ok=True, parents=True)
         room = Path(mkdtemp(prefix='authority-', dir=args.output.resolve()))
         print(f'ROOM  {room}', flush=True)
-        run(args.game.resolve(), args.recording, room, args.ticks, args.players, args.pin_cores, args.server_workers)
-        verify(room, args.ticks, args.players, args.server_workers)
+        run(args.game.resolve(), args.recording, room, args.ticks, args.players, args.pin_cores,
+            args.server_workers, args.smooth)
+        verify(room, args.ticks, args.players, args.server_workers, args.smooth)
         if args.replay:
             replay(args.game.resolve(), room, args.ticks)
     except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
