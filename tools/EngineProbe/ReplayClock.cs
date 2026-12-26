@@ -25,6 +25,8 @@ internal static class ReplayClock
     internal static bool Seat { get; private set; }
     internal static bool TestSeat { get; private set; }
     internal static bool SmoothSeat { get; private set; }
+    // The desktop scheduler stays active even with visual interpolation off.
+    internal static bool PerformanceSeat { get; private set; }
     internal static bool Benchmark { get; private set; }
     internal static bool Extending { get; private set; }
     internal static bool Sampling { get; private set; }
@@ -46,6 +48,7 @@ internal static class ReplayClock
         TestSeat = mode == "headless-seat";
         Seat = TestSeat || mode == "desktop-authority";
         SmoothSeat = Seat && !TestSeat && Environment.GetEnvironmentVariable("TABMP_SEAT_CLASSIC") != "1";
+        PerformanceSeat = SmoothSeat && Environment.GetEnvironmentVariable("TABMP_SEAT_PERFORMANCE") == "1";
         Streaming = mode == "headless-authority" || Benchmark || Seat;
         headless = (Streaming && (!Seat || TestSeat)) || warmProjectile || recording || capture || resume || recover ||
                    mode == "headless" || mode == "headless-fast";

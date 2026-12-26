@@ -20,11 +20,11 @@ class WorkerHooks(TestCase):
         self.path.parent.mkdir()
         self.path.write_text(self.original)
 
-    def test_only_optimized_server_waits(self):
+    def test_only_optimized_server_and_smooth_desktop_wait(self):
         prepare_workers.apply(self.lab)
         code = self.path.read_text()
-        self.assertIn('if (Interlocked.Decrement(ref _pending) == 0 && ReplayClock.Optimize)', code)
-        self.assertIn('if (++num == 32 && ReplayClock.Optimize)', code)
+        self.assertIn('if (Interlocked.Decrement(ref _pending) == 0 && (ReplayClock.Optimize || ReplayClock.SmoothSeat))', code)
+        self.assertIn('if (++num == 32 && (ReplayClock.Optimize || ReplayClock.SmoothSeat))', code)
         self.assertIn('while (Volatile.Read(ref _pending) > 0) Monitor.Wait(_completed);', code)
         self.assertEqual(code.split('private static void RunTile')[1].split('public static void ParallelFor')[0],
                          self.original.split('private static void RunTile')[1].split('public static void ParallelFor')[0])
@@ -65,7 +65,7 @@ namespace TABMP.Game {
 }
 namespace TABMP {
     class Log { public static void Info(string msg) {} public static void Error(string msg, Exception e) {} }
-    class ReplayClock { public static bool Optimize; }
+    class ReplayClock { public static bool Optimize, SmoothSeat; }
     class SimContext {
         public static long NextId;
         [ThreadStatic] public static bool Entered;
@@ -75,6 +75,8 @@ namespace TABMP {
         static void Main() {
             ReplayClock.Optimize = true;
             for (int phase = 0; phase < 5000; phase++) {
+                ReplayClock.Optimize = phase < 2500;
+                ReplayClock.SmoothSeat = !ReplayClock.Optimize;
                 int[] calls = new int[phase % 65 + 1];
                 TilePhase.ParallelFor(calls.Length, i => {
                     if (!SimContext.Entered) throw new Exception("work left the worker pool");

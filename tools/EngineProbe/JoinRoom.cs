@@ -45,10 +45,12 @@ internal static class JoinRoom
         public bool Tunnel => !Public && Ssh != null && IPAddress.IsLoopback(Address);
         public int Slot = 1;
         public int? Fps;
-        public bool Headless, TestOrders, Compact, Classic, CheckOnly;
+        public bool Headless, TestOrders, Compact, Classic, Performance, CheckOnly;
 
         public void Validate()
         {
+            if (Performance && (Headless || Classic || CheckOnly || Compact))
+                throw new ArgumentException("--performance 不能与 --headless、--classic、--check-only 或 --compact 同时使用。");
             if (Public && (!string.IsNullOrEmpty(Port) || !Address.Equals(IPAddress.Loopback)))
                 throw new ArgumentException("公网地址和端口由席位包指定。");
             if (Public && Preview != null && Preview.Gateway == null)
@@ -315,16 +317,22 @@ internal static class JoinRoom
         }
     }
 
-    static string DisplayArguments(Request request)
+    static string DesktopArguments(Request request)
     {
         if (request.Headless) return " --window 800x600";
         string window = Environment.GetEnvironmentVariable("TABMP_CLOUD_WINDOW");
         string monitor = Environment.GetEnvironmentVariable("TABMP_CLOUD_MONITOR");
+        // Same launcher marker as CloudHost. Only --threads leaves the replay's
+        // update order alone. Standalone seats keep automatic selection.
+        string threads = Environment.GetEnvironmentVariable("TABMP_CLOUD_MODE") is "new" or "load"
+            ? Environment.GetEnvironmentVariable("TABMP_CLOUD_THREADS") : null;
         if (request.Compact) window = "800x600";
+        else if (request.Performance) window = "1280x720";
         else if (window != "game" && window != "1600x900" && window != "1920x1080") window = "1280x720";
         return (window == "game" ? "" : " --window " + window)
             + (monitor != null && monitor.Length == 1 && monitor[0] >= '0' && monitor[0] <= '8'
-                ? " --monitor " + monitor : "");
+                ? " --monitor " + monitor : "")
+            + (threads is "2" or "3" or "4" or "6" or "8" ? " --threads " + threads : "");
     }
 
     static int Launch(Request request, string game, ZipArchive archive, Seat seat, byte[] modBytes, int port,
@@ -350,7 +358,7 @@ internal static class JoinRoom
             var info = new ProcessStartInfo {
                 FileName = Path.Combine(mod, Launcher), WorkingDirectory = mod, UseShellExecute = false,
                 Arguments = "--auto --unattended --woven --game-dir \"" + game + "\"" +
-                    DisplayArguments(request) + " --instance seat" + Number(seat.Slot) +
+                    DesktopArguments(request) + " --instance seat" + Number(seat.Slot) +
                     " --bot-seed " + Number(450 + seat.Slot) + " --replay \"" + start +
                     "\" --max-ticks " + Number(seat.Ticks) + " --ticks-per-frame 1 --no-draw-trace"
             };
@@ -361,6 +369,7 @@ internal static class JoinRoom
             if (request.Public) info.EnvironmentVariables["TABMP_SEAT_PUBLIC"] = "1";
             if (!request.Headless) info.EnvironmentVariables["TABMP_SEAT_FPS"] = Number(request.Fps ?? 0);
             if (request.Classic) info.EnvironmentVariables["TABMP_SEAT_CLASSIC"] = "1";
+            if (request.Performance) info.EnvironmentVariables["TABMP_SEAT_PERFORMANCE"] = "1";
             if (request.TestOrders) info.EnvironmentVariables["TABMP_SEAT_ORDERS"] = "1";
             using (var child = Process.Start(info))
             {
@@ -490,15 +499,15 @@ internal static class JoinRoom
         try
         {
             const string usage = "JoinRoom.exe (--game-dir <GOG> | --check-only) (--room <12345678> | --seat <ZIP> [--ssh <alias> | --netbird <IP> | --public] | " +
-                                 "--ssh <alias> [--slot <1..6>] [--netbird <IP> | --public]) [--port <1..65535>] [--compact] " +
-                                 "[[--classic] [--fps <0|60|90|120>] | --headless [--test-orders]]";
+                                 "--ssh <alias> [--slot <1..6>] [--netbird <IP> | --public]) [--port <1..65535>] " +
+                                 "[[--performance | [--compact] [--classic]] [--fps <0|60|90|120>] | --headless [--test-orders]]";
             var options = new Dictionary<string, string>();
             for (int i = 0; i < args.Length; i++)
             {
                 string key = args[i];
                 if (options.ContainsKey(key)) throw new ArgumentException(usage);
                 if (key == "--headless" || key == "--test-orders" || key == "--compact" || key == "--classic" ||
-                    key == "--public" || key == "--check-only") options.Add(key, "");
+                    key == "--performance" || key == "--public" || key == "--check-only") options.Add(key, "");
                 else if ((key == "--game-dir" || key == "--seat" || key == "--port" || key == "--ssh" ||
                           key == "--netbird" || key == "--room" || key == "--slot" || key == "--fps") && ++i < args.Length && args[i].Length > 0)
                     options.Add(key, args[i]);
@@ -525,7 +534,8 @@ internal static class JoinRoom
                 Fps = options.ContainsKey("--fps") ? FrameLimit(options["--fps"]) : (int?)null,
                 Port = options.ContainsKey("--port") ? options["--port"] : "",
                 Headless = options.ContainsKey("--headless"), TestOrders = options.ContainsKey("--test-orders"),
-                Compact = options.ContainsKey("--compact"), Classic = options.ContainsKey("--classic")
+                Compact = options.ContainsKey("--compact"), Classic = options.ContainsKey("--classic"),
+                Performance = options.ContainsKey("--performance")
             };
             return Run(request, Console.Error.WriteLine, path => Console.Error.WriteLine("TABMP run " + path));
         }
@@ -554,7 +564,8 @@ internal static class JoinRoom
         readonly NumericUpDown slot = new NumericUpDown { Minimum = 1, Maximum = 6, Value = 1, Width = 56 };
         readonly FlowLayoutPanel seats = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
         readonly Button clear = new Button { AutoSize = true, Text = "清除已选 ZIP" };
-        readonly CheckBox compact = new CheckBox { AutoSize = true, Text = "使用 800 × 600 小窗口（不勾选时沿用启动器的窗口设置）" };
+        readonly CheckBox performance = new CheckBox { AutoSize = true, Text = "性能优先（1280×720，关闭单位插值）" };
+        readonly CheckBox compact = new CheckBox { AutoSize = true, Text = "使用 800 × 600 小窗口" };
         readonly CheckBox classic = new CheckBox { AutoSize = true, Text = "兼容模式（使用旧版绘制和追帧方式）" };
         readonly TextBox command = new TextBox { ReadOnly = true, Dock = DockStyle.Fill };
         readonly TextBox results = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, Visible = false };
@@ -611,8 +622,12 @@ internal static class JoinRoom
                 fps.Items.Add(value == 0 ? "不限（默认）" : Number(value) + " FPS");
             fps.SelectedIndex = 0;
             Row("画面帧率上限", fps);
+            Wide(performance);
             Wide(compact);
             Wide(classic);
+            performance.CheckedChanged += delegate { compact.Enabled = classic.Enabled = !performance.Checked; };
+            compact.CheckedChanged += delegate { performance.Enabled = !compact.Checked && !classic.Checked; };
+            classic.CheckedChanged += delegate { performance.Enabled = !compact.Checked && !classic.Checked; };
             Wide(seatInfo);
             Wide(status);
             Wide(results);
@@ -723,7 +738,7 @@ internal static class JoinRoom
                 Address = Automatic || Manual || Public ? IPAddress.Loopback : NetBird(address.Text.Trim()),
                 Port = Automatic || Public ? "" : port.Text.Trim(), Slot = (int)slot.Value,
                 Fps = FpsOptions[fps.SelectedIndex],
-                Compact = compact.Checked, Classic = classic.Checked
+                Compact = compact.Checked, Classic = classic.Checked, Performance = performance.Checked
             };
         }
 
@@ -788,6 +803,7 @@ internal static class JoinRoom
             {
                 var request = Selection();
                 request.CheckOnly = checkOnly;
+                if (checkOnly) request.Performance = false;
                 Action<string> progress = text => Invoke((Action)(() => status.Text = text));
                 int result = await Task.Run(() => Run(request, progress, path => root = path));
                 if (result == 0) join.Text = "加入房间";

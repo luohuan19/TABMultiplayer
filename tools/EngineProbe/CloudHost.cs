@@ -914,7 +914,7 @@ internal sealed class CloudHost : Form
                  int count = 0, int limit = 0, byte[] pass = null, CancellationToken stop = default, bool numbered = false)
     {
         if (!ValidId(id)) throw new ArgumentException("存档 ID 须为 32 位小写十六进制字符。");
-        string command = "bash tabmp-check/tools/cloud-host-v392.sh " + action + " " + id;
+        string command = "bash tabmp-check/tools/cloud-host-v393.sh " + action + " " + id;
         if (action == "start")
         {
             command += string.Format(CultureInfo.InvariantCulture, " {0} {1} {2} {3}", count, limit, delay, threads);
@@ -981,7 +981,7 @@ internal sealed class CloudHost : Form
                     CopyBounded(child.StandardOutput.BaseStream, zip, MaxArchive, false);
                 child.WaitForExit();
                 if (child.ExitCode == 127)
-                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v392.sh。");
+                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v393.sh。");
                 if (child.ExitCode == 255) throw new IOException(RoomTunnel.Error(errors.ToString()));
                 if (child.ExitCode != 0)
                 {

@@ -25,6 +25,14 @@ internal static class EntityTests
 
     internal static void Run()
     {
+        foreach (var grid in new[] {new int[0,3], new int[3,0], new int[362,362],
+            new[,] {{-1,0,int.MaxValue},{int.MinValue,5,-7}},
+            (int[,])Array.CreateInstance(typeof(int), new[] { 3, 2 }, new[] { 2, -3 })})
+        {
+            ulong hash = 1469598103934665603UL;
+            foreach (int cell in grid) hash = unchecked((hash ^ (uint)cell) * 1099511628211UL);
+            if (EntityChecks.Activity(grid) != hash) throw new Exception("Activity order changed");
+        }
         var rows = new Checksum.Row[5];
         rows[1].Id = 1;
         rows[2].Id = 1UL << 63;
@@ -41,9 +49,11 @@ internal static class EntityTests
             if (test(entity) != typeof(Unit).IsInstanceOfType(entity))
                 throw new Exception("Entity type classification differs");
 
-        foreach (int count in new[] { 0, 1, 10, 64, 65, 441 })
+        foreach (int max in new[] { 0, 8, 511, 512, 4096, 1, 511 })
+        foreach (int count in new[] { 0, 1, 10, 64, 65, 441, 4096 })
         {
-            var tiles = Enumerable.Range(0, count).Select(i => new TilePhase.Tile { Count = i * 17 % 9 }).ToArray();
+            var tiles = Enumerable.Range(0, count).Select(i =>
+                new TilePhase.Tile { Count = i == 0 ? max : i * 17 % (max + 1) }).ToArray();
             var original = tiles.ToArray();
             var order = Enumerable.Range(0, count).Append(-1).ToArray();
             var expected = order.Take(count).OrderByDescending(i => tiles[i].Count).Append(-1).ToArray();

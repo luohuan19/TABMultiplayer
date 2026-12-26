@@ -4,6 +4,8 @@ import shutil
 import tempfile
 from pathlib import Path
 import prepare_handlers
+import prepare_shared
+import prepare_snapshot
 import prepare_interpolation
 import prepare_workers
 
@@ -200,6 +202,14 @@ def prepare(root):
     sort = 'Array.Sort(array, 0, num, _byId);'
     patch_once(lab / 'TABMP.Sim/Checksum.cs', sort,
                'if (TABMP.MP.AuthorityBenchmark.NeedsSort(array, num)) ' + sort)
+    checksum = lab / 'TABMP.Sim/Checksum.cs'
+    before(checksum, 'int[,] array2 = array;',
+           'if (ReplayClock.Optimize || ReplayClock.SmoothSeat) return TABMP.MP.EntityChecks.Activity(array);', 2)
+    patch_once(checksum, 'new List<long> { SimContext.NextId }',
+               'new List<long>(Math.Max(128, GlobalNames.Length)) { SimContext.NextId }')
+    for value in ('value2', 'value5'):
+        patch_once(checksum, f'BitConverter.ToInt32(BitConverter.GetBytes({value}), 0)',
+                   f'unchecked((int)Bits({value}))')
     # Type hashes are constant for the lifetime of the loaded game. Register
     # first use through the original lock, including the diagnostic type name.
     # Avoid contending on the global dictionary once a worker knows this type.
@@ -217,6 +227,14 @@ def prepare(root):
     private static int RegisterTypeHash(Type t)''')
     prepare_workers.apply(lab)
     prepare_handlers.apply(lab)
+    prepare_shared.apply(lab)
+    prepare_snapshot.apply(lab)
+    # A large capture or room admission can legitimately have no game
+    # frames for 30s. Don't suspend the Wine engine from the watchdog.
+    before(lab / 'TABMP/Diag.cs', 'string text = "?";',
+           'if (TABMP.MP.CloudImport.Active || ReplayClock.Streaming)\n'
+           '\t\t{\n\t\t\tLog.Warn($"No game frame for {num2:0} s, main thread left running");\n'
+           '\t\t\treturn;\n\t\t}', 2)
     # Use the compiled type check only after clock takeover in a tuned run.
     # The classifier and checksum each have a serial and a tiled path.
     check = 'Hud.ZXEntityType.IsInstanceOfType(dXEntity)'
@@ -305,7 +323,7 @@ def prepare(root):
     # and the engine's explicit reverse/shuffle determinism tests.
     colour = 'TilePhase.RunColour(array[i], num, _runOrder, _tileEnts, body, ThreadsWanted);'
     patch_once(driver, colour,
-               'if (!near && !_tileRev && _orderSeed == 0 && ReplayClock.Optimize && ThreadsWanted > 1)\n'
+               'if (!near && !_tileRev && _orderSeed == 0 && (ReplayClock.Optimize || ReplayClock.SmoothSeat) && ThreadsWanted > 1)\n'
                '\t\t\t\tTABMP.MP.EntityChecks.ScheduleTiles(_runOrder, array[i], num);\n\t\t\t' + colour)
     text = driver.read_text(encoding='utf-8')
     task = 'Task task = Task.Factory.StartNew(delegate'

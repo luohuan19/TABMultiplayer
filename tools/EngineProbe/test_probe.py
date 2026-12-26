@@ -166,7 +166,7 @@ class IsolatedBuild(TestCase):
             driver = Path('TABMP.Sim/Driver.cs')
             self.assertIn('AuthorityPhysicsDue(long i) => TickTime(i) - DXPhysicWorld.LastGameTimeUpdatePhysics',
                           (mod / driver).read_text())
-            self.assertIn('!near && !_tileRev && _orderSeed == 0 && ReplayClock.Optimize',
+            self.assertIn('!near && !_tileRev && _orderSeed == 0 && (ReplayClock.Optimize || ReplayClock.SmoothSeat)',
                           (mod / driver).read_text())
             self.assertNotIn('EntityChecks.ScheduleTiles', (root / 'mod/TABMP.LS2' / driver).read_text())
             self.assertIn('if (ReplayClock.Streaming && !ReplayClock.SmoothSeat) { RunTick(g, i); return true; }',

@@ -339,8 +339,15 @@ static partial class Program
         Require(pacing.WakeAt(68, true, 300, 250) == 300);
     }
 
-    static void Main()
+    static void Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--timing")
+        {
+            MeasurePublication(1);
+            MeasurePublication(5);
+            return;
+        }
+        if (args.Length != 0) throw new ArgumentException("Expected no arguments or --timing");
         Pacing();
         SeatPacingTests.Run();
         SeatFrameTests.Run();

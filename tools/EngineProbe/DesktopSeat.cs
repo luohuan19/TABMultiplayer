@@ -24,6 +24,7 @@ public sealed partial class Session
     System.Windows.Forms.MethodInvoker servicePaint;
     int paintRequests, paintsServiced, submitted;
     bool servicingPaint;
+    bool interpolationKey;
     SeatConnection seat;
     SeatTicket ticket;
     readonly Stopwatch seatClock = new Stopwatch();
@@ -44,8 +45,8 @@ public sealed partial class Session
         if (!SeatCancelInstalled || !SeatRepairInstalled)
             throw new InvalidOperationException("Seat requires both queue cancellation and repair-all hooks");
         UiText.Chinese = true;
-        cfg.Smooth = ReplayClock.SmoothSeat;
-        if (cfg.Smooth) cfg.EvenPhysics = true;
+        cfg.Smooth = ReplayClock.SmoothSeat && !ReplayClock.PerformanceSeat;
+        if (ReplayClock.SmoothSeat) cfg.EvenPhysics = true;
         if (!ReplayClock.TestSeat)
         {
             fpsLimit = (Environment.GetEnvironmentVariable("TABMP_SEAT_FPS") ?? "0") switch
@@ -62,7 +63,7 @@ public sealed partial class Session
         h.Patch(G.M("Class39::smethod_13"),
             prefix: new HarmonyMethod(typeof(Session), nameof(SeatSaveDirectory)));
         CheckSeatSaveDirectory(SaveDir());
-        Log.Info($"SEAT installed headless={ReplayClock.TestSeat} smooth={cfg.Smooth} fpsLimit={fpsLimit} saves={seatSaves}");
+        Log.Info($"SEAT installed headless={ReplayClock.TestSeat} smooth={cfg.Smooth} fpsLimit={fpsLimit} performance={ReplayClock.PerformanceSeat} threads={cfg.Parallel} saves={seatSaves}");
     }
 
     static bool SeatSaveDirectory(ref string __result)
@@ -142,7 +143,24 @@ public sealed partial class Session
     {
         int buffered = seat?.Buffered ?? 0;
         if (!ReplayClock.TestSeat && checkedTick >= 0) MeasureDisplay(buffered);
+        if (ReplayClock.SmoothSeat && checkedTick >= 0) CheckInterpolationKey();
         return ReplayClock.SmoothSeat ? displayClock.FrameBudget(buffered, Driver.WallMs) : buffered > 6 ? 8 : 3;
+    }
+
+    // Smooth.End has restored every temporary position before Driver.OnFrame.
+    // Only change the next draw. Keep the physics, input and tick clocks intact.
+    void CheckInterpolationKey()
+    {
+        bool down = DXGame.Current.Focused && Replay.IsRealKeyDown(DXKeys.ControlKey) &&
+            Replay.IsRealKeyDown(DXKeys.ShiftKey) && Replay.IsRealKeyDown(DXKeys.J);
+        bool toggle = down && !interpolationKey;
+        interpolationKey = down;
+        if (!toggle) return;
+        Cfg.Smooth = !Cfg.Smooth;
+        Log.Info($"SEAT interpolation={Cfg.Smooth} tick={checkedTick}");
+        ShowNotice(Cfg.Smooth ? "单位插值已开启" : "单位插值已关闭", 2000);
+        // Start a fresh measurement window to keep the two modes comparable.
+        sampleAt = -1;
     }
 
     // Check before joining the current logic task. Its duration isn't known
@@ -175,7 +193,7 @@ public sealed partial class Session
             var peak = SeatStats.Peak;
             Log.Info($"SEAT DISPLAY fps={fps:F1} tps={tps:F1} smoothFrames={Smooth.Frames - sampleSmooth} " +
                 $"maxQueue={sampleQueue} maxFrameMs={peak.Gap:F1} over50ms={SeatStats.Over50} " +
-                $"maxReceiveGapMs={seat.TakeReceiveGap():F1} rttMs={rtt:F1} fpsLimit={fpsLimit} " +
+                $"maxReceiveGapMs={seat.TakeReceiveGap():F1} rttMs={rtt:F1} fpsLimit={fpsLimit} interpolation={Cfg.Smooth} " +
                 $"seatInputs={submitted} paintRequests={paintRequests} paintsServiced={paintsServiced} verified={checkedTick + 1}/{ticket.Ticks} " +
                 SeatStats.ViewAverages() + (peak.Gap > 33 ? " " + peak.Detail() : ""));
         }

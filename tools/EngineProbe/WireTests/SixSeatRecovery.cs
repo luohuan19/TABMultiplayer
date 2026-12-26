@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -9,6 +11,72 @@ using static TABMP.MP.AuthorityWire;
 
 static partial class Program
 {
+    static void ConnectSeats(TcpListener listener, Guid[] tokens, byte[] world, SeatConnection[] seats,
+                             TcpClient[] sockets, Peer[] peers)
+    {
+        int count = peers.Length;
+        for (int i = 0; i < count; i++)
+        {
+            tokens[i] = Guid.NewGuid();
+            var ticket = LoopbackSeat(listener, tokens[i], i + 1, count);
+            seats[i] = new SeatConnection(ticket, 111, world, recover: true);
+            Require(SpinWait.SpinUntil(listener.Pending, 5000));
+            sockets[i] = listener.AcceptTcpClient();
+            var hello = new Greeting(sockets[i], 0);
+            hello.Challenge(tokens, 111, world);
+            Require(hello.Index == i && hello.Confirm(peers, 0, RoomMs));
+            peers[i] = new Peer(sockets[i], (byte)(i + 1), 0, true, count, hello.RecoveryKey);
+            peers[i].Start();
+        }
+    }
+
+    // Isolate the work performed on Serve's simulation thread for an idle tick.
+    // Use real loopback readers/writers but keep their asynchronous work and
+    // the test's per-frame acknowledgement barrier outside the timed span.
+    static void MeasurePublication(int count)
+    {
+        const int warmup = 60, samples = 300;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var peers = new Peer[count];
+        var seats = new SeatConnection[count];
+        var sockets = new TcpClient[count];
+        var times = new double[samples];
+        try
+        {
+            ConnectSeats(listener, new Guid[count], new byte[32], seats, sockets, peers);
+            var clock = Stopwatch.StartNew();
+            for (int tick = 0; tick < warmup + samples; tick++)
+            {
+                while (clock.Elapsed.TotalMilliseconds < tick * 1000.0 / 30) Thread.Sleep(1);
+                ulong hash = 42UL + (ulong)tick;
+                long start = Stopwatch.GetTimestamp();
+                var orders = new List<NetCommand>();
+                foreach (var peer in peers) Require(peer.Take(tick) == null);
+                var packet = Complete(tick, hash, orders);
+                foreach (var peer in peers) peer.Publish(tick, hash, packet);
+                double ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                if (tick >= warmup) times[tick - warmup] = ms;
+                foreach (var seat in seats)
+                {
+                    Require(SpinWait.SpinUntil(() => seat.Buffered > 0, 5000));
+                    Require(seat.TryReceive(out var index, out var value, out var received));
+                    Require(index == tick && value == hash && received.Count == 0 && seat.Ack(index, value));
+                }
+                Require(SpinWait.SpinUntil(() => peers.All(p => p.VerifiedTick == tick), 5000));
+            }
+            Array.Sort(times);
+            Console.WriteLine(FormattableString.Invariant(
+                $"PUBLISH seats={count} samples={samples} meanMs={times.Average():F4} p95Ms={times[samples * 95 / 100 - 1]:F4}"));
+        }
+        finally
+        {
+            foreach (var seat in seats) seat?.Dispose();
+            foreach (var peer in peers) peer?.Dispose();
+            foreach (var socket in sockets) socket?.Dispose();
+        }
+    }
+
     static void SixSeatRecovery()
     {
         const int count = 6, last = count - 1, batch = 60;
@@ -50,19 +118,7 @@ static partial class Program
         {
             // Use the real admission greeting, retaining the physical sockets
             // so a single link can be shut down without disposing its Peer.
-            for (int i = 0; i < count; i++)
-            {
-                tokens[i] = Guid.NewGuid();
-                var ticket = LoopbackSeat(listener, tokens[i], i + 1, count);
-                seats[i] = new SeatConnection(ticket, 111, world, recover: true);
-                Wait(listener.Pending);
-                sockets[i] = listener.AcceptTcpClient();
-                var hello = new Greeting(sockets[i], 0);
-                hello.Challenge(tokens, 111, world);
-                Require(hello.Index == i && hello.Confirm(peers, 0, RoomMs));
-                peers[i] = new Peer(sockets[i], (byte)(i + 1), 0, true, count, hello.RecoveryKey);
-                peers[i].Start();
-            }
+            ConnectSeats(listener, tokens, world, seats, sockets, peers);
             Publish(0);
             for (int i = 0; i < count; i++) Verify(i, 0);
 
