@@ -49,7 +49,28 @@ def mayor_round(payload):
     return number
 
 
-def batches(data, ticks):
+def check_cancel_order(payload):
+    """Match Queue.Execute and the room's bounded BinaryWriter identity."""
+    if len(payload) < 13:
+        raise ValueError('Truncated cancel order')
+    entity, index, size = struct.unpack_from('<QiB', payload)
+    if not entity or index < -1:
+        raise ValueError('Invalid cancel target')
+    offset = 13
+    if size & 0x80:
+        # At most 512 UTF-8 bytes, so only one continuation is possible.
+        if len(payload) <= offset or not 1 <= payload[offset] <= 4:
+            raise ValueError('Invalid cancel identity length prefix')
+        size = (size & 0x7f) | (payload[offset] << 7)
+        offset += 1
+    if size > 512 or len(payload) != offset + size:
+        raise ValueError('Invalid cancel identity length')
+    identity = bytes(payload[offset:]).decode('utf-8')
+    if any(unicodedata.category(c) == 'Cc' for c in identity):
+        raise ValueError('Invalid cancel identity character')
+
+
+def batches(data, ticks, *, room=False):
     """Yield each complete batch, including the original bytes for a lossless split."""
     stream = memoryview(data)
     last_mayor_tick, last_round = -1, 0
@@ -80,13 +101,22 @@ def batches(data, ticks):
                     raise ValueError('Duplicate or out-of-order mayor choice')
                 last_mayor_tick, last_round = tick, number
                 events.append((tick, player, kind, seq))
+            elif room:
+                if phase or kind not in (6, 8):
+                    raise ValueError('Unsupported room order')
+                if kind == 6:  # RepairAll has no payload.
+                    if size:
+                        raise ValueError('Invalid repair-all order')
+                else:
+                    check_cancel_order(stream[:size])
+                events.append((tick, player, kind, seq))
             stream = stream[size:]
         yield tick, count, events, before[:len(before) - len(stream)]
 
 
-def read_hud(data, ticks):
+def read_hud(data, ticks, *, room=False):
     """Reject truncated command tails even if the normal replay reader ignored them."""
-    events = [event for _, _, group, _ in batches(data, ticks) for event in group]
+    events = [event for _, _, group, _ in batches(data, ticks, room=room) for event in group]
     if not events:
         raise ValueError('No phase-zero orders in recording')
     return events
@@ -99,6 +129,7 @@ def check_dispatch(events, log):
         raise ValueError('Dispatched orders differ from commands.bin')
     if any(failure in log for failure in ('Command execution failed', 'Replay: no HUD',
                                          'Replay of HudExecute failed', 'Replay of HudRightClick failed',
+                                         'Replay of RepairAll failed', 'CancelOrder failed',
                                          'ChooseMayor apply failed', 'ChooseMayor: no mayor window open')):
         raise ValueError('Command execution error')
 

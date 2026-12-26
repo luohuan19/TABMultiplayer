@@ -15,6 +15,7 @@ namespace TABMP.MP;
 // engine calls, including checking a deferred result, stay on the game thread.
 public sealed partial class Session
 {
+    internal static bool SeatCancelInstalled, SeatRepairInstalled;
     static string seatSaves;
     static int fpsLimit;
     SeatFrameLimiter limiter;
@@ -40,6 +41,8 @@ public sealed partial class Session
     {
         if (!cfg.SaveFilter || !SaveFilter.Installed)
             throw new InvalidOperationException("Seat requires the save filter");
+        if (!SeatCancelInstalled || !SeatRepairInstalled)
+            throw new InvalidOperationException("Seat requires both queue cancellation and repair-all hooks");
         UiText.Chinese = true;
         cfg.Smooth = ReplayClock.SmoothSeat;
         if (cfg.Smooth) cfg.EvenPhysics = true;
@@ -74,7 +77,8 @@ public sealed partial class Session
             throw new IOException("The game did not select the private save directory");
     }
 
-    internal string SeatStatus => Mayors.RoomRound > 0 && seat != null
+    internal string SeatStatus => seat?.Reconnecting == true ? "正在恢复连接，请稍候…" :
+        seat?.HostPaused == true ? "房主已暂停对局" : Mayors.RoomRound > 0 && seat != null
         ? "执政官投票 · " + (seat.PendingMayorRound == Mayors.RoomRound ? "已投票，等待队友" : "请选择一位候选人") +
             "  " + seat.MayorProgress(Mayors.RoomRound)
         : displayStatus ?? (ticket == null ? "TABMP 云端测试 · 正在载入" :
@@ -166,7 +170,7 @@ public sealed partial class Session
             // character changes. Keep the frequent update short and reusable.
             displayStatus = ReplayClock.SmoothSeat
                 ? $"{fps:F0} FPS   ·   模拟 {tps:F1} TPS   ·   延迟 {latency}"
-                : $"TABMP 云端测试 · 席位 {ticket.Slot}/{ticket.Players} · 已校验 {checkedTick + 1}/{ticket.Ticks} 帧{cap}\n" +
+                : $"TABMP 云端测试 · 席位 {ticket.Slot}/{ticket.Players} · 已校验 {checkedTick + 1}{(ticket.Ticks == 0 ? "" : "/" + ticket.Ticks)} 帧{cap}\n" +
                   $"画面 {fps:F0} FPS  ·  模拟 {tps:F1} 帧/秒  ·  主机延迟 {latency}";
             var peak = SeatStats.Peak;
             Log.Info($"SEAT DISPLAY fps={fps:F1} tps={tps:F1} smoothFrames={Smooth.Frames - sampleSmooth} " +
@@ -185,21 +189,15 @@ public sealed partial class Session
         SeatStats.ResetWindow();
     }
 
-    bool AcceptSeatOrders => seat != null && seat.Failure == null && checkedTick >= 0 &&
-        checkedTick < _lastTick && State == SessionState.Running && !EndGame.Active;
-
-    internal static bool BlockSeatCancel()
-    {
-        if (!ReplayClock.Seat || !LockstepRunning || Replay.Active || SimContext.InSim) return false;
-        Instance?.ShowNotice("云端测试暂不支持取消生产队列。", 3000);
-        return true;
-    }
+    bool AcceptSeatOrders => State == SessionState.Running && Lock != null && ProbeSubmit != null &&
+        seat != null && seat.Failure == null && checkedTick >= 0 && !seat.HostPaused && !seat.Reconnecting &&
+        seat.EndedAt == 0 && checkedTick < _lastTick && !EndGame.Active;
 
     void JoinSeat()
     {
         ticket = SeatTicket.Read(_recDir);
         if (!Replaying || Coop || Colonies.On || Lock.NextTick != 0 || Driver.TicksRun != 0 || Lock.CanRun(0) ||
-            _refCmds.Count != 0 || _refHashes.Count != 0 || _lastTick != ticket.Ticks - 1 || EndGame.Active)
+            _refCmds.Count != 0 || _refHashes.Count != 0 || _lastTick != AuthorityWire.Bound(ticket.Ticks) - 1 || EndGame.Active)
             throw new InvalidDataException("Expected a fresh, locked seat at tick zero");
         testOrders = ReplayClock.TestSeat && Environment.GetEnvironmentVariable("TABMP_SEAT_ORDERS") == "1";
         ReplayClock.PrepareDesktop();
@@ -213,12 +211,14 @@ public sealed partial class Session
         if (fpsLimit != 0) limiter = new SeatFrameLimiter(fpsLimit);
         var loaded = Checksum.Take(-1);
         File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
-        seat = new SeatConnection(ticket, SimContext.SessionSeed, StartingWorld(loaded));
+        seat = new SeatConnection(ticket, SimContext.SessionSeed, StartingWorld(loaded), recover: true);
         ProbeSubmit = (kind, data) =>
         {
             if (!AcceptSeatOrders || !seat.Submit(kind, data))
             {
-                ShowNotice("指令未提交。仅支持常规指令和右键操作，单次最多选中 128 个单位。", 3500);
+                ShowNotice(kind == CmdKind.CancelOrder ? "取消生产未提交，请检查队列后重试。" :
+                    kind == CmdKind.RepairAll ? "全部维修未提交，请稍后重试。" :
+                    "指令未提交。请稍后重试，单次最多选中 128 个单位。", 3500);
                 return;
             }
             if (ReplayClock.SmoothSeat) submitted++;
@@ -260,8 +260,10 @@ public sealed partial class Session
                 }
                 if (testOrders && tick % 90 == 10 * ticket.Slot && tick < _lastTick - 60)
                     Bot.ProbeOrder(this, (int)(tick / 90 % 3));
+                if (testOrders && tick == 35 && ticket.Slot == 1 && AcceptSeatOrders)
+                    Bot.ProbeSharedActions();
             }
-            if (checkedTick == _lastTick)
+            if (checkedTick == _lastTick || (seat.EndedAt > 0 && checkedTick + 1 == seat.EndedAt))
             {
                 if (seat.FinalAckSent) CompleteSeat();
                 return false;
@@ -300,6 +302,7 @@ public sealed partial class Session
         limiter = null;
         SeatStats.Stop();
         if (seat == null) return;
+        Log.Info($"SEAT RECONNECT restored={seat.Recoveries}");
         seat.Dispose();
         seat = null;
         if (SeatStats.Count > 0) Log.Info(SeatStats.Summary());
@@ -312,9 +315,9 @@ public sealed partial class Session
         if (seat.Outstanding > 0) Log.Warn($"SEAT unconfirmed orders={seat.Outstanding} at the time limit");
         CloseSeat();
         End("authority seat complete");
-        Log.Info($"SEAT COMPLETE slot={ticket.Slot} ticks={ticket.Ticks} elapsedMs={seatClock.ElapsedMilliseconds}");
+        Log.Info($"SEAT COMPLETE slot={ticket.Slot} ticks={checkedTick + 1} elapsedMs={seatClock.ElapsedMilliseconds}");
         Diag.Shutdown("authority seat complete");
-        File.WriteAllText(Path.Combine(_recDir, "verified.txt"), ticket.Ticks.ToString());
+        File.WriteAllText(Path.Combine(_recDir, "verified.txt"), (checkedTick + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
         Environment.Exit(0);
     }
 

@@ -27,6 +27,10 @@ def packages(directory, port, count=2):
 
 
 class PublicRoomTests(unittest.TestCase):
+    def test_unlimited_requires_managed_room(self):
+        with self.assertRaisesRegex(ValueError, 'managed'):
+            asyncio.run(room.serve(room.LOOPBACK, PUBLIC, 0, 8212, Path('.'), None, unlimited=True))
+
     def test_address_and_package_checks(self):
         for host in ('0.0.0.0', 'localhost', '::1', '224.0.0.1', '255.255.255.255'):
             with self.assertRaises(ValueError):
@@ -54,10 +58,13 @@ class PublicRoomTests(unittest.TestCase):
                 check.bind((room.LOOPBACK, 0))
         except PermissionError:
             self.skipTest('Local TCP sockets unavailable in this sandbox')
-        with TemporaryDirectory() as directory:
-            asyncio.run(asyncio.wait_for(self.exercise(Path(directory)), 15))
+        for managed, unlimited in ((False, False), (True, False), (True, True)):
+            with (self.subTest(managed=managed, unlimited=unlimited), TemporaryDirectory() as directory,
+                  patch.object(room, 'ADMISSION_SECONDS', 0 if managed else room.ADMISSION_SECONDS),
+                  patch.object(room, 'LIFETIME_SECONDS', 0 if unlimited else room.LIFETIME_SECONDS)):
+                asyncio.run(asyncio.wait_for(self.exercise(Path(directory), managed, unlimited), 15))
 
-    async def exercise(self, seats):
+    async def exercise(self, seats, managed, unlimited):
         connections = asyncio.Queue()
         backend = await asyncio.start_server(
             lambda r, w: connections.put_nowait((r, w)), room.LOOPBACK, 0)
@@ -66,7 +73,7 @@ class PublicRoomTests(unittest.TestCase):
         ready = asyncio.get_running_loop().create_future()
         clients = []
         server = asyncio.create_task(room.serve(
-            room.LOOPBACK, PUBLIC, 0, target, seats, ready.set_result))
+            room.LOOPBACK, PUBLIC, 0, target, seats, ready.set_result, managed=managed, unlimited=unlimited))
         try:
             done, _ = await asyncio.wait([ready, server], return_when=asyncio.FIRST_COMPLETED)
             if server in done:
@@ -117,7 +124,10 @@ class PublicRoomTests(unittest.TestCase):
                 self.assertTrue(connections.empty())
                 await room.close_stream(w)
 
-            for payload in (b'preflight', b'join' + bytes(range(256)) * 512):
+            payloads = [b'preflight', b'join' + bytes(range(256)) * 512]
+            if managed:
+                payloads.append(b'resume')
+            for payload in payloads:
                 r, w = await connect()
                 w.write(token[:1])
                 await w.drain()
@@ -127,7 +137,7 @@ class PublicRoomTests(unittest.TestCase):
                 self.assertEqual(await inner.readexactly(len(payload)), payload)
                 reply.write(b'answer')
                 self.assertEqual(await r.readexactly(6), b'answer')
-                if payload == b'preflight':
+                if payload != payloads[-1]:
                     reply.close()
                     self.assertEqual(await r.read(1), b'')
                     await room.close_stream(w)

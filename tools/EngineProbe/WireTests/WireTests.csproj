@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../AuthorityWire.cs" />
+    <Compile Include="../ResumeStream.cs" />
     <Compile Include="../MayorBallot.cs" />
     <Compile Include="../RoomProbe.cs" />
     <Compile Include="../RoomPassword.cs" />

@@ -30,7 +30,7 @@ def prepare(root):
                  'AuthorityWire', 'AuthorityBenchmark', 'EntityChecks', 'OrderTrace', 'Extension',
                  'AuthorityPacing', 'SeatPacing', 'SeatFrameStats', 'SeatFrameLimiter',
                  'DesktopSeat', 'SeatConnection', 'RoomProbe', 'MayorBallot', 'RoomMayors',
-                 'CloudImport', 'CloudSave', 'RoomPassword'):
+                 'CloudImport', 'CloudSave', 'RoomPassword', 'ResumeStream'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -47,7 +47,7 @@ def prepare(root):
     text = session.read_text(encoding='utf-8')
     for anchor, extra in [
         ('_lastTick = ((_refHashes.Count == 0) ? (-1) : _refHashes.Keys.Max());',
-         'if (ReplayClock.Streaming) _lastTick = Cfg.MaxTicks - 1;'),
+         'if (ReplayClock.Streaming) _lastTick = AuthorityWire.Bound(Cfg.MaxTicks) - 1;'),
         ('public void QueueCommand(CmdKind kind, byte[] data)\n\t{',
          'if (ProbeSubmit != null) { ProbeSubmit(kind, data); return; }'),
         ('private void StartContinueLoad()\n\t{', 'if (TryCloudLoad()) return;'),
@@ -62,6 +62,12 @@ def prepare(root):
         if text.count(old) != 1:
             raise ValueError(f'Unexpected {path.name} hook: {old}')
         path.write_text(text.replace(old, new), encoding='utf-8')
+
+    # A live room checks every hash against the incoming frame directly.
+    # Do not serialize the replay-only buckets, globals and world snapshots
+    # indefinitely. Retain the boundary count and the normal Checksum ring.
+    patch_once(session, 'Checksum.Snapshot snap = Checksum.Get(tick);',
+               'if (ReplayClock.Unlimited) { _compared++; return; }\n\t\tChecksum.Snapshot snap = Checksum.Get(tick);')
 
     # Supply commands to the benchmark one tick at a time via AuthorityStep.
     preload = 'Lock.Preload(_refCmds.Where('
@@ -144,15 +150,38 @@ def prepare(root):
     # Notices, the player list, and the classic two-line status keep their size.
     patch_once(lab / 'TABMP/Overlay.cs', '_infoW = 560f * _scale;',
                '_infoW = (ReplayClock.SmoothSeat ? 360f : 560f) * _scale;')
-    # Reject cancel actions unsupported by this protocol and fail closed if
-    # capture fails. Neither case may mutate a single replica on its own.
+    # GOG's veteran notification uses an exception filter that cannot
+    # be wrapped by Harmony on .NET Framework. Its only purpose is to
+    # silence other colonies. Shared-base seats never enable Colonies.
+    before(lab / 'TABMP.MP/ColonyHud.cs', 'MethodInfo methodInfo4 = G.M(item3);',
+           'if (item3.Contains("Human") && System.Environment.GetEnvironmentVariable("TABMP_ENGINE_PROBE") '
+           'is "desktop-authority" or "headless-seat" or "headless-authority") continue;')
+    # Patches.Install logs individual Harmony failures and continues. A seat
+    # must never start with a local-only cancel or repair button.
+    patches = lab / 'TABMP/Patches.cs'
+    for hook, flag in [('Queue.Patch(_h);', 'SeatCancelInstalled'),
+                       ('_h.Patch(Hud.RepairAll, Pre("RepairAll_Prefix"));', 'SeatRepairInstalled')]:
+        patch_once(patches, hook, hook + '\n\t\t\tSession.' + flag + ' = true;')
+    # The seat loads a replay but takes live clicks. Keep the original
+    # OrdersOnHold, Replay.Active and SimContext.InSim guards, the LAN
+    # serializer and the identity match on replay. Resolve the order inside
+    # the capture try block in case it disappeared while reading the queue.
     queue = lab / 'TABMP.MP/Queue.cs'
-    for args in ('CancelCurrentPrefix(object __instance)', 'CancelQueuedPrefix(object __instance, int __0)'):
-        head = 'private static bool ' + args + '\n\t{'
-        patch_once(queue, head, head + '\n\t\tif (Session.BlockSeatCancel()) return false;')
+    patch_once(queue, 'return !(Session.Instance?.Replaying ?? true);',
+               'return ReplayClock.Seat || !(Session.Instance?.Replaying ?? true);')
+    patch_once(queue, 'Queue_(__instance, -1, Identity(SafeCurrent(__instance)))',
+               'Queue_(__instance, -1, current: true)')
+    patch_once(queue, 'Queue_(__instance, __0, Identity(OrderCommand(__instance, __0)))',
+               'Queue_(__instance, __0, current: false)')
+    patch_once(queue, 'Queue_(object commandable, int index, string what)',
+               'Queue_(object commandable, int index, bool current)')
+    before(queue, 'DXEntity dXEntity = (commandable as DXComponent)?.Entity;',
+           'string what = Identity(current ? SafeCurrent(commandable) : OrderCommand(commandable, index));')
+    for failure in ('if (dXEntity == null)\n\t\t\t{\n\t\t\t\t', 'Log.Error("CancelOrder capture failed", e);\n\t\t\t'):
+        patch_once(queue, failure + 'return true;', failure + 'return !ReplayClock.Seat;')
     for action in ('HudExecute', 'HudRightClick', 'RepairAll'):
         error = f'Log.Error("{action} capture failed", e);\n\t\t\treturn '
-        patch_once(lab / 'TABMP/Patches.cs', error + 'true;', error + '!ReplayClock.Seat;')
+        patch_once(patches, error + 'true;', error + '!ReplayClock.Seat;')
     # Room seats verify every tick and retain their own start/end snapshots.
     # They never consume the replay's extra deflated history, which otherwise
     # runs synchronously on the game thread every second.

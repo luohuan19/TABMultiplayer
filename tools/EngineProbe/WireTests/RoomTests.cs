@@ -36,6 +36,7 @@ static partial class Program
     {
         CheckRoomWaits();
         PublicRoomChecks();
+        RecoveryChecks();
         Require(RoomMs == 600000 && LobbyMs == 180000);
         Require(RoomTunnel.Alias("test.room-1") == "test.room-1");
         foreach (string alias in new[] { "", "-V", "two words", "host:other", "room\n", new string('x', 64) })

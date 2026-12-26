@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installed as tools/cloud-host-v37.sh on the host. SSH stdout is either a
+# Installed as tools/cloud-host-v38.sh on the host. SSH stdout is either a
 # single archive or status markers, never Docker or room logs.
 set -euo pipefail
 umask 077
@@ -16,12 +16,12 @@ action=${1:-}
 id=${2:-}
 [[ $id =~ ^[0-9a-f]{32}$ ]] || fail '无效的存档 ID。'
 case $action in
-    upload|new|verify|save|fetch|collect) [[ $# == 2 ]] || fail '无效的请求。' ;;
+    upload|new|verify|save|fetch|collect|status|pause|resume|finish) [[ $# == 2 ]] || fail '无效的请求。' ;;
     start)
         [[ ( $# == 4 || $# == 6 || ( $# == 7 && $7 == 1 ) ||
              ( $# == 8 && $7 =~ ^[01]$ && $8 =~ ^[012]$ ) ) &&
-            $3 =~ ^[1-6]$ && $4 =~ ^[1-9][0-9]{2,5}$ ]] &&
-            (( $4 >= 240 && $4 <= 100000 )) || fail '无效的人数或帧数。'
+            $3 =~ ^[1-6]$ && $4 =~ ^(0|[1-9][0-9]{2,5})$ ]] &&
+            (( $4 == 0 || ($4 >= 240 && $4 <= 100000) )) || fail '无效的人数或帧数。'
         if (( $# >= 6 )); then
             [[ $5 =~ ^[0369]$ && $6 =~ ^[023468]$ ]] || fail '无效的延迟或线程数。'
         fi
@@ -78,12 +78,19 @@ if [[ $action == start ]]; then
     exec 7<"$base/input"
     flock -n 7 && [[ ! -e $base/room && ! -L $base/room && ! -e $base/container && ! -L $base/container ]] ||
         fail '此存档 ID 已开过房间，请重新上传。'
+    # Only public lobby metadata goes here. Keep passwords, tickets and
+    # machine-specific options out of the remote-control replies.
+    options=$(mktemp "$base/.options-XXXXXXXX")
+    printf '%s %s\n' "$3" "$4" >"$options"
+    mv -T "$options" "$base/options"
+    output=$(mktemp "$base/.launch-XXXXXXXX")
+    trap 'rm -f -- "$output"' EXIT
+    trap 'exit 130' HUP INT TERM
     [[ ! -e $base/password && ! -L $base/password ]] || fail '临时密码文件尚未释放。'
     if [[ ${7:-0} == 1 ]]; then
         # Only the flag is an SSH argument. The room helper consumes this
         # private file separately from the map, seat packages and snapshots.
-        trap 'rm -f -- "$base/password"' EXIT
-        trap 'exit 130' HUP INT TERM
+        trap 'rm -f -- "$output" "$base/password"' EXIT
         python3 -B -c '
 import os, sys, unicodedata
 data = sys.stdin.buffer.read(257)
@@ -95,13 +102,22 @@ with open(sys.argv[1], "xb") as stream:
     stream.write(data)
 ' "$base/password" 2>/dev/null || fail '请检查房间密码长度和字符。'
     fi
-    # Keep the failure reason in this shell and drain the room's output
-    # through cleanup. Only forward known markers, never raw diagnostic text.
-    shopt -s lastpipe
-    reason='房间未能正常运行，请检查云端运行日志。'
+    # The room owns the launch lock, password cleanup and lifecycle. The
+    # SSH command is only an observer: stdout closing must not end the game.
+    command -v setsid >/dev/null || fail '服务器缺少开房工具。'
     TABMP_CLOUD_ID=$id TABMP_CLOUD_DELAY=${5:-0} TABMP_CLOUD_THREADS=${6:-0} \
         TABMP_CLOUD_PRIVATE=${7:-0} TABMP_CLOUD_QUICK=${8:-0} \
-        bash tools/try-room-v37.sh "$3" "$4" --public </dev/null 2>&1 |
+        setsid --wait bash -c '
+            cleanup() { rm -f -- "cloud/$TABMP_CLOUD_ID/password"; }
+            trap cleanup EXIT
+            bash tools/try-room-v38.sh "$@"
+        ' cloud-room "$3" "$4" --public </dev/null >"$output" 2>&1 &
+    worker=$!
+    trap 'rm -f -- "$output"' EXIT
+    exec 7<&-
+    shopt -s lastpipe
+    reason='房间未能正常运行，请检查云端运行日志。'
+    tail -n +1 --follow --sleep-interval=.1 --pid="$worker" "$output" |
         while IFS= read -r line; do
             case $line in
                 TABMP_READY|TABMP_FINAL) printf '%s\n' "$line" ;;
@@ -109,7 +125,8 @@ with open(sys.argv[1], "xb") as stream:
                 TABMP_MULTI_BASE) reason='云端暂不支持独立基地，请选择共享基地存档。' ;;
                 TABMP_PREPARE_FAILED) reason='云端生成地图或读取存档失败，请核对设置与存档。' ;;
             esac
-        done || fail "$reason"
+        done
+    wait "$worker" || fail "$reason"
     exit 0
 fi
 
@@ -122,9 +139,34 @@ if [[ $action == fetch ]]; then
     exec python3 -B tools/cloud_archive.py send "$base/saves/$req"
 fi
 
+# Allow a reopened host window to check an already archived room even after
+# Docker removed the container. The marker is only published on clean exit.
+if [[ $action == status ]]; then
+    if [[ -e $base/finished || -L $base/finished ]]; then
+        last=$(metadata "$base/finished" "$revision") &&
+            [[ $(metadata "$base/latest" "$revision") == "$last" ]] &&
+            directory "$base/saves/$last" && regular "$base/saves/$last/session.zxsav" &&
+            regular "$base/saves/$last/session.zxcheck" || fail '末帧存档信息不完整。'
+        echo TABMP_FINAL
+        exit 0
+    fi
+    # A status check must never read the next room's container or tickets.
+    if [[ ! -e $base/room || ! -L current || $(readlink current) != "$(metadata "$base/room" '^logs/room-[A-Za-z0-9]{8}$')" ]]; then
+        if directory "$base/input"; then
+            exec 7<"$base/input"
+            if ! flock -n 7; then
+                if [[ -f $base/closing ]]; then echo TABMP_ENDING; exit 0; fi
+                fail '房间尚未就绪，请稍后重试。'
+            fi
+        fi
+        echo TABMP_CLOSED
+        exit 0
+    fi
+fi
+
 # Serialize user saves with the automatic final collection. Never hold the
 # lock across an SSH download, which can take much longer than a local save.
-if [[ $action != verify ]]; then
+if [[ $action != verify && $action != status ]]; then
     exec 8<"$base"
     flock -w 210 8 || fail '上一次保存尚未完成，请稍后重试。'
 fi
@@ -133,7 +175,7 @@ room=$(metadata "$base/room" '^logs/room-[A-Za-z0-9]{8}$') || fail '房间记录
 [[ -d logs && ! -L logs && -d $room && ! -L $room ]] &&
     bound=$(metadata "$room/container.id" '^[0-9a-f]{64}$') && [[ $bound == "$c" ]] ||
     fail '房间记录不匹配。'
-if [[ $action == save || $action == verify ]]; then
+if [[ $action != collect ]]; then
     [[ -L current && $(readlink current) == "$room" ]] || fail '房间已关闭，请取回最近一次存档。'
 fi
 format='{{.Id}} {{index .Config.Labels "tabmp.check"}} {{index .Config.Labels "tabmp.cloud"}} {{index .Config.Labels "tabmp.room"}} {{.State.Running}}'
@@ -152,16 +194,82 @@ inside() {
     '"$script" cloud "$@" </dev/null 2>/dev/null
 }
 
-if [[ $action == save ]]; then
+if [[ $action == status ]]; then
+    state=$(inside 10 '
+        if [[ -e finish.request || -e finished ]]; then echo TABMP_ENDING
+        elif [[ ! -f started || -L started || $(stat -c %s started) != 1 || $(<started) != 1 ]]; then echo TABMP_LOBBY
+        else
+            if [[ -f paused && ! -L paused ]]; then printf TABMP_PAUSED; else printf TABMP_RUNNING; fi
+            if [[ -f finish.failed && ! -L finish.failed && $(stat -c %s finish.failed) == 1 && $(<finish.failed) == 1 ]]; then printf _FAILED; fi
+        fi
+    ') && [[ $state =~ ^TABMP_(ENDING|LOBBY|(PAUSED|RUNNING)(_FAILED)?)$ ]] || fail '无法读取房间状态。'
+    options=$(metadata "$base/options" '^[1-6] (0|[1-9][0-9]{2,5})$') &&
+        (( ${options#* } == 0 || (${options#* } >= 240 && ${options#* } <= 100000) )) ||
+        fail '无法读取房间参数。'
+    printf '%s\nTABMP_OPTIONS %s\n' "${state%_FAILED}" "$options"
+    if [[ $state == *_FAILED ]]; then echo TABMP_FINISH_FAILED; fi
+    exit 0
+fi
+
+if [[ $action != collect ]]; then
     # Publishing tickets starts the lobby. Only the first verified tick
     # makes the engine ready to consume an in-game save request.
     inside 10 '
         [[ -f started && ! -L started && $(stat -c %s started) == 1 && $(<started) == 1 ]]
-    ' >/dev/null || fail '对局尚未开始，请等待所有玩家入场后再保存。'
+    ' >/dev/null || {
+        if [[ $action == save ]]; then fail '对局尚未开始，请等待所有玩家入场后再保存。'; fi
+        fail '对局尚未开始，请等待所有玩家入场。'
+    }
+fi
+if [[ $action == pause || $action == resume || $action == finish ]]; then
+    # Do not trust an existing marker, and never replace an unexpected
+    # object. Pause/resume only acknowledge a state seen by the engine.
+    state=$(inside 30 '
+        set -C
+        umask 077
+        mark() {
+            if [[ -e $1 || -L $1 ]]; then
+                [[ -f $1 && ! -L $1 && $(stat -c %s "$1") == 1 && $(<"$1") == 1 ]] || exit 1
+            else
+                [[ ! -e $1.tmp && ! -L $1.tmp ]] || exit 1
+                printf 1 >"$1.tmp"
+                mv -T "$1.tmp" "$1"
+            fi
+        }
+        if [[ $1 == finish ]]; then
+            if [[ -e finish.failed || -L finish.failed ]]; then
+                [[ -f finish.failed && ! -L finish.failed ]] || exit 1
+                unlink finish.failed
+            fi
+            mark finish.request
+            echo TABMP_ENDING
+            exit 0
+        fi
+        [[ ! -e finish.request && ! -L finish.request && ! -e finished ]] || exit 1
+        if [[ $1 == pause ]]; then
+            mark pause.request
+        elif [[ -e pause.request || -L pause.request ]]; then
+            [[ -f pause.request && ! -L pause.request ]] || exit 1
+            unlink pause.request
+        fi
+        while (( SECONDS < 20 )); do
+            [[ ! -L paused && ! -e finish.request && ! -e finished ]] || exit 1
+            if [[ $1 == pause && -f paused ]]; then echo TABMP_PAUSED; exit 0; fi
+            if [[ $1 == resume && ! -e paused ]]; then echo TABMP_RUNNING; exit 0; fi
+            sleep .15
+        done
+        exit 1
+    ' "$action") && [[ $state =~ ^TABMP_(ENDING|PAUSED|RUNNING)$ ]] ||
+        fail '房间尚未确认操作，请刷新状态后重试。'
+    printf '%s\n' "$state"
+    exit 0
+fi
+if [[ $action == save ]]; then
     req=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
     [[ $req =~ ^[0-9a-f]{32}$ ]] || fail '无法创建保存请求。'
     inside 130 '
         umask 077
+        [[ ! -e finish.request && ! -L finish.request && ! -e finished ]] || exit 1
         [[ ! -e save.request && ! -L save.request && ! -e saves/$1 ]] || exit 1
         [[ ! -e save.request.tmp && ! -L save.request.tmp ]] || exit 1
         set -C
@@ -173,8 +281,7 @@ if [[ $action == save ]]; then
                   $(<save.failed) == "$1" ]]; then exit 1; fi
             # A request racing with the last tick must release the lock so
             # the cleanup can collect the final checkpoint before shutdown.
-            if [[ -f latest && ! -L latest && $(stat -c %s latest) -le 6 &&
-                  $(<latest) == final ]]; then exit 1; fi
+            if [[ -f finished && ! -L finished ]]; then exit 1; fi
             sleep 0.25
         done
         exit 1

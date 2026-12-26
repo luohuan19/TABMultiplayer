@@ -132,8 +132,7 @@ class IsolatedBuild(TestCase):
             self.assertIn('!CloudImport.ValidInput(cfg.Continue)', recording)
             self.assertLess(recording.index('CloudImport.TryPrepare(session)'), recording.index('SetLocalPaused(false)'))
             self.assertIn('if (ReplayClock.Seat) CheckSeatSaveDirectory(path);', seat)
-            self.assertEqual((mod / 'TABMP/Patches.cs').read_text().count('return !ReplayClock.Seat;'), 3)
-            self.assertEqual((mod / 'TABMP.MP/Queue.cs').read_text().count('Session.BlockSeatCancel()'), 2)
+            self.check_room_actions(mod, root / 'mod/TABMP.LS2')
             driver = (mod / 'TABMP.Sim/Driver.cs').read_text()
             self.assertLess(driver.index('DeferredRanFor = i;'), driver.index('s.SeatBoundary(i)'))
             self.assertLess(driver.index('s.SeatBoundary(i)'), driver.index('if (!ls.CanRun(i))'))
@@ -190,3 +189,38 @@ class IsolatedBuild(TestCase):
             ref = ElementTree.parse(mod / 'TABMP.LS2.csproj').findtext('.//HintPath')
             self.assertEqual((mod / ref.replace('$(MSBuildThisFileDirectory)', '')).resolve(),
                              (root / 'refs/DXVision.woven.dll').resolve())
+
+    def check_room_actions(self, mod, original):
+        # A room reuses the LAN capture and replay code even though its
+        # opening state was loaded as a replay. Only local clicks are sent.
+        queue = (mod / 'TABMP.MP/Queue.cs').read_text()
+        patches = (mod / 'TABMP/Patches.cs').read_text()
+        desktop = (mod / 'DesktopSeat.cs').read_text()
+        session = (mod / 'TABMP.MP/Session.cs').read_text()
+        self.assertNotIn('BlockSeatCancel', queue + desktop)
+        self.assertIn('if (!SeatCancelInstalled || !SeatRepairInstalled)', desktop)
+        self.assertIn('Queue.Patch(_h);\n\t\t\tSession.SeatCancelInstalled = true;', patches)
+        self.assertIn('Pre("RepairAll_Prefix"));\n\t\t\tSession.SeatRepairInstalled = true;', patches)
+        self.assertIn('if (ReplayClock.Seat && !Replay.Active && !SimContext.InSim) '
+                      'return s?.AcceptSeatOrders != true;', session)
+        self.assertIn('Lock != null && ProbeSubmit != null', desktop)
+        self.assertIn('Session.LockstepRunning && !Replay.Active && !SimContext.InSim', queue)
+        self.assertIn('return ReplayClock.Seat || !(Session.Instance?.Replaying ?? true);', queue)
+        self.assertEqual(queue.count('if (Session.OrdersOnHold)'), 2)
+        self.assertIn('Queue_(__instance, -1, current: true)', queue)
+        self.assertIn('Queue_(__instance, __0, current: false)', queue)
+        capture = queue.split('private static bool Queue_(', 1)[1].split('private static object SafeCurrent', 1)[0]
+        self.assertLess(capture.index('try'), capture.index('Identity(current ?'))
+        self.assertIn('Session.Instance.QueueCommand(CmdKind.CancelOrder, memoryStream.ToArray());', capture)
+        self.assertEqual(capture.count('return !ReplayClock.Seat;'), 2)
+        self.assertNotIn('return true;', capture)
+        repair = patches.split('private static bool RepairAll_Prefix()', 1)[1].split('private static string SlotText', 1)[0]
+        self.assertIn('if (Session.OrdersOnHold)', repair)
+        self.assertIn('if (!Session.LockstepRunning || Replay.Active)', repair)
+        self.assertIn('Session.Instance.QueueCommand(CmdKind.RepairAll, new byte[0]);', repair)
+        self.assertEqual(patches.count('return !ReplayClock.Seat;'), 3)
+        self.assertIn('return !ReplayClock.Seat;', repair)
+        for file in ('TABMP.MP/Queue.cs', 'TABMP/Patches.cs'):
+            self.assertNotIn('ReplayClock.Seat', (original / file).read_text())
+        execute = 'public static void Execute(byte[] data)'
+        self.assertEqual(queue.split(execute, 1)[1], (original / 'TABMP.MP/Queue.cs').read_text().split(execute, 1)[1])

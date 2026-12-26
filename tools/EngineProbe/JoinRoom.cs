@@ -66,6 +66,8 @@ internal static class JoinRoom
 
     static string Number(int n) { return n.ToString(CultureInfo.InvariantCulture); }
 
+    static string Duration(int ticks) => ticks == 0 ? "不限时" : "最多 " + Number(ticks) + " 帧";
+
     static int FrameLimit(string text)
     {
         foreach (int value in FpsOptions)
@@ -95,7 +97,8 @@ internal static class JoinRoom
         return new Seat {
             Token = token, Ticket = bytes,
             Slot = Integer(v[1], 1, players, "席位号"), Players = players,
-            Ticks = Integer(v[3], 240, 100000, "模拟帧数"), Port = Integer(v[4], 1, 65535, "服务端端口")
+            Ticks = v[3] == "0" ? 0 : Integer(v[3], 240, 100000, "模拟帧数"),
+            Port = Integer(v[4], 1, 65535, "服务端端口")
         };
     }
 
@@ -343,12 +346,16 @@ internal static class JoinRoom
             if (request.TestOrders) info.EnvironmentVariables["TABMP_SEAT_ORDERS"] = "1";
             using (var child = Process.Start(info))
             {
-                progress("游戏已启动，席位 " + seat.Slot + "，本次共 " + seat.Ticks + " 帧。请保持此窗口打开。");
+                progress("游戏已启动，席位 " + seat.Slot + "，" + Duration(seat.Ticks) + "。请保持此窗口打开。");
                 child.WaitForExit();
                 string result = Path.Combine(start, "verified.txt");
-                if (child.ExitCode == 0 && File.Exists(result) && File.ReadAllText(result) == Number(seat.Ticks))
+                // The engine only writes verified.txt after the server's
+                // last frame. A host can finish a timed room early.
+                if (child.ExitCode == 0 && File.Exists(result) && new FileInfo(result).Length <= 19 &&
+                    long.TryParse(File.ReadAllText(result), NumberStyles.None, CultureInfo.InvariantCulture, out long actual) &&
+                    actual > 0 && (seat.Ticks == 0 || actual <= seat.Ticks))
                 {
-                    progress("本机已通过全部 " + seat.Ticks + " 帧校验。" + DisplayReport(mod));
+                    progress("本机已通过全部 " + actual + " 帧校验。" + DisplayReport(mod));
                     return 0;
                 }
                 int code = child.ExitCode == 0 ? 3 : child.ExitCode;
@@ -443,7 +450,7 @@ internal static class JoinRoom
                     return "连接超时。请确认房间仍在等待玩家，且网络连接正常。";
                 if (line.Contains("InvalidDataException") || line.Contains("protocol"))
                     return "席位或房间数据不一致，请检查版本及席位包。";
-                return "与房间的连接已中断。请确认房间仍可加入，已用过的席位无法重连。";
+                return "与房间的连接已中断。请联系房主确认当前进度和房间状态。";
             }
         }
         catch (IOException) { }
@@ -693,7 +700,7 @@ internal static class JoinRoom
                 ? "只使用房主私发的本局席位 ZIP。地址、端口和证书指纹从包中读取。留空 ZIP 时仅用 SSH 取票，游戏经公网直连。"
                 : "输入游戏服务器的 NetBird IPv4，端口可留空。选择席位 ZIP 即可直连。留空 ZIP 时仅用 SSH 获取席位，游戏走 NetBird。";
             seatInfo.Text = preview == null ? "" :
-                "已选席位 " + preview.Slot + " / " + preview.Players + "，共 " + preview.Ticks + " 帧。";
+                "已选席位 " + preview.Slot + " / " + preview.Players + "，" + Duration(preview.Ticks) + "。";
             status.Text = "";
             results.Visible = false;
             join.Enabled = check.Enabled = false;

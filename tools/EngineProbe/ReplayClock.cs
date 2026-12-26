@@ -28,6 +28,7 @@ internal static class ReplayClock
     internal static bool Benchmark { get; private set; }
     internal static bool Extending { get; private set; }
     internal static bool Sampling { get; private set; }
+    internal static bool Unlimited { get; private set; }
     internal static bool Optimize => Streaming && !Seat && !AuthorityBenchmark.Baseline;
     internal static Func<DXEntity, bool> IsUnit { get; private set; }
 
@@ -49,11 +50,14 @@ internal static class ReplayClock
         headless = (Streaming && (!Seat || TestSeat)) || warmProjectile || recording || capture || resume || recover ||
                    mode == "headless" || mode == "headless-fast";
         if (!headless && !Seat && mode != "clock" && mode != "clock-fast") return;
-        if (cfg.Mode != (recording ? Mode.Record : Mode.Replay) || cfg.MaxTicks <= 0 || cfg.MaxTicks > 100000 ||
+        Unlimited = cfg.MaxTicks == 0 && (Seat || (mode == "headless-authority" &&
+            Environment.GetEnvironmentVariable("TABMP_AUTHORITY_ROOM") == "1" &&
+            !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TABMP_CLOUD_STORAGE"))));
+        if (cfg.Mode != (recording ? Mode.Record : Mode.Replay) || (!Unlimited && cfg.MaxTicks <= 0) || cfg.MaxTicks > 100000 ||
             cfg.LiveInput || cfg.CameraJitter != 0 || !cfg.QuitAtEnd || cfg.ResultDialog)
             throw new InvalidOperationException("The clock probe requires a bounded unattended offline run.");
         if (recording) ProbeRecording.Validate(cfg);
-        if (Streaming && ((!Benchmark && cfg.MaxTicks < 240) || cfg.ChecksumInterval != 1 || cfg.Bot ||
+        if (Streaming && ((!Benchmark && !Unlimited && cfg.MaxTicks < 240) || cfg.ChecksumInterval != 1 || cfg.Bot ||
                           cfg.TwoProcess || !string.IsNullOrEmpty(cfg.Reference)))
             throw new InvalidOperationException("Authority probe requires a fresh baseline and per-tick checksums.");
         if (Streaming && !Seat) AuthorityBenchmark.Configure(cfg, Benchmark);

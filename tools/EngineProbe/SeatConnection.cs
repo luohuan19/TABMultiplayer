@@ -36,7 +36,7 @@ internal sealed class SeatTicket
         Token = token;
         Players = Number(lines[2], 1, AuthorityWire.MaxPlayers);
         Slot = Number(lines[1], 1, Players);
-        Ticks = Number(lines[3], 240, 100000);
+        Ticks = lines[3] == "0" ? 0 : Number(lines[3], 240, 100000);
         Port = Number(lines[4], 1, 65535);
         string local = Environment.GetEnvironmentVariable("TABMP_SEAT_PORT");
         if (!string.IsNullOrEmpty(local)) Port = Number(local, 1, 65535);
@@ -156,7 +156,14 @@ internal sealed class SeatConnection : IDisposable
     int outstanding, closed;
     int decidedMayorRound;
     string failure;
+    const long FinishMessage = -3;
+    long endedAt;
+    int finishQueued;
     volatile bool finalAckSent;
+    internal volatile bool HostPaused;
+    internal long EndedAt => Interlocked.Read(ref endedAt);
+    internal bool Reconnecting => (Volatile.Read(ref transport) as ResumeStream)?.Recovering == true;
+    internal int Recoveries => (Volatile.Read(ref transport) as ResumeStream)?.Restored ?? 0;
 
     internal string Failure => Volatile.Read(ref failure);
     internal int Buffered => frames.Count;
@@ -197,12 +204,12 @@ internal sealed class SeatConnection : IDisposable
             throw new InvalidDataException("Voting reply queue full");
     }
 
-    internal SeatConnection(SeatTicket ticket, ulong seed, byte[] start)
+    internal SeatConnection(SeatTicket ticket, ulong seed, byte[] start, bool recover = false)
     {
         this.ticket = ticket ?? throw new ArgumentNullException(nameof(ticket));
         if (start == null || start.Length != 32) throw new InvalidDataException("Invalid starting world digest");
         byte[] digest = (byte[])start.Clone();
-        Start(() => Read(seed, digest));
+        Start(() => Read(seed, digest, recover));
     }
 
     void Start(Action work)
@@ -214,14 +221,31 @@ internal sealed class SeatConnection : IDisposable
         }) { IsBackground = true }.Start();
     }
 
-    void Read(ulong seed, byte[] digest)
+    void Read(ulong seed, byte[] digest, bool recover)
     {
         var stream = RoomProbe.Connect(socket, ticket.Address, ticket.Port, 10000, ticket.Gateway);
         // Both threads must retain the same TLS stream through the final ACK,
         // which is sent after this reader has received the last frame.
         Interlocked.Exchange(ref transport, stream);
         if (Closed) { Interlocked.Exchange(ref transport, null)?.Dispose(); return; }
-        AuthorityWire.JoinSeat(stream, ticket.Token, seed, digest, ticket.Ticks, ticket.Slot, ticket.Players);
+        Guid key = AuthorityWire.JoinSeat(stream, ticket.Token, seed, digest, ticket.Ticks, ticket.Slot, ticket.Players);
+        if (recover)
+        {
+            stream = new ResumeStream(stream, timeout => {
+                var replacement = new TcpClient(AddressFamily.InterNetwork);
+                try
+                {
+                    var watch = Stopwatch.StartNew();
+                    var connected = RoomProbe.Connect(replacement, ticket.Address, ticket.Port, timeout, ticket.Gateway);
+                    RoomProbe.Authenticate(connected, key, ticket.Slot, ticket.Players, ticket.Ticks,
+                        typeof(AuthorityWire).Module.ModuleVersionId, seed, digest, RoomProbe.Remaining(watch, timeout));
+                    return connected;
+                }
+                catch { replacement.Close(); throw; }
+            });
+            Interlocked.Exchange(ref transport, stream);
+            if (Closed) { Interlocked.Exchange(ref transport, null)?.Dispose(); return; }
+        }
         Start(() => Write(stream));
         var reader = new BinaryReader(stream);
         Action<long> echo = tick => rtt.Echo(tick, Stopwatch.GetTimestamp());
@@ -233,12 +257,20 @@ internal sealed class SeatConnection : IDisposable
             last = 0; // An intentional vote pause is not a frame delivery gap.
         };
         Action<uint> saving = serial => { ReplyToPause(serial); last = 0; };
+        Action<uint> paused = serial => { ReplyToPause(serial); HostPaused = true; last = 0; };
         Action<byte[]> offered = pair => Volatile.Write(ref Candidates, pair);
-        for (long tick = 0; tick < ticket.Ticks && !Closed; tick++)
+        for (long tick = 0; tick < AuthorityWire.Bound(ticket.Ticks) && !Closed; tick++)
         {
-            if (tick <= 2) stream.ReadTimeout = tick == 0 ? 615000 : tick == 1 ? 30000 : 10000;
+            if (tick <= 2) stream.ReadTimeout = tick == 0 ? 615000 : tick == 1 ? 30000 : recover ? 4000 : 10000;
             var orders = AuthorityWire.Receive(reader, tick, ticket.Players, ref sequence, out ulong hash, echo,
-                                               room: true, voteWait: heartbeat, offer: offered, saving: saving);
+                                               room: true, voteWait: heartbeat, offer: offered, saving: saving, paused: paused, allowFinish: true);
+            if (orders == null)
+            {
+                Interlocked.Exchange(ref endedAt, tick);
+                TryFinish();
+                return;
+            }
+            HostPaused = false;
             // Measure completed reads, including any local reader scheduling
             // delay. Exclude both handshake barriers from the live stream.
             long now = Stopwatch.GetTimestamp();
@@ -250,6 +282,15 @@ internal sealed class SeatConnection : IDisposable
         }
     }
 
+    void TryFinish()
+    {
+        long next = EndedAt;
+        if (next > 0 && next == Interlocked.Read(ref verified) + 1 &&
+            Interlocked.CompareExchange(ref finishQueued, 1, 0) == 0 &&
+            !outgoing.TryAdd((FinishMessage, (ulong)next, 0, default, null)))
+            Close("Cannot acknowledge room end");
+    }
+
     void Write(Stream stream)
     {
         using var packet = new MemoryStream(1200);
@@ -258,20 +299,22 @@ internal sealed class SeatConnection : IDisposable
         {
             if (Closed) return;
             packet.Position = 0;
-            if (message.Tick == VoteReplyMessage)
+            if (message.Tick == FinishMessage)
+                AuthorityWire.FinishReply(writer, (long)message.Hash);
+            else if (message.Tick == VoteReplyMessage)
             {
                 AuthorityWire.VoteReply(writer, message.Request);
                 Interlocked.Decrement(ref queuedVoteReplies);
             }
             else if (message.Data == null)
             {
-                bool echo = AuthorityWire.EchoDue(message.Tick, ticket.Ticks) &&
+                bool echo = AuthorityWire.EchoDue(message.Tick, AuthorityWire.Bound(ticket.Ticks)) &&
                             rtt.Begin(message.Tick, Stopwatch.GetTimestamp());
                 AuthorityWire.Ack(writer, message.Tick, message.Hash, echo);
             }
             else AuthorityWire.Submit(writer, message.Request, message.Kind, message.Data);
             stream.Write(packet.GetBuffer(), 0, (int)packet.Position);
-            if (message.Tick == ticket.Ticks - 1)
+            if (message.Tick == FinishMessage || message.Tick == AuthorityWire.Bound(ticket.Ticks) - 1)
             {
                 finalAckSent = true;
                 return;
@@ -322,7 +365,8 @@ internal sealed class SeatConnection : IDisposable
             }
         }
         catch (InvalidOperationException) when (Closed) { return false; }
-        verified = tick;
+        Interlocked.Exchange(ref verified, tick);
+        TryFinish();
         return true;
     }
 
@@ -330,14 +374,14 @@ internal sealed class SeatConnection : IDisposable
     {
         // Keep ACK 0 ahead of every input in the same FIFO. Limit all
         // unconfirmed requests, including those already sent over TCP.
-        if (Closed || verified < 0 || received == ticket.Ticks - 1) return false;
+        if (Closed || HostPaused || Reconnecting || EndedAt != 0 || verified < 0 || received == AuthorityWire.Bound(ticket.Ticks) - 1) return false;
         int round = 0;
         if (kind == CmdKind.ChooseMayor)
         {
             if (PendingMayorRound != 0 || !AuthorityWire.ValidMayor(data, out round) || round <= decidedMayorRound)
                 return false;
         }
-        else if (outstanding >= AuthorityWire.PendingLimit || !AuthorityWire.ValidHud(kind, data)) return false;
+        else if (outstanding >= AuthorityWire.PendingLimit || !AuthorityWire.ValidRoomOrder(kind, data)) return false;
         try
         {
             if (!outgoing.TryAdd((-1, 0, request + 1, kind, (byte[])data.Clone()))) return false;

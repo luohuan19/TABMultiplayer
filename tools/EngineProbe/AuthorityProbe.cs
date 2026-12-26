@@ -28,7 +28,7 @@ public sealed partial class Session
         if (players < (PlayerRoom ? 1 : 2) || players > AuthorityWire.MaxPlayers || slot < 0 || slot > players ||
             (PlayerRoom && slot != 0) ||
             !Replaying || Coop || _refHashes.Count != 0 || _refCmds.Count != 0 ||
-            Lock.NextTick != 0 || _lastTick != limit - 1 || EndGame.Active)
+            Lock.NextTick != 0 || _lastTick != AuthorityWire.Bound(limit) - 1 || EndGame.Active)
             throw new InvalidOperationException("Expected an empty, tick-zero authority run");
 
         string room = Path.GetDirectoryName(_recDir);
@@ -37,7 +37,7 @@ public sealed partial class Session
         byte[] initial = StartingWorld(loaded);
         Log.Info($"AUTH READY slot={slot} players={players} start={loaded.Hash:X16}");
         Log.Info($"AUTH ENGINE slot={slot} optimized={ReplayClock.Optimize} workers={AuthorityBenchmark.Workers}");
-        if (slot == 0) Serve(game, room, players, initial, limit);
+        if (slot == 0) limit = Serve(game, room, players, initial, limit);
         else Follow(game, room, slot, players, initial, limit);
 
         NullPlatform.Report();
@@ -106,10 +106,11 @@ public sealed partial class Session
         }
     }
 
-    static void Lobby(string room, AuthorityWire.Peer[] peers, byte[] initial, long limit)
+    static IDisposable Lobby(string room, AuthorityWire.Peer[] peers, byte[] initial, long limit)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         var tickets = new Guid[peers.Length];
+        bool retain = false;
         listener.Start(PlayerRoom ? AuthorityWire.MaxPlayers * 4 : peers.Length);
         try
         {
@@ -139,12 +140,17 @@ public sealed partial class Session
                 Log.Info($"AUTH ADMITTED slot={slot} joined={joined}/{peers.Length}");
             }
             if (PlayerRoom)
-                AuthorityWire.AdmitRoom(listener, tickets, peers, SimContext.SessionSeed, initial, limit, Admitted);
+                AuthorityWire.AdmitRoom(listener, tickets, peers, SimContext.SessionSeed, initial, limit, Admitted,
+                    recover: true);
             else
                 AdmitLoopback(listener, tickets, peers, initial, limit, Admitted);
+            foreach (var peer in peers) peer.Start();
+            if (!PlayerRoom) return null;
+            var recovery = AuthorityWire.KeepListening(listener, peers, SimContext.SessionSeed, initial, limit);
+            retain = true;
+            return recovery;
         }
-        finally { listener.Stop(); }
-        foreach (var peer in peers) peer.Start();
+        finally { if (!retain) listener.Stop(); }
     }
 
     static void AdmitLoopback(TcpListener listener, Guid[] tickets, AuthorityWire.Peer[] peers,
@@ -194,14 +200,16 @@ public sealed partial class Session
         due += 1000.0 / 30;
     }
 
-    void Serve(DXGame game, string room, int players, byte[] initial, long limit)
+    long Serve(DXGame game, string room, int players, byte[] initial, long limit)
     {
         var peers = new AuthorityWire.Peer[players];
         try
         {
-            Lobby(room, peers, initial, limit);
-            using var csv = new StreamWriter(Path.Combine(_runDir, "progress.csv"));
-            using var journal = new BinaryWriter(File.Create(Path.Combine(_runDir, "commands.bin")));
+            using var listener = Lobby(room, peers, initial, limit);
+            using var csv = limit == 0 ? null : new StreamWriter(Path.Combine(_runDir, "progress.csv"));
+            using var journal = limit == 0 ? null : new BinaryWriter(File.Create(Path.Combine(_runDir, "commands.bin")));
+            limit = AuthorityWire.Bound(limit);
+            bool finished = false;
             uint sequence = 0;
             int delay = 0;
             if (PlayerRoom)
@@ -218,7 +226,10 @@ public sealed partial class Session
             for (long tick = 0; tick < limit; tick++)
             {
                 if (PlayerRoom && peers.All(p => p.Failure != null))
+                {
+                    if (tick > 0) SaveCloudBoundary(game, tick, true);
                     throw new IOException("All room participants disconnected");
+                }
                 NetCommand decision = null;
                 if (PlayerRoom && tick > 0 && Mayors.RoomRound > 0)
                 {
@@ -245,16 +256,22 @@ public sealed partial class Session
                     PlayerRoom && Mayors.RoomRound > 0 ? Mayors.RoomChoice(0) : null);
                 pacing?.Observe(tick, physics, orders.Count != 0,
                     (clock.ElapsedTicks - begin) * 1000.0 / Stopwatch.Frequency);
-                if (orders.Count != 0)
+                if (journal != null && orders.Count != 0)
                 {
                     journal.Write(tick);
                     journal.Write((byte)0);
                     NetCommand.WriteList(journal, orders);
                 }
                 foreach (var peer in peers) peer.Publish(tick, hash, packet);
-                csv.WriteLine($"{tick},{clock.ElapsedMilliseconds}," + string.Join(",", peers.Select(p => p.VerifiedTick)));
-                if (PlayerRoom && tick > 0 && tick + 1 < limit && tick % 10 == 0)
-                    SaveCloudBoundary(game, tick + 1, false, peers, clock);
+                csv?.WriteLine($"{tick},{clock.ElapsedMilliseconds}," + string.Join(",", peers.Select(p => p.VerifiedTick)));
+                if (PlayerRoom && tick > 0 && tick + 1 < limit && tick % 5 == 0 &&
+                    ControlBoundary(game, tick + 1, peers, clock))
+                {
+                    finished = true;
+                    limit = tick + 1;
+                    foreach (var peer in peers) peer.Finish(limit);
+                    break;
+                }
                 if (tick == 0)
                 {
                     WaitFor(() => peers.Any(p => p.Failure != null) || peers.All(p => p.VerifiedTick == 0), 15000);
@@ -269,16 +286,28 @@ public sealed partial class Session
             if (pacing != null) Log.Info(pacing.Report);
             // The final drain is outside the measured simulation. A lost seat
             // invalidates this test, but does not interrupt any previous tick.
-            WaitFor(() => peers.All(p => p.VerifiedTick == limit - 1 || p.Failure != null), 15000);
+            bool Confirmed(AuthorityWire.Peer p) =>
+                p.VerifiedTick == limit - 1 && (!finished || p.FinishReceived);
+            try { WaitFor(() => peers.All(p => p.Failure != null || Confirmed(p)), 15000); }
+            catch (TimeoutException) when (PlayerRoom)
+            {
+                // One expired link must not invalidate everyone else's ACKs.
+                foreach (var peer in peers)
+                    if (!Confirmed(peer)) peer.ExpireFinish();
+            }
             for (int i = 0; i < players; i++)
             {
                 var peer = peers[i];
+                if (PlayerRoom) Log.Info($"AUTH RECONNECT slot={i+1} restored={peer.Recoveries}");
                 Log.Info($"AUTH FINAL slot={i + 1} ack={peer.VerifiedTick} duplicates={peer.Duplicates} failure={peer.Failure ?? "none"}");
                 if (!PlayerRoom && peer.Failure != null) throw new IOException(peer.Failure);
             }
-            if (PlayerRoom && !peers.Any(p => p.VerifiedTick == limit - 1))
+            if (PlayerRoom && !peers.Any(p => p.Failure == null && Confirmed(p)))
                 throw new IOException("No participant verified the final tick");
-            if (PlayerRoom) SaveCloudBoundary(game, limit, true);
+            if (PlayerRoom && !finished && !string.IsNullOrEmpty(CloudDirectory) &&
+                !SaveCloudBoundary(game, limit, true))
+                throw new IOException("Cloud final save failed");
+            return limit;
         }
         finally
         {

@@ -18,6 +18,26 @@ public sealed partial class Session
 // builders as co-op, with choices driven by ticks rather than the wall clock.
 public static partial class Bot
 {
+    // --headless --test-orders only. Exercise the two real click handlers
+    // after the movement order, including their Harmony capture prefixes.
+    internal static void ProbeSharedActions()
+    {
+        if (!ReplayClock.TestSeat || !Session.LockstepRunning || Session.OrdersOnHold ||
+            Replay.Active || SimContext.InSim || _army == null) return;
+        var hud = Hud.Current();
+        if (hud != null) Hud.RepairAll.Invoke(hud, null);
+        var component = G.M("ZX.Entities.ZXEntity::method_2");
+        var current = G.M("ZX.Components.CCommandable::method_0");
+        foreach (var unit in Engine.Entities(DXGame.Current))
+        {
+            if (unit == null || unit.Disposed || !_army.IsInstanceOfType(unit)) continue;
+            var queue = component.Invoke(unit, null);
+            if (queue == null || current.Invoke(queue, null) == null) continue;
+            G.M("ZX.Components.CCommandable::method_7").Invoke(queue, null);
+            break;
+        }
+    }
+
     internal static void ProbeOrder(Session session, int action)
     {
         if (_r == null) Init(session);
@@ -63,7 +83,8 @@ internal static class ProbeRecording
         // Desktop seats report per-window order counts. Do not flush a log
         // record on the UI thread for each command. Keep verification traces.
         if (ReplayClock.SmoothSeat) return;
-        if (__0.Kind == (ushort)CmdKind.HudExecute || __0.Kind == (ushort)CmdKind.HudRightClick)
+        if (__0.Kind == (ushort)CmdKind.HudExecute || __0.Kind == (ushort)CmdKind.HudRightClick ||
+            (__0.Kind == (ushort)CmdKind.CancelOrder || __0.Kind == (ushort)CmdKind.RepairAll) && ReplayClock.Streaming)
             Log.Info($"PROBE HUD tick={SimContext.Tick} player={__0.Player} kind={__0.Kind} seq={__0.Seq}");
     }
 

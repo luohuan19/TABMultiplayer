@@ -14,6 +14,33 @@ from roundtrip import BATCH, COMMAND, ENTITY, HEADER, check_dispatch, difference
 
 
 class RoundTripChecks(TestCase):
+    def test_room_repair_and_cancel_preserve_legacy_recording_filter(self):
+        # BinaryWriter prefixes the UTF-8 byte count, including an empty identity.
+        target = struct.pack('<Qi', 2**64 - 1, -1)
+
+        def order(kind, payload, phase=0):
+            return BATCH.pack(1, phase, 1) + COMMAND.pack(1, kind, 1, 1, len(payload)) + payload
+
+        repair = order(6, b'')
+        self.assertEqual(read_hud(repair, 2, room=True), [(1, 1, 6, 1)])
+        for identity in (b'\0', b'\x7f' + b'x'*127, b'\x80\x01' + '界'.encode()*42 + b'xy',
+                         b'\x80\x04' + b'x'*512):
+            cancel = order(8, target + identity)
+            self.assertEqual(read_hud(cancel, 2, room=True), [(1, 1, 8, 1)])
+            with self.assertRaisesRegex(ValueError, 'No phase-zero'):
+                read_hud(repair + cancel, 2)
+        # A valid order before a malformed one must not hide an ignored tail.
+        for invalid in (order(6, b'!'), order(6, b'', phase=1), order(8, target + b'\0', phase=2),
+                        order(9, b''), order(8, struct.pack('<QiB', 0, 1, 0)),
+                        order(8, struct.pack('<QiB', 1, -2, 0))):
+            with self.assertRaises(ValueError):
+                read_hud(repair + invalid, 2, room=True)
+        for identity in (b'', b'\x80', b'\x80\x00', b'\x80\x81\x00' + b'x'*128,
+                         b'\x81\x04' + b'x'*513, b'\x00x', b'\x02x', b'\x01\x80',
+                         b'\x01\n', b'\x02\xc2\x80'):
+            with self.assertRaises(ValueError):
+                read_hud(repair + order(8, target + identity), 2, room=True)
+
     def test_phase_zero_choice_and_legacy_between_tick_mayors(self):
         body = b'\x00\x01A\x01B\x01A'
         data = (BATCH.pack(1, 1, 1) + COMMAND.pack(0, 3, 0, 1, 1) + b'\x01'

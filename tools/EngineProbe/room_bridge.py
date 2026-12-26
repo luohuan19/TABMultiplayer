@@ -15,6 +15,7 @@ import time
 
 
 LOOPBACK = '127.0.0.1'
+ADMISSION_SECONDS = 605
 MAX_SECONDS = 4 * 60 * 60
 MAX_CONNECTIONS = 6 * 3  # Six seats, their preflight checks and retiring connections.
 NETBIRD_RANGE = ipaddress.IPv4Network('100.64.0.0/10')
@@ -140,12 +141,12 @@ def relay(connection, incoming, outgoing):
         writer.join(1)
 
 
-def command(container, port):
+def command(container, port, *, unlimited=False):
     # Only the relay and its fixed loopback address run inside the container.
     # No shell, file transfer, bind mount, published Docker port or TTY.
-    code = inspect.getsource(relay) + """
+    code = inspect.getsource(relay) + f"""
 import signal, socket, sys
-signal.alarm(14400)
+signal.alarm({0 if unlimited else MAX_SECONDS})
 with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=5) as connection:
     relay(connection, sys.stdin.buffer, sys.stdout.buffer)
 """
@@ -166,14 +167,21 @@ def forward(client, process):
                 process.kill()
 
 
-def serve(container, port, netbird=None, allow=()):
+def serve(container, port, netbird=None, allow=(), *, managed=False, unlimited=False):
+    if unlimited and not managed:
+        raise ValueError('--unlimited requires a managed room')
     validate(container, port)
     sources = netbird_sources(netbird, allow)
     if not listening(container, port):
         raise ValueError('Room is not listening on container loopback')
-    args = command(container, port)
+    args = command(container, port, unlimited=unlimited)
     started = time.monotonic()
+    # Only the engine can authenticate a returning seat. Its ten-minute
+    # initial lobby remains bounded even if the relay accepts later sockets.
+    deadline = None if unlimited else started + MAX_SECONDS
+    accept_until = deadline if managed else started + ADMISSION_SECONDS
     check_at = started + 2
+    check_errors = 0
     sessions = []
     try:
         with ExitStack() as stack:
@@ -183,15 +191,20 @@ def serve(container, port, netbird=None, allow=()):
             print(f'BRIDGE  {LOOPBACK}:{port}', flush=True)
             if netbird:
                 print(f'NETBIRD  wt0 {netbird}:{port}', flush=True)
-            while time.monotonic() - started < 605:
+            while accept_until is None or time.monotonic() < accept_until:
                 if time.monotonic() >= check_at:
                     try:
                         if not listening(container, port):
                             break
+                        check_errors = 0
                     except subprocess.SubprocessError:
-                        # Closing admissions is safe even when Docker's status
-                        # check fails. Leave the players' existing pipes alone.
-                        break
+                        # Do not strand every later reconnect because of a
+                        # single Docker timeout. Fail closed while retrying.
+                        check_errors += 1
+                        if not managed or check_errors >= 3:
+                            break
+                        time.sleep(0.2)
+                        continue
                     check_at = time.monotonic() + 2
                 readable, _, _ = select.select(list(listeners), [], [], 0.5)
                 for listener in readable:
@@ -211,9 +224,10 @@ def serve(container, port, netbird=None, allow=()):
                     worker = threading.Thread(target=forward, args=(client, process), daemon=True)
                     worker.start()
                     sessions.append((worker, client, process))
-        # The game closes its listener on admission, before it simulates tick zero.
+        # A one-shot game closes admissions before tick zero. The managed
+        # listener stays open for reconnects until the engine shuts it down.
         for worker, _, _ in sessions:
-            worker.join(max(0, started + MAX_SECONDS - time.monotonic()))
+            worker.join(None if deadline is None else max(0, deadline - time.monotonic()))
     finally:
         for worker, client, process in sessions:
             if worker.is_alive():
@@ -230,6 +244,8 @@ def main():
     parser.add_argument('port', type=int)
     parser.add_argument('--netbird', metavar='IP', help='Also listen on this local wt0 IPv4 address')
     parser.add_argument('--allow', action='append', metavar='IP', help='Allow this exact NetBird client IPv4')
+    parser.add_argument('--managed', action='store_true', help='Accept reconnects while the engine is listening')
+    parser.add_argument('--unlimited', action='store_true', help='Run until the managed room shuts down')
     args = parser.parse_args()
 
     def interrupt(signum, frame):
@@ -238,7 +254,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
     try:
-        serve(args.container, args.port, args.netbird, args.allow)
+        serve(args.container, args.port, args.netbird, args.allow, managed=args.managed, unlimited=args.unlimited)
     except KeyboardInterrupt:
         parser.exit(130, 'Room bridge interrupted\n')
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -35,7 +36,7 @@ class CloudHostTest(TestCase):
         self.cloud.mkdir(parents=True)
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tools) + ':' + os.environ['PATH'])
         shutil.copyfile(HERE / 'cloud_archive.py', self.tools / 'cloud_archive.py')
-        (self.tools / 'try-room-v37.sh').write_text('''
+        (self.tools / 'try-room-v38.sh').write_text('''
             if [[ -f cloud/$TABMP_CLOUD_ID/password ]]; then
                 stat -c "%a %s" "cloud/$TABMP_CLOUD_ID/password" > password-info
                 [[ $TABMP_CLOUD_PRIVATE == 1 && $# == 3 && ! -e cloud/$TABMP_CLOUD_ID/input/password ]] || exit 2
@@ -106,6 +107,7 @@ class CloudHostTest(TestCase):
         (self.root / ROOM / 'container.id').write_text(CONTAINER + '\n')
         (self.base / 'container').write_text(CONTAINER)
         (self.base / 'room').write_text(ROOM + '\n')
+        (self.base / 'options').write_text('2 0\n')
         (self.cloud / 'started').write_text('1')
 
     def begin_save(self):
@@ -192,6 +194,109 @@ class CloudHostTest(TestCase):
                 self.assertEqual(self.call(*args, flag, quick, data=password), b'TABMP_READY\n')
                 self.assertEqual((self.root / 'quick').read_text(), quick)
                 self.assertFalse((self.base / 'password').exists())
+
+    def test_unlimited_start_stays_alive_after_ssh_disconnect(self):
+        self.call('upload', data=self.upload)
+        for bad in ('00', '-1', '0\n', '0.0', ' 0', '001', '1'):
+            self.call('start', '2', bad, success=False)
+        # A stand-in room must stay alive and retain its launch lock while
+        # the original SSH session and all its foreground processes exit.
+        (self.tools / 'try-room-v38.sh').write_text('''
+            [[ $1 == 2 && $2 == 0 && $3 == --public ]] || exit 1
+            echo TABMP_READY
+            for i in {1..100}; do
+                if [[ -e end-room ]]; then
+                    echo last-tick > completed
+                    exit 0
+                fi
+                sleep .05
+            done
+            exit 1
+        ''')
+        observer = subprocess.Popen(self.command('start', '2', '0'), env=self.env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            import select
+            self.assertTrue(select.select([observer.stdout], [], [], 3)[0])
+            self.assertEqual(observer.stdout.readline(), b'TABMP_READY\n')
+            self.assertEqual((self.base / 'options').read_text(), '2 0\n')
+            os.killpg(observer.pid, signal.SIGHUP)
+            observer.communicate(timeout=3)
+            self.call('start', '2', '0', success=False)
+        finally:
+            (self.root / 'end-room').touch()
+            if observer.poll() is None:
+                observer.kill()
+            observer.communicate(timeout=3)
+        deadline = time.monotonic() + 2
+        while not (self.root / 'completed').is_file() and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertEqual((self.root / 'completed').read_text(), 'last-tick\n')
+
+    def test_lobby_status_and_managed_control_guards(self):
+        self.active()
+        self.assertEqual(self.call('status'), b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\n')
+        (self.cloud / 'started').unlink()
+        self.assertEqual(self.call('status'), b'TABMP_LOBBY\nTABMP_OPTIONS 2 0\n')
+        for action in ('pause', 'resume', 'finish'):
+            self.call(action, success=False)
+            self.call(action, '1', success=False)
+        self.assertFalse(list(self.cloud.glob('*.request')))
+        for value in ('7 0', '2 00', '2 1', '2 100001', '1 1;echo', '2 300\nextra'):
+            (self.base / 'options').write_text(value)
+            self.call('status', success=False)
+        (self.base / 'options').write_text('6 100000')
+        self.assertEqual(self.call('status'), b'TABMP_LOBBY\nTABMP_OPTIONS 6 100000\n')
+        (self.root / 'current').unlink()
+        (self.root / 'current').symlink_to(ROOM.replace('Ab','zz'))
+        self.assertEqual(self.call('status'), b'TABMP_CLOSED\n')
+        (self.cloud / 'started').write_text('1')
+        for action in ('pause', 'resume', 'finish'):
+            self.call(action, success=False)
+        self.assertFalse(list(self.cloud.glob('*.request')))
+
+    def test_pause_resume_wait_for_engine_then_finish_can_retry(self):
+        self.active()
+        request = self.cloud / 'pause.request'
+        paused = self.cloud / 'paused'
+        for verb, marker in (('pause', b'TABMP_PAUSED\n'), ('resume', b'TABMP_RUNNING\n')):
+            with subprocess.Popen(self.command(verb), env=self.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as command:
+                deadline = time.monotonic() + 3
+                while request.exists() != (verb == 'pause') and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertIsNone(command.poll())
+                if verb == 'pause':
+                    self.assertEqual(request.read_text(), '1')
+                    paused.write_text('1')
+                else:
+                    paused.unlink()
+                self.assertEqual(command.communicate(timeout=3), (marker, b''))
+                self.assertEqual(command.returncode, 0)
+            self.assertEqual(self.call('status'), marker + b'TABMP_OPTIONS 2 0\n')
+            self.assertEqual(self.call(verb), marker)
+        # Disallow other requests until the engine either closes or reports
+        # a failed final save. A failed finish must be retryable.
+        for _ in range(2):
+            self.assertEqual(self.call('finish'), b'TABMP_ENDING\n')
+            self.assertEqual((self.cloud / 'finish.request').read_text(), '1')
+            self.assertEqual(self.call('status'), b'TABMP_ENDING\nTABMP_OPTIONS 2 0\n')
+        for action in ('pause','resume','save'):
+            self.call(action, success=False)
+        (self.cloud / 'finish.failed').write_text('1')
+        (self.cloud / 'finish.request').unlink()
+        self.assertEqual(self.call('status'), b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\nTABMP_FINISH_FAILED\n')
+        self.assertEqual(self.call('finish'), b'TABMP_ENDING\n')
+        self.assertFalse((self.cloud / 'finish.failed').exists())
+        self.complete('final')
+        (self.cloud / 'finished').write_text('final')
+        (self.root / 'current').unlink()
+        self.assertEqual(self.call('collect'), b'finished\n')
+        self.assertEqual(self.call('status'), b'TABMP_CLOSED\n')
+        (self.base / 'finished').write_text('final\n')
+        self.assertEqual(self.call('status'), b'TABMP_FINAL\n')
+        (self.base / 'finished').write_text('e' * 32)
+        self.call('status', success=False)
 
     def test_lobby_save_rejected_without_leaving_a_request(self):
         self.active()
@@ -344,7 +449,8 @@ class CloudHostTest(TestCase):
         saving = self.begin_save()
         self.request(saving)
         (self.root / 'current').unlink()
-        self.complete('final', b'natural end')
+        self.complete('c' * 32, b'natural end')
+        (self.cloud / 'finished').write_text('c' * 32)
         self.call('collect')
         self.result(saving)
         self.verify(self.call('fetch'), b'natural end')

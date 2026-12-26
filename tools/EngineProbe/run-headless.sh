@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Run a bounded offline test in a prepared 64-bit Wine prefix.
+# Run an offline test or a managed room in a prepared 64-bit Wine prefix.
 set -euo pipefail
 umask 077
-if [[ ( $# != 3 && $# != 4 ) || ! $3 =~ ^[1-9][0-9]{0,5}$ ]] || (( 10#$3 > 100000 )); then
+if [[ ( $# != 3 && $# != 4 ) || ! $3 =~ ^(0|[1-9][0-9]{0,5})$ ]] || (( 10#$3 > 100000 )); then
     echo "Usage: $0 GAME_DIRECTORY RECORDING_COPY TICKS [--fast|--record|--capture|--resume|--recover|--authority|--benchmark|--extend|--sample|--warm-projectile] (1..100000)" >&2
     exit 2
 fi
@@ -11,6 +11,14 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 game=$(cd "$1" && pwd -P)
 recording=$(cd "$2" && pwd -P)
 ticks=$3
+managed=0
+if [[ ${4:-} == --authority && ${TABMP_AUTHORITY_ROOM:-} == 1 && ${TABMP_PROBE_SLOT:-} == 0 && -n ${TABMP_CLOUD_STORAGE:-} ]]; then
+    managed=1
+fi
+if (( ticks == 0 && !managed )); then
+    echo 'Only a managed authority room can run without a tick limit' >&2
+    exit 2
+fi
 start=0
 import_phase=${TABMP_CLOUD_IMPORT:-}
 if [[ -n $import_phase ]] && [[ ${4:-} != --record || $ticks != 1 || ! $import_phase =~ ^(convert|prepare|new)$ ]]; then
@@ -68,7 +76,7 @@ elif [[ ${4:-} == --authority ]]; then
         exit 2
     fi
     if [[ ! ${TABMP_PROBE_SLOT:-} =~ ^[0-6]$ || ! ${TABMP_PROBE_PLAYERS:-} =~ ^[1-6]$ ]] ||
-       (( ticks < 240 || TABMP_PROBE_SLOT > TABMP_PROBE_PLAYERS )); then
+       (( (ticks != 0 && ticks < 240) || TABMP_PROBE_SLOT > TABMP_PROBE_PLAYERS )); then
         echo 'Use authority.py to start a bounded group' >&2
         exit 2
     fi
@@ -105,7 +113,10 @@ instance=probe$(date +%s)$$
 cd "$bin"
 # The default Wine Z: mapping points at the Linux filesystem root.
 status=0
-timeout -k 5s "$((timeout_base + ticks / 10))s" wine "$exe" --auto --unattended \
+guard=(timeout -k 5s "$((timeout_base + ticks / 10))s")
+# room.py supervises managed sessions, including intentional long pauses.
+if (( managed )); then guard=(); fi
+"${guard[@]}" wine "$exe" --auto --unattended \
     --game-dir "Z:${game//\//\\}" --window 800x600 --instance "$instance" \
     "${args[@]}" "Z:${recording//\//\\}" --max-ticks "$ticks" --ticks-per-frame 1 --no-draw-trace || status=$?
 if [[ ${4:-} == --record ]]; then
@@ -130,6 +141,13 @@ if [[ ${4:-} == --record ]]; then
     test -s "$recording/checkpoint/session.zxsav"
     test -s "$recording/checkpoint/session.zxcheck"
     cp "$bin/logs/TABMP_record_woven_$instance.log" "$recording/probe-record.log"
+    exit 0
+fi
+if (( ticks == 0 )); then
+    # A live session does not retain the per-tick reference recording.
+    # room.finish moves the launch log out of the Wine prefix after exit.
+    if (( status )); then exit "$status"; fi
+    test -s "$bin/logs/TABMP_replay_woven_$instance.log"
     exit 0
 fi
 shopt -s nullglob

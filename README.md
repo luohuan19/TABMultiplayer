@@ -153,12 +153,14 @@ sharing invitations, the lobby, the hidden helper and in-game status.
 
 构建机需另装 Python 3.9 或更高版本。Windows 玩家完整解压 `dist/TABMP-<version>-cloud.zip` 后，运行根目录的启动器，点击「云端房间」。玩家无需安装 Python。普通联机和 NetBird 中继继续使用根目录的 Mod，云端房间单独使用 `CloudRoom/` 中的程序。请保留这个子目录。
 
-使用 v3.7 的「上传并开房」前，房主需要配置 SSH 别名，服务器还需部署 `tabmp-check/tools/cloud-host-v37.sh` 和配套服务端工具。整合包不包含云主机的运行环境、游戏资源和私人席位。
+**v3.8 云端房间支持 1～6 人共享基地。** 房主可沿用启动器设置新建地图，或上传本地存档开局。默认不限时，也可勾选「限时（帧）」。游戏中可全员暂停、继续、保存并下载独立版本。收工时点「保存并结束房间」。管理窗口断开后用同一 SSH 别名和存档 ID 接管。游戏进程仍在时，客户端会尝试恢复短暂断开的连接。暂不支持退出后重新入场、中途加入或独立基地。
+
+房主需配置 SSH 别名，服务器需部署 `tabmp-check/tools/cloud-host-v38.sh` 和配套工具。所有玩家与服务器应使用同一构建。v3.7 可另存备用，切换版本需重新开房。整合包不包含云主机运行环境、游戏资源和私人席位。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#v38-中文启动器开房)。
 
 | Build | Windows PowerShell | Linux |
 | --- | --- | --- |
 | 一起构建客户端和房间程序 | `.\build.cmd -GameDir "C:\GOG Games\They Are Billions" -WithCloudRoom` | `./build.sh --with-cloud-room` |
-| 复用已部署的房间包 | `.\build.cmd -CloudRoomZip ".\dist\TABMP-catchup.7-room-v37.zip"` | `./build.sh --cloud-room-zip dist/TABMP-catchup.7-room-v37.zip` |
+| 复用已部署的房间包 | `.\build.cmd -CloudRoomZip ".\dist\TABMP-catchup.7-room-v38.zip"` | `./build.sh --cloud-room-zip dist/TABMP-catchup.7-room-v38.zip` |
 
 The source build also writes `dist/TABMP-<version>-cloud-room.zip`. Use that exact room ZIP for the
 [authority server](tools/EngineProbe/README.zh-CN.md) so the server and clients have matching module IDs.

@@ -110,8 +110,10 @@ namespace TABMP.MP
         internal const int CheckMagic = 0x03424154, JoinMagic = 0x04424154;
         internal const int HelloSize = 68, NonceSize = 32, MacSize = 32;
         internal const int MinLoadMs = 30000;
-        internal enum Step : byte { Challenge = 1, Client = 2, Result = 3 }
+        internal enum Step : byte { Challenge = 1, Client = 2, Result = 3, Recovery = 4 }
         internal enum Status { Ready, Occupied, Expired, TooLate, Version, Parameters }
+
+        internal static bool ValidLimit(long ticks) => ticks == 0 || (ticks >= 240 && ticks <= 100000);
 
         internal static bool Allowed(IPAddress address)
         {
@@ -145,6 +147,17 @@ namespace TABMP.MP
                 writer.Write((int)result);
                 return key.ComputeHash(data.ToArray());
             }
+        }
+
+        // Keep a separate, per-admission key in memory only. A second game
+        // presenting the original seat ZIP cannot replace a running player.
+        internal static Guid RecoveryKey(Guid token, byte[] hello, byte[] nonce, ulong seed, byte[] world)
+        {
+            byte[] material = Mac(token, Step.Recovery, hello, nonce, seed, world);
+            byte[] key = new byte[16];
+            Buffer.BlockCopy(material, 0, key, 0, key.Length);
+            Array.Clear(material, 0, material.Length);
+            return new Guid(key);
         }
 
         // CryptographicOperations.FixedTimeEquals is unavailable on net48.
@@ -250,12 +263,12 @@ namespace TABMP.MP
             return result;
         }
 
-        internal static void Authenticate(Stream stream, Guid token, int slot, int players, long ticks,
+        internal static Guid Authenticate(Stream stream, Guid token, int slot, int players, long ticks,
                                           Guid module, ulong seed, byte[] world, int timeoutMs,
                                           Action<string> stage = null)
         {
             if (token == Guid.Empty || module == Guid.Empty || players < 1 || players > 6 ||
-                slot < 1 || slot > players || ticks < 240 || ticks > 100000 || (world != null && world.Length != 32))
+                slot < 1 || slot > players || !ValidLimit(ticks) || (world != null && world.Length != 32))
                 throw new InvalidDataException("席位参数无效，请重新获取席位包。");
             var watch = Stopwatch.StartNew();
             byte[] hello;
@@ -291,7 +304,7 @@ namespace TABMP.MP
                 throw new InvalidDataException("无法验证房间确认消息。");
             switch (result)
             {
-                case Status.Ready: return;
+                case Status.Ready: return world == null ? Guid.Empty : RecoveryKey(token, hello, nonce, seed, world);
                 case Status.Occupied: throw new InvalidDataException("该席位已被使用，请向房主索取其他席位。");
                 case Status.Expired: throw new InvalidDataException("房间入场时间已过，请房主重新开房。");
                 case Status.TooLate: throw new InvalidDataException("入场剩余时间不足 30 秒，可能来不及载入，请房主重新开房。");

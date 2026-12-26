@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from io import BytesIO
 import json
 import socket
+import subprocess
 import sys
 from tempfile import TemporaryFile
 import threading
@@ -18,6 +19,58 @@ CONTAINER = 'a' * 64
 
 
 class RoomBridgeTest(TestCase):
+    def test_unlimited_requires_managed_room(self):
+        with self.assertRaisesRegex(ValueError, 'managed'):
+            bridge.serve(CONTAINER, 1234, unlimited=True)
+
+    def test_managed_listener_lifetime_and_relay_alarm(self):
+        for managed, unlimited, horizon in ((False, False, 1), (True, False, 4), (True, True, 6)):
+            second = 0
+
+            def wait(*args):
+                nonlocal second
+                second += 1
+                self.assertLessEqual(second, 6)
+                return [], [], []
+
+            # Mock only the passage of time, Docker and socket setup. A
+            # finite managed room keeps accepting after the lobby, whereas
+            # the unlimited listener stops only when the engine is gone.
+            with (self.subTest(managed=managed, unlimited=unlimited),
+                  patch.object(bridge, 'validate'), patch.object(bridge, 'open_listener'),
+                  patch.object(bridge, 'listening', side_effect=lambda c, p: second < 6),
+                  patch.object(bridge, 'time') as clock, patch.object(bridge, 'print'),
+                  patch.object(bridge.select, 'select', side_effect=wait),
+                  patch.object(bridge, 'ADMISSION_SECONDS', 1), patch.object(bridge, 'MAX_SECONDS', 4),
+                  patch.object(bridge, 'command', wraps=bridge.command) as command):
+                clock.monotonic.side_effect = lambda: second
+                bridge.serve(CONTAINER, 1234, managed=managed, unlimited=unlimited)
+                self.assertEqual(second, horizon)
+                command.assert_called_once_with(CONTAINER, 1234, unlimited=unlimited)
+                code = bridge.command(CONTAINER, 1234, unlimited=unlimited)[-2]
+                self.assertIn('signal.alarm(0)' if unlimited else 'signal.alarm(4)', code)
+
+    def test_managed_listener_recovers_after_one_docker_timeout_then_exits_on_close(self):
+        listening = '0: 0100007F:1234 00000000:0000 0A\n'
+        accepted_after = []
+
+        def wait(*args):
+            accepted_after.append(query.call_count)
+            self.assertLessEqual(len(accepted_after), 2)
+            clock.monotonic.return_value += 2
+            return [], [], []
+
+        with (patch.object(bridge, 'validate'), patch.object(bridge, 'open_listener'),
+              patch.object(bridge, 'time') as clock, patch.object(bridge, 'print'),
+              patch.object(bridge.select, 'select', side_effect=wait),
+              patch.object(bridge.subprocess, 'check_output') as query):
+            clock.monotonic.return_value = 0
+            query.side_effect = [listening, subprocess.TimeoutExpired('docker', 5), listening, '']
+            bridge.serve(CONTAINER, 0x1234, managed=True, unlimited=True)
+            # Only poll for new clients after a successful listener check.
+            self.assertEqual(accepted_after, [1, 3])
+            self.assertEqual(query.call_count, 4)
+
     @patch('room_bridge.subprocess.check_output')
     def test_netbird_requires_explicit_wt0_address_and_exact_sources(self, query):
         address = '100.84.1.90'

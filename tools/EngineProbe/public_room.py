@@ -1,4 +1,4 @@
-"""Short-lived, certificate-pinned TLS entrance to one local TABMP room bridge."""
+"""Certificate-pinned TLS entrance to one local TABMP room bridge."""
 
 import argparse
 import asyncio
@@ -34,7 +34,7 @@ def check_address(text, public=False):
         raise ValueError('Expected a single unicast IPv4 address')
 
 
-def identity(public):
+def identity(public, *, unlimited=False):
     """The private key only exists in a private temporary directory during setup."""
     check_address(public, public=True)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -44,7 +44,8 @@ def identity(public):
         cert = Path(directory) / 'cert.pem'
         subprocess.run([
             'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes',
-            '-days', '1', '-subj', '/CN=tabmp-room',
+            # Returning seats still check validity as well as this room's pin.
+            '-days', '30' if unlimited else '1', '-subj', '/CN=tabmp-room',
             '-addext', 'subjectAltName=DNS:tabmp-room,IP:' + public,
             '-keyout', str(key), '-out', str(cert),
         ], check=True, timeout=15, stdin=subprocess.DEVNULL,
@@ -133,12 +134,14 @@ async def session(client, context, token, target):
         await asyncio.gather(*(close_stream(w) for w in writers), return_exceptions=True)
 
 
-async def serve(bind, public, port, target, seats, ready):
+async def serve(bind, public, port, target, seats, ready, *, managed=False, unlimited=False):
     """Bind a specific IPv4 address. A port of zero is for local tests only."""
+    if unlimited and not managed:
+        raise ValueError('--unlimited requires a managed room')
     check_address(bind)
     if not 1 <= target <= 65535 or not 0 <= port <= 65535 or (not port and bind != LOOPBACK):
         raise ValueError('Invalid port')
-    context, fingerprint = identity(public)
+    context, fingerprint = identity(public, unlimited=unlimited)
     token = secrets.token_bytes(TOKEN_BYTES)
     loop = asyncio.get_running_loop()
     active = set()
@@ -167,13 +170,18 @@ async def serve(bind, public, port, target, seats, ready):
             publish(seats, target, public, port, fingerprint, token)
             listener.listen(MAX_CONNECTIONS)
             listener.setblocking(False)
-            deadline = loop.time() + LIFETIME_SECONDS
+            started = loop.time()
+            lifetime = None if unlimited else LIFETIME_SECONDS
+            # The engine still enforces admission time and seat ownership.
+            # A managed room accepts a new TLS connection on a short outage.
+            accept_for = lifetime if managed else ADMISSION_SECONDS
             ready(port)
             with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(admit(listener), ADMISSION_SECONDS)
-        # Retire the public listener after the lobby, keeping live seats intact.
+                await asyncio.wait_for(admit(listener), accept_for)
+        # In a one-shot room the listener retires before the active players.
         if active:
-            await asyncio.wait(active, timeout=max(0, deadline - loop.time()))
+            remaining = None if unlimited else max(0, started + LIFETIME_SECONDS - loop.time())
+            await asyncio.wait(active, timeout=remaining)
     finally:
         remaining = list(active)
         for task in remaining:
@@ -198,6 +206,8 @@ def main():
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--target', type=int, required=True)
     parser.add_argument('--seats', type=Path, required=True)
+    parser.add_argument('--managed', action='store_true', help='Accept reconnects for a managed room')
+    parser.add_argument('--unlimited', action='store_true', help='Run until the managed room shuts down')
     args = parser.parse_args()
     try:
         asyncio.run(run(args))
