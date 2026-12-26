@@ -7,21 +7,37 @@ namespace TABMP.MP;
 // The normal frame limiter still controls actual renders.
 internal sealed class SeatPaintPacing
 {
-    const double Period = 1000.0 / 60;
+    // A request has to wait for the next input message and for its callback
+    // to run. Leave some headroom for both on high-refresh displays.
+    const double BurstGap = 25;
+    readonly double period;
+    readonly bool highRefresh;
+    double lastInput = double.NegativeInfinity;
     double due = double.PositiveInfinity;
     int events;
     bool posted, stale;
 
+    internal SeatPaintPacing(int fpsLimit)
+    {
+        highRefresh = fpsLimit != 60;
+        period = 1000.0 / (highRefresh ? 120 : 60);
+    }
+
     internal void RenderStarted(double now)
     {
-        due = now + Period;
+        due = now + period;
         events = 0;
         stale = posted;
     }
 
     internal bool Input(double now)
     {
-        if (++events < 2 || posted || now < due) return false;
+        if (double.IsPositiveInfinity(due)) return false;
+        // At 80+ FPS the draw itself may leave room for just one input
+        // message per frame. Remember the burst across adjacent renders.
+        bool sustained = highRefresh ? now - lastInput <= BurstGap : ++events >= 2;
+        lastInput = now;
+        if (!sustained || posted || now < due) return false;
         posted = true;
         stale = false;
         return true;
@@ -32,7 +48,7 @@ internal sealed class SeatPaintPacing
         if (!posted) return false;
         posted = false;
         if (stale) return false;
-        due = now + Period;
+        due = now + period;
         return true;
     }
 }
@@ -45,6 +61,8 @@ internal sealed class SeatPacing
     const double Tolerance = 1.0;
     const int Backlog = 3;
     const int Recovery = 7;
+    const int Urgent = 60;
+    const double FastDisplayMs = 1000.0 / 40;
     const double JoinBudgetMs = Period / 2;
     double due;
     double previousFrame = -1, averageFrameMs = Period / 2;
@@ -56,15 +74,16 @@ internal sealed class SeatPacing
 
     internal int FrameBudget(int buffered, double nowMs)
     {
-        // At sustained ~30 FPS or below, one tick per draw can't catch up.
-        // Limit each sample so an isolated hitch on a fast display doesn't
-        // immediately ask for more work on the next frame.
+        // At >40 FPS, a single verified step per render drains a 30 Hz
+        // stream. Avoid serial joins after a hitch while this still holds.
+        // Keep the original recovery path for slow displays and deep queues.
         if (previousFrame >= 0)
         {
-            double interval = Math.Min(nowMs - previousFrame, Period * 1.5);
+            double interval = Math.Min(nowMs - previousFrame, averageFrameMs < FastDisplayMs ? Period : Period * 1.5);
             averageFrameMs += (interval - averageFrameMs) * 0.25;
         }
         previousFrame = nowMs;
+        if (buffered >= Recovery && buffered < Urgent && averageFrameMs < FastDisplayMs) return 1;
         return Budget(buffered, averageFrameMs >= Period - Tolerance);
     }
 
@@ -75,7 +94,7 @@ internal sealed class SeatPacing
         if (buffered < Backlog) return false;
         // At two seconds behind, use the full batch to protect the 180-tick
         // verification window on slow displays. Budget still caps it at six.
-        if (buffered >= 60) return true;
+        if (buffered >= Urgent) return true;
         if (elapsedMs >= JoinBudgetMs) return false;
         // A single expensive sample is a poor predictor after a stall. Give
         // a growing queue one join before using the last tick as an estimate.

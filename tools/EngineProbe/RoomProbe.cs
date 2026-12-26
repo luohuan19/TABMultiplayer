@@ -9,6 +9,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Threading.Tasks;
 
 // Shared by the standalone Windows launcher and the diagnostic Mod (net48).
 // No game assemblies or launcher state are needed for a preflight.
@@ -89,11 +90,8 @@ namespace TABMP.MP
             try
             {
                 stage?.Invoke("TLS 握手");
-                var handshake = tls.BeginAuthenticateAsClient("tabmp-room", null, SslProtocols.Tls12, false, null, null);
-                using (var wait = handshake.AsyncWaitHandle)
-                    if (!wait.WaitOne(RoomProbe.Remaining(watch, timeoutMs)))
-                        throw new TimeoutException("公网房间 TLS 握手超时。");
-                tls.EndAuthenticateAsClient(handshake);
+                var handshake = tls.AuthenticateAsClientAsync("tabmp-room", null, SslProtocols.Tls12, false);
+                RoomProbe.WaitFor(handshake, RoomProbe.Remaining(watch, timeoutMs), "公网房间 TLS 握手超时。");
                 stage?.Invoke("发送公网通行凭证");
                 tls.WriteTimeout = RoomProbe.Remaining(watch, timeoutMs);
                 tls.Write(pass, 0, pass.Length);
@@ -165,6 +163,16 @@ namespace TABMP.MP
             return (int)left;
         }
 
+        // A synchronously completed operation can share its task (and its
+        // wait handle) with later connections. Let the runtime own the
+        // handle and rethrow the original socket or TLS error for the UI.
+        internal static void WaitFor(Task operation, int timeoutMs, string message)
+        {
+            if (!operation.IsCompleted && Task.WaitAny(new[] { operation }, timeoutMs) < 0)
+                throw new TimeoutException(message);
+            operation.GetAwaiter().GetResult();
+        }
+
         internal static Stream Connect(TcpClient socket, IPAddress address, int port, int timeoutMs, PublicRoom gateway,
                                        Action<string> stage = null)
         {
@@ -172,11 +180,8 @@ namespace TABMP.MP
                 (gateway == null ? !Allowed(address) : !gateway.Address.Equals(address) || gateway.Port != port))
                 throw new InvalidDataException("房间地址或端口无效，请检查连接方式和席位包。");
             var watch = Stopwatch.StartNew();
-            var connect = socket.BeginConnect(address, port, null, null);
-            using (var wait = connect.AsyncWaitHandle)
-                if (!wait.WaitOne(Remaining(watch, timeoutMs)))
-                    throw new TimeoutException("连接房间超时，请检查网络或隧道。");
-            socket.EndConnect(connect);
+            var connect = socket.ConnectAsync(address, port);
+            WaitFor(connect, Remaining(watch, timeoutMs), "连接房间超时，请检查网络或隧道。");
             socket.NoDelay = true;
             var stream = socket.GetStream();
             if (gateway == null) return stream;

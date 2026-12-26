@@ -19,7 +19,7 @@ public sealed partial class Session
     static int fpsLimit;
     SeatFrameLimiter limiter;
     Form seatWindow;
-    readonly SeatPaintPacing paintClock = new SeatPaintPacing();
+    SeatPaintPacing paintClock;
     System.Windows.Forms.MethodInvoker servicePaint;
     int paintRequests, paintsServiced, submitted;
     bool servicingPaint;
@@ -159,15 +159,17 @@ public sealed partial class Session
             double rtt = seat.RttMs;
             string latency = rtt < 0 ? "测量中" : $"{rtt:F0} ms";
             string cap = fpsLimit == 0 ? "" : $"  ·  上限 {fpsLimit} FPS";
-            // Changing even one digit makes the overlay create a text image.
-            // Refresh the counter and FPS together, not every overlay poll.
-            displayStatus = $"TABMP 云端测试 · 席位 {ticket.Slot}/{ticket.Players} · 已校验 {checkedTick + 1}/{ticket.Ticks} 帧{cap}\n" +
-                $"画面 {fps:F0} FPS  ·  模拟 {tps:F1} 帧/秒  ·  主机延迟 {latency}";
+            // Put() rebuilds the text image on the game thread whenever a
+            // character changes. Keep the frequent update short and reusable.
+            displayStatus = ReplayClock.SmoothSeat
+                ? $"{fps:F0} FPS   ·   模拟 {tps:F1} TPS   ·   延迟 {latency}"
+                : $"TABMP 云端测试 · 席位 {ticket.Slot}/{ticket.Players} · 已校验 {checkedTick + 1}/{ticket.Ticks} 帧{cap}\n" +
+                  $"画面 {fps:F0} FPS  ·  模拟 {tps:F1} 帧/秒  ·  主机延迟 {latency}";
             var peak = SeatStats.Peak;
             Log.Info($"SEAT DISPLAY fps={fps:F1} tps={tps:F1} smoothFrames={Smooth.Frames - sampleSmooth} " +
                 $"maxQueue={sampleQueue} maxFrameMs={peak.Gap:F1} over50ms={SeatStats.Over50} " +
                 $"maxReceiveGapMs={seat.TakeReceiveGap():F1} rttMs={rtt:F1} fpsLimit={fpsLimit} " +
-                $"seatInputs={submitted} paintRequests={paintRequests} paintsServiced={paintsServiced} " +
+                $"seatInputs={submitted} paintRequests={paintRequests} paintsServiced={paintsServiced} verified={checkedTick + 1}/{ticket.Ticks} " +
                 SeatStats.ViewAverages() + (peak.Gap > 33 ? " " + peak.Detail() : ""));
         }
         else seat.TakeReceiveGap();
@@ -200,6 +202,7 @@ public sealed partial class Session
         ReplayClock.PrepareDesktop();
         if (ReplayClock.SmoothSeat)
         {
+            paintClock = new SeatPaintPacing(fpsLimit);
             seatWindow = Control.FromHandle(DXPlatform.Current.WindowHandle) as Form;
             servicePaint = ServicePaint;
             Log.Info($"SEAT paint scheduling enabled={seatWindow != null}");

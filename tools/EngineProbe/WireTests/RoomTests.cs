@@ -9,8 +9,32 @@ using static TABMP.MP.AuthorityWire;
 
 static partial class Program
 {
+    static void CheckRoomWaits()
+    {
+        var reused = Task.CompletedTask;
+        for (int i = 0; i < 3; i++) RoomProbe.WaitFor(reused, 100, "unexpected timeout");
+        Require(((IAsyncResult)reused).AsyncWaitHandle.WaitOne(0));
+        var pending = new TaskCompletionSource<bool>();
+        try
+        {
+            RoomProbe.WaitFor(pending.Task, 1, "timed out");
+            throw new Exception("Missing room timeout");
+        }
+        catch (TimeoutException error) { Require(error.Message == "timed out"); }
+        pending.SetResult(true);
+        RoomProbe.WaitFor(pending.Task, 100, "unexpected timeout");
+        var original = new IOException("test");
+        try
+        {
+            RoomProbe.WaitFor(Task.FromException(original), 100, "unexpected timeout");
+            throw new Exception("Missing connection failure");
+        }
+        catch (IOException error) { Require(ReferenceEquals(error, original)); }
+    }
+
     static void RoomChecks()
     {
+        CheckRoomWaits();
         PublicRoomChecks();
         Require(RoomMs == 600000 && LobbyMs == 180000);
         Require(RoomTunnel.Alias("test.room-1") == "test.room-1");

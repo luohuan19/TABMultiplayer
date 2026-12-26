@@ -159,11 +159,11 @@ internal static class SeatPacingTests
             // With three frames buffered the clock must release at least one.
             if (now >= 1000 + 2 * pauseMs) Check(delivered - taken <= 2, "backlog persisted after network recovered");
         }
-        Check(joins > 0 && emptyJoins == 0, "joined without starting another tick");
+        Check(emptyJoins == 0, "joined without starting another tick");
         if (pauseMs == 500)
-            Check(peak >= 15 && largestBatch == 3, "half-second burst was not drained in bounded batches");
+            Check(peak >= 15 && joins == 0 && largestBatch == 1, "fast display blocked on a half-second burst");
         else
-            Check(peak == 34 && largestBatch == 2, "34 queued ticks were not spread across renders");
+            Check(peak == 34 && joins > 0 && largestBatch == 2, "34 queued ticks were not spread across renders");
         Check(taken == arrivals.Length, "last queued ticks did not drain");
     }
 
@@ -201,7 +201,7 @@ internal static class SeatPacingTests
 
     static void PaintDuringInput()
     {
-        var clock = new SeatPaintPacing();
+        var clock = new SeatPaintPacing(60);
         Check(!clock.Input(200) && !clock.Input(300), "scheduled before first paint");
         clock.RenderStarted(500);
         Check(!clock.Input(520), "one isolated keyboard or mouse message forced a paint");
@@ -231,11 +231,70 @@ internal static class SeatPacingTests
         Check(paints == 6, "lost render opportunities or scheduled an input-rate paint loop");
     }
 
+    static void FastInput(int fps)
+    {
+        var clock = new SeatPaintPacing(fps);
+        clock.RenderStarted(0);
+        Check(!clock.Input(7) && !clock.Input(8), "requested too early");
+        Check(clock.Input(9) && !clock.Input(10) && clock.Take(10), "failed to coalesce inputs");
+        clock.RenderStarted(11);
+        Check(clock.Input(22), "missed a continuing burst spanning two renders");
+        clock.RenderStarted(23);
+        Check(!clock.Take(24), "stale paint after a natural render");
+        Check(!clock.Input(60) && !clock.Input(100), "isolated inputs formed a burst");
+        Check(clock.Input(103) && clock.Take(104), "did not resume after idle");
+        Check(!clock.Input(110) && clock.Input(113), "unbounded retry without a render");
+
+        // Include 8 ms of non-input work after every render. Model the
+        // first extra poll 3 ms later, with the normal limiter still active.
+        double now = 0;
+        using var limiter = new SeatFrameLimiter(fps, () => now, ms => now += ms);
+        clock = new SeatPaintPacing(fps);
+        limiter.Wait();
+        clock.RenderStarted(0);
+        for (int frame = 0; frame < 180; ++frame)
+        {
+            double start = now;
+            now += 11;
+            if (frame == 0)
+            {
+                Check(!clock.Input(now), "first isolated event forced paint");
+                now += 3;
+            }
+            Check(clock.Input(now) && clock.Take(now), "waited for a second event on every frame");
+            limiter.Wait();
+            Check(now - start >= (fps == 0 ? 0 : 1000.0 / fps) - .001, "bypassed the limiter");
+            clock.RenderStarted(now);
+        }
+        Check(180000 / now >= 80, "lost high-refresh request cadence");
+    }
+
+    static void AfterHitch(int fps)
+    {
+        var pacing = new SeatPacing();
+        double now = 0;
+        for (int i = 0; i < fps; ++i) pacing.FrameBudget(2, now += 1000.0 / fps);
+        now += 1633;
+        int pending = 51;
+        for (int i = 0; i < fps * 3 && pending > 2; i++)
+        {
+            Check(pacing.FrameBudget(pending, now) == 1, "forced a join after a stall");
+            pending += (i + 1) * 30 / fps - i * 30 / fps - 1;
+            now += 1000.0 / fps;
+        }
+        Check(pending == 2, "failed to drain a 51-tick backlog");
+        Check(pacing.FrameBudget(60, now) == 6, "ignored urgent backlog");
+        for (int i = 0; i < 10; ++i) pacing.FrameBudget(15, now += 40);
+        Check(pacing.FrameBudget(15, now + 40) == 3, "did not resume multi-step recovery when slow");
+    }
+
     internal static void Run()
     {
         PaintDuringInput();
+        foreach (int fps in new[] { 0, 90, 120 }) FastInput(fps);
+        foreach (int fps in new[] { 50, 80, 120 }) AfterHitch(fps);
         Boundaries();
-        foreach (int fps in new[] { 60, 75, 120, 144 })
+        foreach (int fps in new[] { 60, 75, 80, 90, 120, 144 })
         {
             Cadence(fps);
             for (int burst = 4; burst <= 6; burst++) ShortBurst(fps, burst);

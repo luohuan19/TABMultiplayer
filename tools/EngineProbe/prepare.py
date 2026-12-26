@@ -109,6 +109,10 @@ def prepare(root):
                'private void End(string why)\n\t{\n\t\tif (ReplayClock.Seat) CloseSeat();')
     before(lab / 'TABMP/Overlay.cs', 'StringBuilder stringBuilder = new StringBuilder();',
            'if (ReplayClock.Seat) return instance.SeatStatus;', 2)
+    # Only the smooth desktop's compact status line needs a smaller texture.
+    # Notices, the player list, and the classic two-line status keep their size.
+    patch_once(lab / 'TABMP/Overlay.cs', '_infoW = 560f * _scale;',
+               '_infoW = (ReplayClock.SmoothSeat ? 360f : 560f) * _scale;')
     # Reject cancel actions unsupported by this protocol and fail closed if
     # capture fails. Neither case may mutate a single replica on its own.
     queue = lab / 'TABMP.MP/Queue.cs'
