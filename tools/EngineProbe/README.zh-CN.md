@@ -31,9 +31,11 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 
 这份副本面向无显示测试。常规 Windows 玩家仍需使用完整安装。工具不会检查每张地图是否能成功加载，遇到资源缺失时保留原 ZIP 和报错，按具体路径补齐测试副本。不要把游戏文件、存档或个人日志提交到仓库。
 
-## v3.9.1 中文启动器开房
+## v3.9.2 中文启动器开房
 
 这是供熟人组队测试的共享基地版本。使用同一份整合包，在新文件夹解压后打开根目录的 `They Are Billions Unofficial Multiplayer Mod.exe`。原有直连和中继仍使用原联机大厅。保留完整的 `CloudRoom` 子目录。
+
+**从 v3.9.1 升级时，房主和队友都要换成新包再开房。** 已保存的共享基地可以继续选用。保留旧包和旧开房脚本便于回退。新建五六人房时建议先试标准地图面积，双倍面积会增加服务器和每位玩家的模拟负担。读取旧存档会保留原地图面积。
 
 1. 房主在联机大厅选择「我要开房」，设置人数、可选密码、输入延迟和「开局设置」。新地图请关闭独立基地。返回大厅，点击「云端房间」再选「房主开房与存档」。只有房主需要已验证、能免交互登录的服务器 SSH 别名。打开房主窗口后若要修改开局参数，请关掉尚未开房的云端窗口，改好后重新打开。
 2. 选择按启动器设置新建生存地图，或从原版存档、云端存档、其他目录选 `.zxsav`。需保留同目录的同名 `.zxcheck`。独立基地的归属数据另存于 `.tabmp`，此版不导入。检测到多个指挥中心时，服务器拒绝开房。只使用受信任的游戏存档。每名队友都会收到一份开局副本。
@@ -95,7 +97,7 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 
 `try-room.sh` 依赖本项目的预置 Wine 镜像、`tools/runtime-10/image.id`、`runtime/gog-lq`、`logs` 目录及 Docker 权限。该脚本针对已有的单房间验证机，无法自行安装游戏或配置全新主机。服务器还需要 Python 3.9+ 和 OpenSSL。节点上的安装和初始化使用开房账户。
 
-1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v391.sh`、`try-room-v391.sh`、`cloud_archive.py`、`init-room-identity.sh`。
+1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v392.sh`、`try-room-v392.sh`、`cloud_archive.py`、`init-room-identity.sh`。
 2. 原有 v3.9 的房间号配置和证书可以继续使用。首次启用房间号邀请时，在节点上执行下列命令一次。把 `PUBLIC_IPV4` 换成玩家可达的公网 IPv4。只用 ZIP 邀请可以跳过这一步。
 
    ```bash
@@ -115,12 +117,12 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
    ./build.sh --with-cloud-room
    ```
 
-4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。配置只进入客户端的 `CloudRoom/RoomServer.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v391.zip`。若已有匹配的 v3.9.1 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
-5. 在服务器私有的 `try-room-v391.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
+4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。配置只进入客户端的 `CloudRoom/RoomServer.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v392.zip`。若已有匹配的 v3.9.2 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
+5. 在服务器私有的 `try-room-v392.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
 
 保留 v3.9 的脚本、房间包和独立客户端目录，便于回退。每台验证机一次只开一间房，切换版本需先结束当前房间，所有人使用配套的客户端。服务器的 `~/tabmp-check/cloud/<存档ID>/saves/` 保留每个已归档版本，目前没有自动清理。托管房间检测到容器可用磁盘不足 1.5 GiB 时会请求保存并结束。请定期检查空间，提前备份。
 
-新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。已有主题锁定或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v391.sh` 仍使用旧测试开局，不启用云存档。
+新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。已有主题锁定或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v392.sh` 仍使用旧测试开局，不启用云存档。
 
 ## 从 Windows 加入临时权威房间
 
@@ -175,6 +177,10 @@ NetBird 模式用 `--netbird` 指定游戏节点的地址，再用 `--seat` 选�
 ```
 
 ### 画面流畅度和兼容模式
+
+v3.9.2 的云端引擎和平滑模式客户端让各工作线程复用已登记的类型校验值。单位事件按对象和委托的引用核对，只复用相同的处理列表。每次仍按原次序执行所有回调，保持随机数、物理和逐帧校验规则。清理时分批释放闲置缓存。云端调度线程在较长的工作阶段休眠，减少空转。
+
+默认省去创建对象和场景变动时的详细调用栈，仍逐帧核对状态并记录校验异常、性能统计和连接异常。在隔离容器里直接运行引擎诊断时，可在引擎进程环境中设置 `TABMP_ROOM_TRACE=1` 恢复详细记录。加入启动器会清理继承的 `TABMP_` 环境变量。兼容模式保留旧路径。
 
 桌面模式默认使用游戏原有的单位移动插值和逻辑任务。画面可以在两个逻辑帧之间刷新，单位的显示位置只用于绘制，下一次逻辑更新前会还原。服务器仍以每秒 30 个逻辑帧为目标。每次只消费已到达的权威帧，队列短时通常只处理一帧，积压后才分批追帧。
 

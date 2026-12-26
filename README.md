@@ -153,7 +153,7 @@ sharing invitations, the lobby, the hidden helper and in-game status.
 
 构建机需另装 Python 3.9 或更高版本。Windows 玩家完整解压 `dist/TABMP-<version>-cloud.zip` 后，运行根目录的启动器，点击「云端房间」。玩家无需安装 Python。普通联机和 NetBird 中继继续使用根目录的 Mod，云端房间单独使用 `CloudRoom/` 中的程序。请保留这个子目录。
 
-**v3.9.1 云端房间支持 1～6 人共享基地。** 房主选「房主开房与存档」，用已配置的 SSH 别名在服务器新建地图或载入本地存档。开房后点「加入房间」，沿用预选的公网直连和 1 号席位。多人房在开房前选择一种邀请方式。
+**v3.9.2 云端房间支持 1～6 人共享基地。** 房主选「房主开房与存档」，用已配置的 SSH 别名在服务器新建地图或载入本地存档。开房后点「加入房间」，沿用预选的公网直连和 1 号席位。多人房在开房前选择一种邀请方式。
 
 | 房主 | 队友在「云端房间」的操作 |
 | --- | --- |
@@ -164,12 +164,12 @@ sharing invitations, the lobby, the hidden helper and in-game status.
 
 **等待入场时，房主可以点「取消开房」，即便无人加入也能立即发起。** 房主误关游戏后，等 1 号席位释放再点「加入房间」。开局后仍用「保存并结束房间」，原进程可尝试恢复短暂断线，进程退出后无法重进。暂不支持中途加入或独立基地。
 
-服务器需部署 `tabmp-check/tools/cloud-host-v391.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#v391-中文启动器开房)。
+服务器需部署 `tabmp-check/tools/cloud-host-v392.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#v392-中文启动器开房)。
 
 | Build | Windows PowerShell | Linux |
 | --- | --- | --- |
 | 一起构建客户端和房间程序 | `.\build.cmd -GameDir "C:\GOG Games\They Are Billions" -WithCloudRoom` | `./build.sh --with-cloud-room` |
-| 复用已部署的房间包 | `.\build.cmd -CloudRoomZip ".\dist\TABMP-catchup.7-room-v391.zip"` | `./build.sh --cloud-room-zip dist/TABMP-catchup.7-room-v391.zip` |
+| 复用已部署的房间包 | `.\build.cmd -CloudRoomZip ".\dist\TABMP-catchup.7-room-v392.zip"` | `./build.sh --cloud-room-zip dist/TABMP-catchup.7-room-v392.zip` |
 
 The source build also writes `dist/TABMP-<version>-cloud-room.zip`. Use that exact room ZIP for the
 [authority server](tools/EngineProbe/README.zh-CN.md) so the server and clients have matching module IDs.

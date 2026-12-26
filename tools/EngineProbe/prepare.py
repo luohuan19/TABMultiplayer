@@ -3,7 +3,9 @@
 import shutil
 import tempfile
 from pathlib import Path
+import prepare_handlers
 import prepare_interpolation
+import prepare_workers
 
 
 def prepare(root):
@@ -198,6 +200,23 @@ def prepare(root):
     sort = 'Array.Sort(array, 0, num, _byId);'
     patch_once(lab / 'TABMP.Sim/Checksum.cs', sort,
                'if (TABMP.MP.AuthorityBenchmark.NeedsSort(array, num)) ' + sort)
+    # Type hashes are constant for the lifetime of the loaded game. Register
+    # first use through the original lock, including the diagnostic type name.
+    # Avoid contending on the global dictionary once a worker knows this type.
+    patch_once(lab / 'TABMP.Sim/Checksum.cs', 'private static int TypeHash(Type t)', '''[ThreadStatic]
+    private static Dictionary<Type, int> _workerTypeHashes;
+
+    private static int TypeHash(Type t)
+    {
+        if (!ReplayClock.Optimize && !ReplayClock.SmoothSeat) return RegisterTypeHash(t);
+        var hashes = _workerTypeHashes ??= new Dictionary<Type, int>();
+        if (!hashes.TryGetValue(t, out int value)) hashes[t] = value = RegisterTypeHash(t);
+        return value;
+    }
+
+    private static int RegisterTypeHash(Type t)''')
+    prepare_workers.apply(lab)
+    prepare_handlers.apply(lab)
     # Use the compiled type check only after clock takeover in a tuned run.
     # The classifier and checksum each have a serial and a tiled path.
     check = 'Hud.ZXEntityType.IsInstanceOfType(dXEntity)'

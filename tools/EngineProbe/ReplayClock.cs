@@ -61,6 +61,11 @@ internal static class ReplayClock
                           cfg.TwoProcess || !string.IsNullOrEmpty(cfg.Reference)))
             throw new InvalidOperationException("Authority probe requires a fresh baseline and per-tick checksums.");
         if (Streaming && !Seat) AuthorityBenchmark.Configure(cfg, Benchmark);
+        // The unattended launcher enables stack walks for transient IDs and
+        // scene touches. These can run under the ID lock during combat. Keep
+        // the actual tick checks, order log, and timing counters in all modes.
+        if ((Optimize || SmoothSeat) && Environment.GetEnvironmentVariable("TABMP_ROOM_TRACE") != "1")
+            cfg.Diagnostics = false;
         accelerated = Streaming || capture || resume || recover || mode == "clock-fast" || mode == "headless-fast";
         // Session.Pump can make the level ready in the middle of a desktop
         // frame. Keep pacing on there so Step only establishes its time anchor.
