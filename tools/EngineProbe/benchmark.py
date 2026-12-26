@@ -284,7 +284,7 @@ def summary(rows, start=0):
 
 
 def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smooth=False, view_stream=False,
-           live_seats=(), ack_ms=0):
+           live_seats=(), ack_ms=0, spectator=False):
     if smooth and (not paced or baseline):
         raise ValueError('--smooth requires --paced and cannot be used with --baseline')
     if view_stream and (baseline or cold):
@@ -315,21 +315,27 @@ def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smo
     if (replay / 'probe-replayed.bin').read_bytes() != final:
         raise ValueError('Final snapshot differs from the authority')
     rows = read_timings(replay / 'benchmark.csv', ticks)
-    # The elapsed clock is stopped just after the last reference-hash lookup.
+    # The elapsed clock is stopped just after the last timing sample.
     if not -999 <= duration * 1000 - rows[-1][1] <= 5000:
         raise ValueError('Timing trace and engine clock disagree')
     first = read_commands(replay / 'commands.csv', events, rows)
     view = read_view(replay, ticks) if view_stream else None
     live = read_live(replay, ticks, live_seats, ack_ms) if live_seats else []
-    if live_seats:
-        if any(replay.glob('view-*.ready*')):
-            raise ValueError('Live view endpoint was not removed')
-        metrics = re.findall(r'VIEW PUBLISH[^\r\n]*', log)
-        publish = re.fullmatch(rf'VIEW PUBLISH ticks={ticks} p95Us=([0-9]+) maxUs=([0-9]+)',
+    if live_seats and any(replay.glob('view-*.ready*')):
+        raise ValueError('Live view endpoint was not removed')
+    if live_seats or spectator:
+        channel = 'SPECTATOR' if spectator else 'VIEW'
+        metrics = re.findall(rf'{channel} PUBLISH[^\r\n]*', log)
+        publish = re.fullmatch(rf'{channel} PUBLISH ticks={ticks} p95Us=([0-9]+) maxUs=([0-9]+)',
                                metrics[0]) if len(metrics) == 1 else None
         if not publish or int(publish[1]) > int(publish[2]):
             raise ValueError('Missing or malformed live publish timings')
         live.append(metrics[0])
+    if spectator:
+        if not paced or baseline or cold or view_stream or live_seats:
+            raise ValueError('Spectator requires a separate paced optimized run')
+        from spectator import verify_capture
+        live.append(verify_capture(work, ticks))
     print(mode)
     print(ends[0])
     print(prep)
@@ -367,12 +373,15 @@ def main():
                         help='Comma-separated modes for 1..6 readers: clean, stall, drop, corrupt, disconnect')
     parser.add_argument('--view-ack-ms', type=int, metavar='MS',
                         help='Delay acknowledgements by 0..160 ms on an all-clean live test')
+    parser.add_argument('--spectator', action='store_true', help='Project shared colony data for the tactical viewer')
     args = parser.parse_args()
     if args.smooth and (not args.paced or args.baseline):
         parser.error('--smooth requires --paced and cannot be used with --baseline')
     if args.view_stream and (args.baseline or args.cold):
         parser.error('--view-stream cannot be used with --baseline or --cold')
     seats = ()
+    if args.spectator and (not args.paced or args.cold or args.baseline or args.view_stream or args.live_view):
+        parser.error('--spectator requires --paced and a dedicated optimized run')
     ack_ms = args.view_ack_ms or 0
     if args.live_view is not None:
         if not args.paced or args.cold or args.baseline or args.view_stream:
@@ -394,18 +403,21 @@ def main():
         work = Path(mkdtemp(prefix='benchmark-', dir=args.output.resolve()))
         print(f'Private run directory: {work}', flush=True)
         ticks, events, final = prepare(args.source, work)
+        if args.spectator and ticks > 1800:
+            raise ValueError('Spectator runs are limited to 1800 ticks')
         env = dict(os.environ, TABMP_PROBE_WORKERS=str(args.workers),
                    TABMP_PROBE_COLD=str(int(args.cold)),
                    TABMP_PROBE_SMOOTH=str(int(args.smooth)),
                    TABMP_PROBE_VIEW=str(int(args.view_stream)),
                    TABMP_PROBE_LIVE=str(len(seats)),
+                   TABMP_PROBE_SPECTATOR=str(int(args.spectator)),
                    TABMP_PROBE_BASELINE=str(int(args.baseline)), TABMP_PROBE_PACED=str(int(args.paced)))
         runner = Path(__file__).with_name('run-headless.sh')
         with (work / 'console.log').open('xb') as log, live_readers(work, args.live_view, seats, ticks, ack_ms):
             subprocess.run(['bash', runner, args.game, work, str(ticks), '--benchmark'],
                            env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
         verify(work, ticks, events, final, args.workers, args.baseline, args.paced, args.cold, args.smooth,
-               args.view_stream, seats, ack_ms)
+               args.view_stream, seats, ack_ms, args.spectator)
     except (OSError, ValueError, csv.Error, subprocess.SubprocessError) as exc:
         parser.exit(1, f'Benchmark failed: {exc}\n')
 

@@ -16,6 +16,7 @@ internal static class AuthorityBenchmark
     internal static bool Paced { get; private set; }
     internal static bool ExportView { get; private set; }
     internal static int LiveSeats { get; private set; }
+    internal static bool Spectator { get; private set; }
     internal static bool Cold { get; private set; }
     internal static bool Smooth { get; private set; }
     internal static int Workers { get; private set; }
@@ -37,6 +38,9 @@ internal static class AuthorityBenchmark
         Cold = benchmark && Option("COLD", 1) == 1;
         ExportView = benchmark && Option("VIEW", 1) == 1;
         LiveSeats = benchmark ? Option("LIVE", 6) : 0;
+        Spectator = benchmark && Option("SPECTATOR", 1) == 1;
+        if (Spectator && (!Paced || Cold || Baseline || ExportView || LiveSeats > 0))
+            throw new InvalidDataException("Spectator requires a dedicated paced optimized benchmark");
         if (LiveSeats > 0 && (!Paced || Cold || Baseline || ExportView))
             throw new InvalidDataException("Live readers require a paced optimized benchmark without capture");
         if (ExportView && (Cold || Baseline))
@@ -83,8 +87,9 @@ public sealed partial class Session
         AuthorityBenchmark.Sorted = AuthorityBenchmark.Skipped = 0;
         var view = AuthorityBenchmark.ExportView ? new ViewTrace() : null;
         using var live = AuthorityBenchmark.LiveSeats > 0 ? new ViewLive(_runDir, AuthorityBenchmark.LiveSeats, 6) : null;
-        var publishUs = live == null ? null : new long[limit];
         live?.Start();
+        using var spectator = AuthorityBenchmark.Spectator ? new SpectatorFeed(_runDir, limit) : null;
+        var publishUs = live == null && spectator == null ? null : new long[limit];
         OrderTrace.Start();
         Log.Info($"BENCH START workers={workers} baseline={baseline} paced={paced}");
         double due = 0;
@@ -97,30 +102,33 @@ public sealed partial class Session
             long start = clock.ElapsedTicks;
             var orders = _refCmds.TryGetValue(i, out var phases) ? phases[0] : empty;
             ulong hash = AuthorityStep(game, i, orders);
+            if (!_refHashes.TryGetValue(i, out var expected) || expected.Hash != hash)
+                throw new InvalidDataException($"Authority benchmark mismatch at tick {i}");
             AuthorityWire.Complete(i, hash, orders);
             view?.Record(i);
-            if (live != null)
+            if (publishUs != null)
             {
                 long copyStart = clock.ElapsedTicks;
-                live.Publish(Checksum.Get(i));
+                live?.Publish(Checksum.Get(i));
+                spectator?.Publish(game, i);
                 publishUs[i] = (clock.ElapsedTicks - copyStart) * 1000000 / Stopwatch.Frequency;
             }
             long end = clock.ElapsedTicks;
             pacing?.Observe(i, physics, orders.Count != 0, (end - start) * 1000.0 / Stopwatch.Frequency);
             elapsed[i] = end * 1000000 / Stopwatch.Frequency;
             work[i] = elapsed[i] - start * 1000000 / Stopwatch.Frequency;
-            if (!_refHashes.TryGetValue(i, out var expected) || expected.Hash != hash)
-                throw new InvalidDataException($"Authority benchmark mismatch at tick {i}");
             // The live server reanchors after first-frame admission. Here
             // there is no network wait, but keep the same first interval.
             if (i == 0 && paced != 0) due = clock.Elapsed.TotalMilliseconds + 1000.0 / 30;
         }
         clock.Stop();
         live?.Finish();
+        spectator?.Dispose();
         if (publishUs != null)
         {
             Array.Sort(publishUs);
-            Log.Info($"VIEW PUBLISH ticks={limit} p95Us={publishUs[(95 * limit - 1) / 100]} maxUs={publishUs[limit-1]}");
+            string name = spectator == null ? "VIEW" : "SPECTATOR";
+            Log.Info($"{name} PUBLISH ticks={limit} p95Us={publishUs[(95 * limit - 1) / 100]} maxUs={publishUs[limit-1]}");
         }
         if (pacing != null) Log.Info(pacing.Report);
         ReportElapsed(clock, limit);

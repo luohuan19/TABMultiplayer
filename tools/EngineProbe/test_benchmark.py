@@ -99,6 +99,7 @@ class BenchmarkTest(TestCase):
                 view = '--view-stream' in extra
                 self.assertEqual(kwargs['env']['TABMP_PROBE_VIEW'], str(int(view)))
                 self.assertEqual(kwargs['env']['TABMP_PROBE_LIVE'], '0')
+                self.assertEqual(kwargs['env']['TABMP_PROBE_SPECTATOR'], '0')
                 mode = ' '.join(f'{k}={v}' for k, v in zip(settings, values))
                 replay = self.result(work, mode, prep + ('\n' + SMOOTH if smooth else ''))
                 if view:
@@ -107,7 +108,7 @@ class BenchmarkTest(TestCase):
 
             argv = ['benchmark', str(self.root), str(self.world), str(self.root), *extra]
             with patch('sys.argv', argv), patch('benchmark.subprocess.run', run), redirect_stdout(StringIO()) as out, \
-                    patch.dict('os.environ', TABMP_PROBE_VIEW='1', TABMP_PROBE_LIVE='6'):
+                    patch.dict('os.environ', TABMP_PROBE_VIEW='1', TABMP_PROBE_LIVE='6', TABMP_PROBE_SPECTATOR='1'):
                 main()
                 self.assertIn(prep, out.getvalue())
                 self.assertEqual(SMOOTH in out.getvalue(), '--smooth' in extra)
@@ -120,6 +121,37 @@ class BenchmarkTest(TestCase):
                 self.assertNotIn('INTERVAL', out.getvalue())
         self.assertEqual(len(list(self.root.glob('benchmark-*'))), len(cases))
         self.assertEqual((self.journal / 'hashes.bin').read_bytes(), self.hashes)
+
+    def test_spectator_uses_only_verified_paced_world(self):
+        from test_spectator import sample, line
+        command = ['benchmark', str(self.root), str(self.world), str(self.root), '--spectator']
+        for extra in [[], ['--paced', '--cold'], ['--paced', '--baseline'],
+                      ['--paced', '--live-view', 'client.dll'], ['--paced', '--view-stream']]:
+            with patch('sys.argv', command + extra), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                main()
+        for bad in [True, False]:
+            def engine(args, **kwargs):
+                work = args[3]
+                self.assertEqual(kwargs['env']['TABMP_PROBE_SPECTATOR'], '1')
+                replay = self.result(work, 'workers=0 baseline=0 paced=1', WARM)
+                with (replay / 'probe-replay.log').open('a', encoding='utf-8') as log:
+                    log.write('\n' + PUBLISH.replace('VIEW', 'SPECTATOR') + '\n')
+                (replay / 'spectator.jsonl').write_bytes(line(sample(0)) + line(sample(1)))
+                if bad:
+                    (replay / 'probe-replayed.bin').write_bytes(b'inconsistent')
+                self.assertFalse((work / 'spectator.verified').exists())
+
+            with patch('sys.argv', command + ['--paced']), patch('benchmark.subprocess.run', engine), \
+                    redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()):
+                if bad:
+                    with self.assertRaises(SystemExit):
+                        main()
+                else:
+                    main()
+            self.assertEqual(len(list(self.root.glob('benchmark-*/spectator.verified'))), int(not bad))
+            self.assertEqual('SPECTATOR ticks=2 peakUnits=1' in out.getvalue(), not bad)
+            self.assertEqual('SPECTATOR PUBLISH ticks=2 p95Us=81' in out.getvalue(), not bad)
+            self.assertEqual('MATCH ticks=2' in out.getvalue(), not bad)
 
     def test_live_options_and_short_fault_journal(self):
         dll = self.root / 'ViewReplay.dll'
