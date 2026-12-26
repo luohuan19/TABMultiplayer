@@ -15,6 +15,7 @@ internal static class AuthorityWire
 {
     internal const int MaxPlayers = 6;
     internal const int Window = 180;
+    internal const int PendingLimit = 16;
     internal const int LobbyMs = 180000;
     const int Magic = 0x02424154; // TAB, experiment 2
     const byte Input = 1, Verified = 2;
@@ -53,29 +54,34 @@ internal static class AuthorityWire
         return bytes;
     }
 
-    // Validate the small subset built by Bot before any unbounded HUD decoding.
+    // The desktop client checks the same limits before it assigns a request ID.
+    static bool HudSize(CmdKind kind, int size) =>
+        (kind == CmdKind.HudExecute || kind == CmdKind.HudRightClick)
+        && size >= 69 && size <= 69 + 128 * 8;
+
     static byte[] ReadHud(BinaryReader r, ushort kind)
     {
         int size = r.ReadInt32();
-        if ((kind != (ushort)CmdKind.HudExecute && kind != (ushort)CmdKind.HudRightClick)
-            || size < 69 || size > 69 + 128 * 8)
-            throw new InvalidDataException("Unsupported HUD request");
+        if (!HudSize((CmdKind)kind, size)) throw new InvalidDataException("Unsupported HUD request");
         byte[] data = Exact(r, size);
+        if (!ValidHud((CmdKind)kind, data)) throw new InvalidDataException("Invalid HUD request");
+        return data;
+    }
+
+    internal static bool ValidHud(CmdKind kind, byte[] data)
+    {
+        if (data == null || !HudSize(kind, data.Length)) return false;
         using var b = new BinaryReader(new MemoryStream(data));
         int selected = b.ReadInt32();
-        if (selected < 0 || selected > 128 || size != 69 + selected * 8)
-            throw new InvalidDataException("Invalid selection");
+        if (selected < 0 || selected > 128 || data.Length != 69 + selected * 8) return false;
         b.BaseStream.Position += selected * 8 + 8;
         for (int i = 0; i < 8; i++)
         {
             if (i == 2) b.BaseStream.Position += 20; // cell, command and target id
             float v = b.ReadSingle();
-            if (float.IsNaN(v) || Math.Abs(v) > 1000000)
-                throw new InvalidDataException("Invalid HUD coordinate");
+            if (float.IsNaN(v) || Math.Abs(v) > 1000000) return false;
         }
-        if (b.ReadByte() > 1 || (b.ReadInt32() & ~0x107) != 0)
-            throw new InvalidDataException("Invalid modifiers");
-        return data;
+        return b.ReadByte() <= 1 && (b.ReadInt32() & ~0x107) == 0;
     }
 
     internal static void Submit(BinaryWriter w, uint request, CmdKind kind, byte[] data)
@@ -131,7 +137,7 @@ internal static class AuthorityWire
     internal sealed class Peer : IDisposable
     {
         readonly BlockingCollection<byte[]> frames = new BlockingCollection<byte[]>(Window);
-        readonly BlockingCollection<NetCommand> pending = new BlockingCollection<NetCommand>(16);
+        readonly BlockingCollection<NetCommand> pending = new BlockingCollection<NetCommand>(PendingLimit);
         readonly ulong[] hashes = new ulong[Window];
         readonly TcpClient socket;
         readonly NetworkStream stream;

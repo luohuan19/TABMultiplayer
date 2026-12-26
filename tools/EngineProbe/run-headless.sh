@@ -46,14 +46,20 @@ elif [[ ${4:-} == --sample ]]; then
     inputs+=("$recording"/{header.txt,start.bin,grid.bin})
     args=(--bot-seed 451 --replay)
 elif [[ ${4:-} == --authority ]]; then
-    if [[ ! ${TABMP_PROBE_SLOT:-} =~ ^[0-6]$ || ! ${TABMP_PROBE_PLAYERS:-} =~ ^[2-6]$ ]] ||
+    timeout_base=480
+    if [[ ${TABMP_AUTHORITY_ROOM:-} == 1 && ${TABMP_PROBE_SLOT:-} == 0 ]]; then
+        timeout_base=660
+    elif [[ ! ${TABMP_PROBE_PLAYERS:-} =~ ^[2-6]$ ]]; then
+        echo 'Single-seat sessions require room.py' >&2
+        exit 2
+    fi
+    if [[ ! ${TABMP_PROBE_SLOT:-} =~ ^[0-6]$ || ! ${TABMP_PROBE_PLAYERS:-} =~ ^[1-6]$ ]] ||
        (( ticks < 240 || TABMP_PROBE_SLOT > TABMP_PROBE_PLAYERS )); then
         echo 'Use authority.py to start a bounded group' >&2
         exit 2
     fi
     inputs+=("$recording"/{header.txt,start.bin,grid.bin})
     args=(--bot-seed "$((450 + TABMP_PROBE_SLOT))" --replay)
-    timeout_base=480
 else
     inputs+=("$recording"/{header.txt,hashes.bin})
     if [[ ${4:-} == --benchmark || ${4:-} == --extend ]]; then

@@ -1,0 +1,133 @@
+"""Exercise the bridge with the real child relay on local sockets, without Docker."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from io import BytesIO
+import json
+import socket
+import sys
+from tempfile import TemporaryFile
+import threading
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import room_bridge as bridge
+
+
+CONTAINER = 'a' * 64
+
+
+class RoomBridgeTest(TestCase):
+    @patch('room_bridge.subprocess.check_output')
+    def test_only_a_full_id_and_an_isolated_managed_room(self, inspect):
+        for invalid, port in [('short', 1234), ('x' * 64, 1234), (CONTAINER, 0), (CONTAINER, 65536)]:
+            with self.assertRaises(ValueError):
+                bridge.validate(invalid, port)
+        inspect.assert_not_called()
+        valid = {
+            'Id': CONTAINER, 'Config': {'Labels': {'tabmp.check': 'managed'}}, 'Mounts': [],
+            'State': {'Running': True}, 'HostConfig': {'NetworkMode': 'none'},
+            'NetworkSettings': {'Networks': {'none': {}}},
+        }
+        inspect.return_value = json.dumps([valid])
+        bridge.validate(CONTAINER, 1234)
+        for mode in ('none', 'bridge', 'default', 'host', 'container:other'):
+            inspect.return_value = json.dumps([{**valid, 'HostConfig': {'NetworkMode': mode},
+                                                'NetworkSettings': {'Networks': {}}}])
+            if mode in ('host', 'container:other'):
+                with self.assertRaises(ValueError):
+                    bridge.validate(CONTAINER, 1234)
+            else:
+                bridge.validate(CONTAINER, 1234)
+        for key, value in [('Id', 'b' * 64), ('State', {'Running': False}), ('Config', {'Labels': None}),
+                           ('Mounts', [{}]), ('HostConfig', {'NetworkMode': 'host'}),
+                           ('NetworkSettings', {'Networks': {'bridge': {}}})]:
+            inspect.return_value = json.dumps([{**valid, key: value}])
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bridge.validate(CONTAINER, 1234)
+
+    @patch('room_bridge.subprocess.check_output')
+    def test_lobby_detection_requires_exact_ipv4_loopback_listener(self, output):
+        output.return_value = ('0: 00000000:1234 00000000:0000 0A\n'
+                               '1: 0100007F:1234 00000000:0000 01\n'
+                               '2: 0100007F:1235 00000000:0000 0A\n')
+        self.assertFalse(bridge.listening(CONTAINER, 0x1234))
+        self.assertTrue(bridge.listening(CONTAINER, 0x1235))
+        self.assertEqual(output.call_args.args[0],
+                         ['docker', 'exec', '-u', '1000:1000', CONTAINER, 'cat', '/proc/net/tcp'])
+        with patch.object(bridge, 'validate'), patch.object(bridge.socket, 'socket') as sock:
+            with self.assertRaisesRegex(ValueError, 'not listening'):
+                bridge.serve(CONTAINER, 0x1234)
+            sock.assert_not_called()
+
+    def test_short_pipe_reads_do_not_split_headers_or_truncate_packets(self):
+        class Fragmented(BytesIO):
+            def read(self, size):
+                return super().read(1)
+
+        for data in (b'\0\x05hello\0\0', b'\0\x05hello\0\x03xy'):
+            connection = Mock()
+            connection.recv.side_effect = [b'ACK', b'']
+            with TemporaryFile() as outgoing:
+                bridge.relay(connection, Fragmented(data), outgoing)
+                connection.sendall.assert_called_once_with(b'hello')
+                outgoing.seek(0)
+                self.assertEqual(outgoing.read(), b'\0\x03ACK\0\0')
+
+    def test_six_seats_half_close_in_both_directions_and_automatic_exit(self):
+        try:
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        except PermissionError:
+            self.skipTest('Local TCP sockets unavailable in this sandbox')
+        ready = threading.Event()
+        finished_lobby = threading.Event()
+
+        def listening(container, port):
+            if listener.fileno() >= 0:
+                return True
+            finished_lobby.set()
+            return False
+
+        # Use a distinct port as a stand-in for the container's network namespace.
+        with listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(6)
+            listener.settimeout(5)
+            inner_port = listener.getsockname()[1]
+            with socket.socket() as free:
+                free.bind(('127.0.0.1', 0))
+                outer_port = free.getsockname()[1]
+            args = bridge.command(CONTAINER, outer_port)
+            self.assertEqual(args[:9], ['docker', 'exec', '-i', '-u', '1000:1000', CONTAINER,
+                                        'python3', '-u', '-c'])
+            code = 'import sys\nsys.stderr.write("diagnostic, not game data")\n' + args[-2]
+            local = [sys.executable, '-u', '-c', code, str(inner_port)]
+            with (patch.object(bridge, 'validate'), patch.object(bridge, 'listening', listening),
+                  patch.object(bridge, 'command', return_value=local),
+                  patch.object(bridge, 'print', side_effect=lambda *a, **k: ready.set()),
+                  patch.object(bridge, 'MAX_SECONDS', 20),
+                  ThreadPoolExecutor(max_workers=1) as pool, ExitStack() as sockets):
+                sockets.callback(listener.close)
+                worker = pool.submit(bridge.serve, CONTAINER, outer_port)
+                self.assertTrue(ready.wait(3))
+                pairs = []
+                for _ in range(6):
+                    player = sockets.enter_context(socket.create_connection(('127.0.0.1', outer_port), 5))
+                    server = sockets.enter_context(listener.accept()[0])
+                    server.settimeout(5)
+                    pairs.append((player, server))
+                listener.close()
+                self.assertTrue(finished_lobby.wait(5))
+                self.assertFalse(worker.done(), 'Closing the lobby must not stop active players')
+                for slot, (player, server) in enumerate(pairs):
+                    first, second = (player, server) if slot % 2 else (server, player)
+                    payload = bytes([slot]) + bytes(range(256)) * 512
+                    first.sendall(payload)
+                    first.shutdown(socket.SHUT_WR)
+                    with second.makefile('rb') as stream:
+                        self.assertEqual(stream.read(), payload)
+                    second.sendall(b'final ACK')
+                    second.shutdown(socket.SHUT_WR)
+                    with first.makefile('rb') as stream:
+                        self.assertEqual(stream.read(), b'final ACK')
+                worker.result(timeout=5)

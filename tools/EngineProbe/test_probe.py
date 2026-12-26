@@ -88,7 +88,10 @@ class IsolatedBuild(TestCase):
                         'mod/TABMP.LS2/TABMP.MP/Bot.cs', 'mod/TABMP.LS2/TABMP.Sim/DeepState.cs',
                         'mod/TABMP.LS2/TABMP.MP/Session.cs', 'tools/EngineProbe/AuthorityProbe.cs',
                         'mod/TABMP.LS2/TABMP.Sim/Driver.cs',
-                        'tools/EngineProbe/AuthorityWire.cs',
+                        'tools/EngineProbe/AuthorityWire.cs', 'tools/EngineProbe/SeatConnection.cs',
+                        'mod/TABMP.LS2/TABMP.Net/SaveFilter.cs',
+                        'tools/EngineProbe/DesktopSeat.cs', 'mod/TABMP.LS2/TABMP.MP/Queue.cs',
+                        'mod/TABMP.LS2/TABMP/Patches.cs', 'mod/TABMP.LS2/TABMP/Overlay.cs',
                         'tools/EngineProbe/AuthorityBenchmark.cs', 'tools/EngineProbe/EntityChecks.cs',
                         'tools/EngineProbe/OrderTrace.cs', 'tools/EngineProbe/Extension.cs',
                         'tools/EngineProbe/AuthorityPacing.cs',
@@ -109,6 +112,17 @@ class IsolatedBuild(TestCase):
             self.assertTrue((mod / 'AuthorityWire.cs').exists())
             self.assertTrue((mod / 'AuthorityProbe.cs').exists())
             self.assertTrue((mod / 'Extension.cs').exists())
+            self.assertTrue((mod / 'DesktopSeat.cs').exists())
+            self.assertTrue((mod / 'SeatConnection.cs').exists())
+            seat = (mod / 'TABMP.MP/Session.cs').read_text()
+            self.assertIn('if (ReplayClock.Seat) Lock.Preload(new Dictionary<long, List<NetCommand>>(), -1L)', seat)
+            self.assertIn('SaveFilter.Enforce = ReplayClock.Seat ||', seat)
+            self.assertIn('if (ReplayClock.Seat) CheckSeatSaveDirectory(path);', seat)
+            self.assertEqual((mod / 'TABMP/Patches.cs').read_text().count('return !ReplayClock.Seat;'), 3)
+            self.assertEqual((mod / 'TABMP.MP/Queue.cs').read_text().count('Session.BlockSeatCancel()'), 2)
+            driver = (mod / 'TABMP.Sim/Driver.cs').read_text()
+            self.assertLess(driver.index('DeferredRanFor = i;'), driver.index('s.SeatBoundary(i)'))
+            self.assertLess(driver.index('s.SeatBoundary(i)'), driver.index('if (!ls.CanRun(i))'))
             for file, parts in [('TABMP.MP/Replay.cs', ['Lookup', 'Diagnose', 'HudCall', 'HudCall']),
                                 ('TABMP.MP/Builds.cs', ['Overlap', 'Site', 'Refund']),
                                 ('TABMP.Sim/Driver.cs', ['Deferred', 'Dispatch'])]:

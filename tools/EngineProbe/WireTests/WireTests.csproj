@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../AuthorityWire.cs" />
+    <Compile Include="../SeatConnection.cs" />
     <Compile Include="../AuthorityPacing.cs" />
     <Compile Include="../EntityChecks.cs" />
     <Compile Include="$(Mod)/TABMP.MP/CmdKind.cs" />

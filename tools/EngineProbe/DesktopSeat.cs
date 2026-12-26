@@ -1,0 +1,174 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using DXVision;
+using HarmonyLib;
+using TABMP.Game;
+using TABMP.Net;
+using TABMP.Sim;
+
+namespace TABMP.MP;
+
+// The network threads see serialized orders and completed ticks only. All
+// engine calls, including checking a deferred result, stay on the game thread.
+public sealed partial class Session
+{
+    static string seatSaves;
+    SeatConnection seat;
+    SeatTicket ticket;
+    readonly Stopwatch seatClock = new Stopwatch();
+    long pendingTick = -1, checkedTick = -1;
+    ulong pendingHash;
+    bool testOrders;
+
+    internal static void InstallSeat(Harmony h, Config cfg)
+    {
+        if (!cfg.SaveFilter || !SaveFilter.Installed)
+            throw new InvalidOperationException("Seat requires the save filter");
+        UiText.Chinese = true;
+        cfg.Smooth = false;
+        // TABMP_Rec is a fixed name inside the game's save pair. Redirect
+        // the actual game loader too, not just the Mod's File.Copy calls.
+        seatSaves = Directory.CreateDirectory(Path.Combine(cfg.ModDir, "saves-" +
+            Guid.NewGuid().ToString("N"))).FullName + Path.DirectorySeparatorChar;
+        h.Patch(G.M("Class39::smethod_13"),
+            prefix: new HarmonyMethod(typeof(Session), nameof(SeatSaveDirectory)));
+        CheckSeatSaveDirectory(SaveDir());
+        Log.Info($"SEAT installed headless={ReplayClock.TestSeat} saves={seatSaves}");
+    }
+
+    static bool SeatSaveDirectory(ref string __result)
+    {
+        __result = seatSaves;
+        return false;
+    }
+
+    static void CheckSeatSaveDirectory(string path)
+    {
+        if (path != seatSaves || !Directory.Exists(path))
+            throw new IOException("The game did not select the private save directory");
+    }
+
+    internal string SeatStatus => ticket == null ? "TABMP 云端测试 · 正在载入" :
+        $"TABMP 云端测试 · 席位 {ticket.Slot}/{ticket.Players} · " +
+        (checkedTick < 0 ? "等待开局校验" : $"已校验 {checkedTick + 1}/{ticket.Ticks} 帧");
+
+    // Network slots are 1..6. Only command feedback uses this number.
+    // Lockstep itself remains a solo replay with its original internal slot.
+    internal int DispatchPlayer => ticket?.Slot ?? Me;
+    internal int SeatBudget => seat != null && seat.Buffered > 6 ? 8 : 3;
+
+    bool AcceptSeatOrders => seat != null && seat.Failure == null && checkedTick >= 0 &&
+        checkedTick < _lastTick && State == SessionState.Running && !EndGame.Active;
+
+    internal static bool BlockSeatCancel()
+    {
+        if (!ReplayClock.Seat || !LockstepRunning || Replay.Active || SimContext.InSim) return false;
+        Instance?.ShowNotice("云端测试暂不支持取消生产队列。", 3000);
+        return true;
+    }
+
+    void JoinSeat()
+    {
+        ticket = SeatTicket.Read(_recDir);
+        if (!Replaying || Coop || Colonies.On || Lock.NextTick != 0 || Driver.TicksRun != 0 || Lock.CanRun(0) ||
+            _refCmds.Count != 0 || _refHashes.Count != 0 || _lastTick != ticket.Ticks - 1 || EndGame.Active)
+            throw new InvalidDataException("Expected a fresh, locked seat at tick zero");
+        testOrders = ReplayClock.TestSeat && Environment.GetEnvironmentVariable("TABMP_SEAT_ORDERS") == "1";
+        var loaded = Checksum.Take(-1);
+        File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
+        seat = new SeatConnection(ticket, SimContext.SessionSeed, StartingWorld(loaded));
+        ProbeSubmit = (kind, data) =>
+        {
+            if (!AcceptSeatOrders || !seat.Submit(kind, data))
+            {
+                ShowNotice("指令未提交。仅支持常规指令和右键操作，单次最多选中 128 个单位。", 3500);
+                return;
+            }
+            Log.Info($"SEAT INPUT slot={ticket.Slot} seen={checkedTick} kind={kind}");
+        };
+        seatClock.Start();
+        // The server paces us. Drain a small backlog without monopolising a
+        // render frame, and never speculate when the queue is empty.
+        Cfg.Fast = true;
+        Log.Info($"SEAT READY slot={ticket.Slot} players={ticket.Players} start={loaded.Hash:X16}");
+        ShowNotice("已载入开局，等待所有席位完成校验。", 5000);
+    }
+
+    // Called after Deferred.RunDue, even on a frame on which the next tick
+    // cannot run. This also delivers the last checksum without an extra tick.
+    internal bool SeatBoundary(long next)
+    {
+        try
+        {
+            if (seat == null) JoinSeat();
+            if (seat.Failure != null) throw new IOException(seat.Failure);
+            if (EndGame.Active || Lock.NextTick != next || Driver.TicksRun != next || _compared != next)
+                throw new InvalidDataException($"Incomplete seat boundary at {next}");
+            if (pendingTick >= 0)
+            {
+                if (pendingTick == next) return true; // still paused before dispatch
+                long tick = pendingTick;
+                var actual = Checksum.Get(tick);
+                if (tick != next - 1 || tick != checkedTick + 1 || actual == null || actual.Hash != pendingHash)
+                    throw new InvalidDataException($"Authority mismatch at tick {tick}, expected {pendingHash:X16}, local {actual?.Hash:X16}");
+                if (!seat.Ack(tick, actual.Hash)) throw new IOException(seat.Failure ?? "ACK failed");
+                checkedTick = tick;
+                pendingTick = -1;
+                if (tick == 0)
+                {
+                    File.WriteAllBytes(Path.Combine(_runDir, "probe-start.bin"), Checksum.Serialize(actual));
+                    Log.Info($"SEAT VERIFIED tick=0 hash={actual.Hash:X16}");
+                    ShowNotice("开局校验通过。指令由服务器确认后执行。", 3200);
+                }
+                if (testOrders && tick % 90 == 10 * ticket.Slot && tick < _lastTick - 60)
+                    Bot.ProbeOrder(this, (int)(tick / 90 % 3));
+            }
+            if (checkedTick == _lastTick)
+            {
+                if (seat.FinalAckSent) CompleteSeat();
+                return false;
+            }
+            if (!seat.TryReceive(out long frame, out ulong hash, out var orders)) return false;
+            if (frame != next || next != checkedTick + 1 || Lock.CanRun(next))
+                throw new InvalidDataException($"Unexpected seat frame {frame}");
+            pendingHash = hash;
+            pendingTick = frame;
+            Lock.Preload(new Dictionary<long, List<NetCommand>> { [frame] = orders }, frame);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            FailSeat(ex);
+            return false;
+        }
+    }
+
+    void CloseSeat()
+    {
+        ProbeSubmit = null;
+        seat?.Dispose();
+    }
+
+    void CompleteSeat()
+    {
+        ProbeRecording.Replayed(this);
+        _w.Flush();
+        if (seat.Outstanding > 0) Log.Warn($"SEAT unconfirmed orders={seat.Outstanding} at the time limit");
+        CloseSeat();
+        End("authority seat complete");
+        Log.Info($"SEAT COMPLETE slot={ticket.Slot} ticks={ticket.Ticks} elapsedMs={seatClock.ElapsedMilliseconds}");
+        Diag.Shutdown("authority seat complete");
+        File.WriteAllText(Path.Combine(_recDir, "verified.txt"), ticket.Ticks.ToString());
+        Environment.Exit(0);
+    }
+
+    void FailSeat(Exception ex)
+    {
+        CloseSeat();
+        Log.Error("SEAT stopped", ex);
+        Diag.Shutdown("seat failure");
+        Environment.Exit(3);
+    }
+}

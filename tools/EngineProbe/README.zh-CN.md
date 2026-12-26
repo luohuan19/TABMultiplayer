@@ -1,6 +1,6 @@
 # 云端引擎离线测速与本机联机实验
 
-本工具使用 GOG 1.1.4 和 `catchup.7` 验证无显示冷启动、模拟速度和回放一致性。实验结果和限制见仓库的[云端权威模拟设计](../../docs/authority-server.zh-CN.md)。普通构建不引用本目录。工具不提供房间服务，无法接受玩家加入。不要用实验文件覆盖玩家安装目录。
+本工具使用 GOG 1.1.4 和 `catchup.7` 验证无显示冷启动、模拟速度和回放一致性。实验结果和限制见仓库的[云端权威模拟设计](../../docs/authority-server.zh-CN.md)。普通构建不引用本目录。实验包另外提供限时房间与独立的 Windows 加入入口。不要用实验文件覆盖玩家安装目录。
 
 ## 从自己的 GOG 游戏目录 ZIP 准备运行副本
 
@@ -30,6 +30,63 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 验证机从 GOG 安装目录筛出 540 个文件，共 619.99 MiB。无显示启动仍会经过 GOG 的初始化代码。缺少 `Galaxy64.dll` 时，物理自检通过，随后在载入地图前退出。补回它并保留 `GalaxyCSharp.dll` 和 `GalaxyCSharpGlue.dll` 后，900 帧基准回放和全部分组校验通过。三份不同开局分别打开 27、29、30 个图像数据文件，因此保留通用和低画质贴图，不按单张地图将其裁剪到 27 个。
 
 这份副本面向无显示测试。常规 Windows 玩家仍需使用完整安装。工具不会检查每张地图是否能成功加载，遇到资源缺失时保留原 ZIP 和报错，按具体路径补齐测试副本。不要把游戏文件、存档或个人日志提交到仓库。
+
+## 从 Windows 加入临时权威房间
+
+此模式供受信任的小组在测试账户使用。每个客户端仍运行完整的 GOG 引擎。服务器分配操作顺序，执行每一帧并发布操作和校验值。客户端只执行收到的连续帧，本机绘制和网络收发分开。测试房间在指定帧数后关闭，**不会把进度保存为可继续游玩的存档**。不支持中途加入、掉线重连、个人读档修复、分基地、投票或全队暂停。原版启动器与中继入口不能加入此房间。
+
+### 创建房间
+
+使用相同诊断包中的服务端 DLL 与客户端 DLL。在独立的 64 位 Wine 前缀中准备好游戏配置、.NET Framework 4.8 和下文的测试副本。程序会检查前缀的文档目录是否独立，并为服务端创建临时副本。开局目录使用同一次共享基地开局的 `session.zxsav`、`session.zxcheck`、`header.txt`、`start.bin`、`grid.bin`。控制台里的目录、帧数和人数需按需设置。
+
+```bash
+export WINEPREFIX=/home/probe/prefix
+export TABMP_PROBE_BIN=/home/probe/bin
+wineserver -w
+cd "$TABMP_PROBE_BIN"
+python3 -B room.py /home/probe/gog-lq/game /home/probe/start /home/probe/results \
+    --players 1 --ticks 1800 --server-workers 3
+```
+
+- `--players` 为 1～6，单人可先验证路径。默认 2 人、600 帧。按每秒 30 帧计算，1,800 帧约一分钟。帧数可设为 240～100,000。`--smooth` 仍需手动开启。
+- 等待输出 `PORT` 和每个 `SEAT` 路径。服务器仅监听本机 IPv4 回环。自发票起约 300 秒内需要全部玩家载入并连接。满员后关闭监听，所有人通过第 0 帧校验才继续。坏票和重复票不占用剩余名额。
+- 通过自己的可信通道将每个 ZIP 单独交给对应玩家，**每人一份**。里面有存档、开局元数据和一次性票据。不要上传到公开仓库、群文件或问题报告。房间退出会清理本次输出目录内的席位包，另行复制的副本需自行保管和清理。
+
+### 从隔离容器取票和转发
+
+如果 Wine 与 SSH 服务在同一网络命名空间，直接使用房间端口，跳过此步。如果引擎在无网络、无挂载的测试容器中，在宿主机另开终端执行以下命令。示例变量替换为本次输出。桥接程序仅接受带 `tabmp.check=managed` 标签、使用 UID 1000、带 Python 3 的隔离测试容器。不会发布 Docker 端口。
+
+```bash
+umask 077
+container=完整容器ID
+port=本次PORT数字
+seat=/home/probe/results/room-本次目录/seats/seat-1.zip
+private=$(mktemp -d)
+docker cp "$container:$seat" "$private/seat-1.zip"
+echo "$private/seat-1.zip"
+python3 -B room_bridge.py "$container" "$port"
+```
+
+看到 `BRIDGE` 后即可转发。桥关闭监听后会继续服务已接入的玩家。结束后检查宿主机副本。不要给其他玩家分发服务器登录密钥或 Docker 权限。每人需要已经获准使用的转发通道。
+
+### 加入与验收
+
+1. 在独立 Windows 测试账户解压实验程序，保留同目录的 `JoinRoom.exe`、普通启动器 EXE、`TABMP.Multiplayer.dll`、`0Harmony.dll`、`Mono.Cecil.dll`。只接受可信房间提供的席位 ZIP。选择安装了 GOG 64 位 1.1.4 的游戏目录，席位包无需解压。
+2. 双击 `JoinRoom.exe`，选择游戏目录和席位包。可选择 800×600 小窗口。程序显示一条 PowerShell 隧道命令。将示例 SSH 别名 `mc` 换为自己的授权连接名，执行并保持终端打开。例如云端房间使用端口 41234，本机端口填 42001，应执行以下命令。
+
+```powershell
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:42001:127.0.0.1:41234 mc
+```
+
+3. 点击「加入测试」。等待开局校验通过后再下令。可提交 HUD 常规指令和右键操作，一次选择最多 128 个单位，未回显指令最多 16 条。取消生产队列、一键维修和市长选择暂不支持。到达帧数上限时尚未被服务器采纳的操作可能来不及执行。
+4. 结束后以服务器的 `COMPLETE`、每个席位的 `AUTH FINAL` 和客户端的 `SEAT COMPLETE` 交叉核对。客户端只证明本机校验和末帧确认已发出。服务器统计真正收到末帧确认的人数。中途失联或超出 180 帧未确认窗口的席位会停止接收，其余人可继续到结束。全员离开则服务端终止测试。
+5. 客户端在 `%LOCALAPPDATA%\TABMP\probe\` 下为每次运行建立独立目录。游戏读档槽重定向到这次的 `mod\saves-*`，游戏本身仍会使用当前 Windows 账户的文档目录读取设置。查看 `mod\logs`、`start\replay-*\hashes.bin` 和服务器 `world-0\replay-*\` 的对应文件。诊断目录含开局存档，完成核对后可以移除自己的测试副本。
+
+自动验收也可用命令行。省略 `--headless` 保留实际绘制。`--compact` 选择小窗口。`--headless --test-orders` 专门用于无人值守的指令测试，默认没有机器人。每个测试进程使用单独前缀和一张票。
+
+```powershell
+.\JoinRoom.exe --game-dir 'D:\GOG Games\They Are Billions' --seat '.\seat-1.zip' --port 42001 --compact
+```
 
 ## 在断网容器中验证双客户端追帧
 
@@ -208,7 +265,9 @@ python3 -B continuation.py /home/probe/game /home/probe/results/roundtrip-示例
 | 未设置 | 回放保持常规绘制。以 `--record --continue` 启动时使用下面的局部绘制对照 |
 | `clock` | 保留桌面平台初始化，载入后在游戏线程接管原有逻辑驱动 |
 | `headless` | 以空平台执行启动和读档，接管后沿用 Mod 的每秒 30 帧节拍 |
-| `headless-authority` | 限 `authority.py` 启动。通过容器回环连接验证多个独立引擎 |
+| `headless-authority` | 由 `authority.py` 或 `room.py` 启动。通过回环连接独立引擎 |
+| `desktop-authority` | 由 JoinRoom 启动，保留窗口并按已收到的帧推进 |
+| `headless-seat` | 由 JoinRoom 启动，使用空平台验证同一条客户端路径 |
 | `headless-benchmark` | 通过 `benchmark.py` 单独运行权威引擎，对照同一份服务器指令与逐帧结果 |
 | `headless-warm-projectile` | 离线回放加 `--warm-projectile`，在第 0 帧前初始化投射物模板。如果预热改变了 `NextId`，立即停止 |
 | `headless-record` | `run-headless.sh` 的 `--record` 分支使用固定机器人种子 451、`--record --continue` 和一个仅含存档对的新目录 |
@@ -217,7 +276,7 @@ python3 -B continuation.py /home/probe/game /home/probe/results/roundtrip-示例
 
 投射物预热默认关闭，只用来比较模板首次创建的时机。请将同一次录制复制两份，用普通回放和 `--warm-projectile` 分别验证。工具不会改写编号或补生成缺失的历史指令。没有指令文件时，只能对照无输入模拟和已有校验记录，无法确定历史偏差的原因。
 
-加载阶段仍会经过场景回调，空平台只接收并统计绘制请求，不创建图形设备。小地图加载必须收到有尺寸的位图，工具返回空白内存位图。模拟阶段由游戏主线程直接驱动 `Driver.OnFrame` 并等候异步逻辑结束。实验没有面向玩家的会话、房间管理或服务端存档轮换。不能从回放速度推断多人和后期性能。
+加载阶段仍会经过场景回调，空平台只接收并统计绘制请求，不创建图形设备。小地图加载必须收到有尺寸的位图，工具返回空白内存位图。模拟阶段由游戏主线程直接驱动 `Driver.OnFrame` 并等候异步逻辑结束。限时房间使用独立入口，尚无常驻大厅或服务端存档轮换。不能从回放速度推断多人和后期性能。
 
 **资源范围。** 实验使用低画质，游戏账户配置 `Documents/My Games/They Are Billions/Configuration.txt` 中的 `TextureQuality` 设为 `LQ`。测试地图在全部移走图像数据后未能通过小地图生成。保留实际使用的 27 个图像数据文件和其余索引、动画与关卡后，前 900 帧校验通过。此列表只适用于这份录制。复测其他地图时请使用自己的完整安装副本。
 
@@ -231,6 +290,8 @@ if ($LASTEXITCODE -ne 0) { throw '生成副本失败' }
 dotnet build (Join-Path $lab 'mod\TABMP.LS2.Launcher\TABMP.LS2.Launcher.csproj') -c Release
 if ($LASTEXITCODE -ne 0) { throw '测试副本构建失败' }
 $exe = Join-Path $lab 'mod\TABMP.LS2.Launcher\bin\Release\net48\They Are Billions Unofficial Multiplayer Mod.exe'
+dotnet build tools\EngineProbe\JoinRoom.csproj -c Release -o (Split-Path $exe)
+if ($LASTEXITCODE -ne 0) { throw '席位入口构建失败' }
 ```
 
 `prepare.py` 在 `dist` 中新建有独立名称的源码副本，只在副本的启动路径安装诊断代码。编译仍引用本机已有的引擎。云主机试验直接在隔离容器中用 Roslyn 编译相同的补丁和启动入口。不要把实验 DLL 覆盖到玩家目录。

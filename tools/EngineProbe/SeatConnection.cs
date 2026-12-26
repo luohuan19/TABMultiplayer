@@ -1,0 +1,190 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+using TABMP.Net;
+
+namespace TABMP.MP;
+
+internal sealed class SeatTicket
+{
+    internal readonly int Slot, Players, Port;
+    internal readonly long Ticks;
+    internal readonly Guid Token;
+
+    static int Number(string text, int min, int max)
+    {
+        if (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int value)
+            || value < min || value > max || text != value.ToString(CultureInfo.InvariantCulture))
+            throw new InvalidDataException("Invalid seat parameters");
+        return value;
+    }
+
+    SeatTicket(string[] lines)
+    {
+        if (lines.Length != 7 || lines[0] != "TABMP-SEAT-1" || lines[6] != ""
+            || !Guid.TryParseExact(lines[5], "D", out var token) || token == Guid.Empty)
+            throw new InvalidDataException("Invalid seat ticket");
+        Token = token;
+        Players = Number(lines[2], 1, AuthorityWire.MaxPlayers);
+        Slot = Number(lines[1], 1, Players);
+        Ticks = Number(lines[3], 240, 100000);
+        Port = Number(lines[4], 1, 65535);
+        string local = Environment.GetEnvironmentVariable("TABMP_SEAT_PORT");
+        if (!string.IsNullOrEmpty(local)) Port = Number(local, 1, 65535);
+    }
+
+    internal static SeatTicket Read(string directory)
+    {
+        using var reader = new BinaryReader(File.OpenRead(Path.Combine(directory, "seat.txt")));
+        byte[] bytes = reader.ReadBytes(129);
+        if (bytes.Length > 128) throw new InvalidDataException("Oversized seat ticket");
+        foreach (byte b in bytes)
+            if (b != 10 && (b < 33 || b > 126)) throw new InvalidDataException("Invalid seat ticket");
+        return new SeatTicket(Encoding.ASCII.GetString(bytes).Split('\n'));
+    }
+}
+
+// Only the game thread calls TryReceive, Ack and Submit. The socket reader
+// and writer never touch game state or hold a lock across a game callback.
+internal sealed class SeatConnection : IDisposable
+{
+    readonly SeatTicket ticket;
+    readonly TcpClient socket = new TcpClient(AddressFamily.InterNetwork);
+    readonly BlockingCollection<(long Tick, ulong Hash, List<NetCommand> Orders)> frames =
+        new BlockingCollection<(long, ulong, List<NetCommand>)>(AuthorityWire.Window);
+    readonly BlockingCollection<(long Tick, ulong Hash, uint Request, CmdKind Kind, byte[] Data)> outgoing =
+        new BlockingCollection<(long, ulong, uint, CmdKind, byte[])>(AuthorityWire.Window + AuthorityWire.PendingLimit);
+    long received = -1, verified = -1;
+    ulong expected;
+    uint request;
+    int outstanding, closed;
+    string failure;
+    volatile bool finalAckSent;
+
+    internal string Failure => Volatile.Read(ref failure);
+    internal int Buffered => frames.Count;
+    internal int Outstanding => outstanding;
+    internal bool FinalAckSent => finalAckSent;
+    bool Closed => Volatile.Read(ref closed) != 0;
+
+    internal SeatConnection(SeatTicket ticket, ulong seed, byte[] start)
+    {
+        this.ticket = ticket ?? throw new ArgumentNullException(nameof(ticket));
+        if (start == null || start.Length != 32) throw new InvalidDataException("Invalid starting world digest");
+        byte[] digest = (byte[])start.Clone();
+        Start(() => Read(seed, digest));
+    }
+
+    void Start(Action work)
+    {
+        new Thread(() =>
+        {
+            try { work(); }
+            catch (Exception e) { Close(e.Message); }
+        }) { IsBackground = true }.Start();
+    }
+
+    void Read(ulong seed, byte[] digest)
+    {
+        socket.Connect(IPAddress.Loopback, ticket.Port);
+        AuthorityWire.Configure(socket);
+        AuthorityWire.Join(socket, ticket.Token, seed, digest, ticket.Ticks);
+        var stream = socket.GetStream();
+        Start(() => Write(stream));
+        var reader = new BinaryReader(stream);
+        uint sequence = 0;
+        for (long tick = 0; tick < ticket.Ticks && !Closed; tick++)
+        {
+            if (tick <= 2) socket.ReceiveTimeout = tick == 0 ? 315000 : tick == 1 ? 30000 : 10000;
+            var orders = AuthorityWire.Receive(reader, tick, ticket.Players, ref sequence, out ulong hash);
+            if (tick == 0 && orders.Count != 0) throw new InvalidDataException("Orders before start verification");
+            if (!frames.TryAdd((tick, hash, orders))) throw new InvalidDataException("Seat frame queue full");
+        }
+    }
+
+    void Write(NetworkStream stream)
+    {
+        using var packet = new MemoryStream(1200);
+        using var writer = new BinaryWriter(packet);
+        foreach (var message in outgoing.GetConsumingEnumerable())
+        {
+            if (Closed) return;
+            packet.Position = 0;
+            if (message.Data == null) AuthorityWire.Ack(writer, message.Tick, message.Hash);
+            else AuthorityWire.Submit(writer, message.Request, message.Kind, message.Data);
+            stream.Write(packet.GetBuffer(), 0, (int)packet.Position);
+            if (message.Tick == ticket.Ticks - 1)
+            {
+                finalAckSent = true;
+                return;
+            }
+        }
+    }
+
+    internal bool TryReceive(out long tick, out ulong hash, out List<NetCommand> orders)
+    {
+        tick = -1;
+        hash = 0;
+        orders = null;
+        if (Closed || received != verified || !frames.TryTake(out var frame)) return false;
+        received = tick = frame.Tick;
+        expected = hash = frame.Hash;
+        orders = frame.Orders;
+        foreach (var order in orders)
+            if (order.Player == ticket.Slot && outstanding > 0) outstanding--;
+        return true;
+    }
+
+    internal bool Ack(long tick, ulong hash)
+    {
+        if (Closed) return false;
+        if (tick != verified + 1 || tick != received || hash != expected)
+        {
+            Close($"Invalid seat verification at tick {tick}");
+            return false;
+        }
+        try
+        {
+            if (!outgoing.TryAdd((tick, hash, 0, default, null)))
+            {
+                Close("Seat acknowledgement queue full");
+                return false;
+            }
+        }
+        catch (InvalidOperationException) when (Closed) { return false; }
+        verified = tick;
+        return true;
+    }
+
+    internal bool Submit(CmdKind kind, byte[] data)
+    {
+        // Keep ACK 0 ahead of every input in the same FIFO. Limit all
+        // unconfirmed requests, including those already sent over TCP.
+        if (Closed || verified < 0 || received == ticket.Ticks - 1
+            || outstanding >= AuthorityWire.PendingLimit || !AuthorityWire.ValidHud(kind, data)) return false;
+        try
+        {
+            if (!outgoing.TryAdd((-1, 0, request + 1, kind, (byte[])data.Clone()))) return false;
+        }
+        catch (InvalidOperationException) when (Closed) { return false; }
+        request++;
+        outstanding++;
+        return true;
+    }
+
+    void Close(string reason)
+    {
+        if (Interlocked.Exchange(ref closed, 1) != 0) return;
+        Volatile.Write(ref failure, reason);
+        outgoing.CompleteAdding();
+        socket.Close();
+    }
+
+    public void Dispose() => Close(null);
+}

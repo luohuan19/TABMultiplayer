@@ -52,14 +52,15 @@ internal sealed class NullPlatform : DXPlatform, IDXRenderer, IDXNativeCursorMan
             show.Invoke(game, null);
             Log.Info("HEADLESS game shown");
             int frames = 0;
-            while (sw.Elapsed.TotalSeconds < 150)
+            long timeout = ReplayClock.TestSeat ? 660 + Config.Current.MaxTicks / 10 : 150;
+            while (sw.Elapsed.TotalSeconds < timeout)
             {
                 update();
                 if (++frames % 500 == 0)
                     Log.Info($"HEADLESS startup cycles={frames} images={loadRequests} objects={drawRequests}");
                 Thread.Sleep(10);
             }
-            throw new TimeoutException("No simulation after 150s");
+            throw new TimeoutException($"Simulation did not finish within {timeout}s");
         }
         catch(Exception ex)
         {

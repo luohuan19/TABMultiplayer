@@ -9,7 +9,7 @@ using TABMP.Net;
 using static TABMP.MP.AuthorityWire;
 
 // No game or Wine needed. Use the actual experiment's codec and socket threads.
-static class Program
+static partial class Program
 {
     static void Require(bool condition)
     {
@@ -147,6 +147,7 @@ static class Program
     {
         Pacing();
         EntityTests.Run();
+        DesktopSeats();
         var cmd = new NetCommand { Player = 1, Kind = 2, IssueTime = 1, Seq = 1, Data = new byte[69] };
         var orders = new List<NetCommand> { cmd };
         var frame = Complete(0, 42, orders);
@@ -201,6 +202,6 @@ static class Program
         });
 
         SixSeats();
-        Console.WriteLine("PASS  pacing, entity checks, authority protocol, malformed input, duplicate and six-seat backlog checks");
+        Console.WriteLine("PASS  pacing, entity checks, authority protocol, desktop seats, malformed input, duplicate and six-seat backlog checks");
     }
 }

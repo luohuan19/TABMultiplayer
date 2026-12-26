@@ -27,7 +27,7 @@ def prepare(root):
     (lab / 'TABMP' / 'Boot.cs').write_text(prefix + anchor + body, encoding='utf-8')
     for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe',
                  'AuthorityWire', 'AuthorityBenchmark', 'EntityChecks', 'OrderTrace', 'Extension',
-                 'AuthorityPacing'):
+                 'AuthorityPacing', 'DesktopSeat', 'SeatConnection'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -61,7 +61,61 @@ def prepare(root):
 
     # Supply commands to the benchmark one tick at a time via AuthorityStep.
     preload = 'Lock.Preload(_refCmds.Where('
-    patch_once(session, preload, 'if (!ReplayClock.Benchmark) ' + preload)
+    patch_once(session, preload,
+               'if (ReplayClock.Seat) Lock.Preload(new Dictionary<long, List<NetCommand>>(), -1L);\n'
+               '\t\telse if (!ReplayClock.Benchmark) ' + preload)
+
+    # A seat loads a replay's initial world but has no precommitted frames.
+    # Never fall through to the replay's success path on disconnect or quit.
+    def before(file, anchor, code, tabs=3):
+        patch_once(file, anchor, code + '\n' + '\t' * tabs + anchor)
+
+    # A room ZIP is an external input even though it uses the replay loader.
+    save_filter = lab / 'TABMP.Net/SaveFilter.cs'
+    patch_once(save_filter, 'public static volatile bool Enforce;',
+               'internal static bool Installed;\n\tpublic static volatile bool Enforce;')
+    before(save_filter, 'Log.Info("Save filter: installed', 'Installed = true;', 2)
+    patch_once(session, 'SaveFilter.Enforce = IsClient && Cfg.SaveFilter;',
+               'SaveFilter.Enforce = ReplayClock.Seat || (IsClient && Cfg.SaveFilter);')
+    before(session, 'Log.Error("Loading failed", ex.InnerException ?? ex);',
+           'if (ReplayClock.Seat) FailSeat(ex.InnerException ?? ex);')
+    before(session, 'SetStatus("Loading the start state failed',
+           'if (ReplayClock.Seat) FailSeat(new TimeoutException("Seat load timed out"));')
+    before(session, 'Log.Error("Applying the recorded start state failed", ex);',
+           'if (ReplayClock.Seat) FailSeat(ex);')
+    patch_once(session, 'if (_replay != null && (missing != 0 || extra != 0))',
+               'if ((_replay != null || ReplayClock.Seat) && (missing != 0 || extra != 0))')
+    before(session, 'Log.Info("World grid vs the recording: " + text4);',
+           'if (ReplayClock.Seat && (text4.Contains("missing or") || text4.Contains("not fixed") || '
+           'text4.Contains("no terrain resource map") || !text4.Contains(": grid "))) '
+           'throw new InvalidDataException("Incompatible seat grid: " + text4);')
+    before(session, 'CopyStartFile(Path.Combine(_recDir, "session.zxsav"),',
+           'if (ReplayClock.Seat) CheckSeatSaveDirectory(path);', 4)
+    patch_once(session, 'File.Copy(src, dst, overwrite: true);',
+               'File.Copy(src, dst, overwrite: !ReplayClock.Seat);')
+    before(session, 'Log.Error("Reading the recording failed", ex);',
+           'if (ReplayClock.Seat) FailSeat(ex);')
+    before(session, 'long num = Math.Min(_lastTick, _stopAt);',
+           'if (ReplayClock.Seat) return;')
+    before(session, 'ShowNotice($"TABMP REPLAY of ',
+           'if (ReplayClock.Seat) return;', 2)
+    before(session, 'if (s == null || !s.Coop || s.Replaying || Replay.Active || SimContext.InSim)',
+           'if (ReplayClock.Seat && !Replay.Active && !SimContext.InSim) return s?.AcceptSeatOrders != true;')
+    patch_once(session, 'if (State == SessionState.Running && Replaying)',
+               'if (State == SessionState.Running && Replaying && !ReplayClock.Seat)')
+    patch_once(session, 'private void End(string why)\n\t{',
+               'private void End(string why)\n\t{\n\t\tif (ReplayClock.Seat) CloseSeat();')
+    before(lab / 'TABMP/Overlay.cs', 'StringBuilder stringBuilder = new StringBuilder();',
+           'if (ReplayClock.Seat) return instance.SeatStatus;', 2)
+    # Reject cancel actions unsupported by this protocol and fail closed if
+    # capture fails. Neither case may mutate a single replica on its own.
+    queue = lab / 'TABMP.MP/Queue.cs'
+    for args in ('CancelCurrentPrefix(object __instance)', 'CancelQueuedPrefix(object __instance, int __0)'):
+        head = 'private static bool ' + args + '\n\t{'
+        patch_once(queue, head, head + '\n\t\tif (Session.BlockSeatCancel()) return false;')
+    for action in ('HudExecute', 'HudRightClick', 'RepairAll'):
+        error = f'Log.Error("{action} capture failed", e);\n\t\t\treturn '
+        patch_once(lab / 'TABMP/Patches.cs', error + 'true;', error + '!ReplayClock.Seat;')
     # The normal profiler switches to serial entity updates every tenth tick.
     # Retain phase timing but keep the original path on every benchmark tick.
     patch_once(lab / 'TABMP.Sim/Profiler.cs', 'Sample = On && n % 10 == 5;',
@@ -84,6 +138,10 @@ def prepare(root):
     # draws and immediately waits for each tick, so avoid a thread handoff.
     # Leave normal replay unchanged as an independent check of the journal.
     driver = lab / 'TABMP.Sim' / 'Driver.cs'
+    before(driver, 'if (@lock is CatchUpReplay) num = 4;',
+           'if (ReplayClock.Seat) num = instance.SeatBudget;')
+    patch_once(driver, 'DeferredRanFor = i;',
+               'DeferredRanFor = i;\n\t\tif (ReplayClock.Seat && !s.SeatBoundary(i)) return false;')
     # Reuse the driver's actual physics threshold, including the tolerance.
     # Looking ahead must not consume a step or advance the game clock.
     condition = 'tickTime - DXPhysicWorld.LastGameTimeUpdatePhysics >= 83.33323333333333'
@@ -97,7 +155,7 @@ def prepare(root):
     replay = lab / 'TABMP.MP' / 'Replay.cs'
     builds = lab / 'TABMP.MP' / 'Builds.cs'
     patch_once(driver, 'Replay.Execute(item, s.Me);',
-               'OrderTrace.Begin(i, item);\n\t\t\t\t\tusing (OrderTrace.Measure(OrderTrace.Part.Dispatch)) Replay.Execute(item, s.Me);')
+               'OrderTrace.Begin(i, item);\n\t\t\t\t\tusing (OrderTrace.Measure(OrderTrace.Part.Dispatch)) Replay.Execute(item, s.DispatchPlayer);')
     patch_once(driver, '\n\t\t\tDeferred.RunDue(i);\n',
                '\n\t\t\tusing (OrderTrace.Measure(OrderTrace.Part.Deferred)) Deferred.RunDue(i);\n\t\t\tOrderTrace.End();\n')
     for part, call in (

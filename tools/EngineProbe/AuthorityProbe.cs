@@ -19,12 +19,14 @@ namespace TABMP.MP;
 public sealed partial class Session
 {
     Action<CmdKind, byte[]> ProbeSubmit;
+    static readonly bool PlayerRoom = Environment.GetEnvironmentVariable("TABMP_AUTHORITY_ROOM") == "1";
 
     internal void RunAuthorityProbe(DXGame game, long limit)
     {
         int slot = int.Parse(Environment.GetEnvironmentVariable("TABMP_PROBE_SLOT"));
         int players = int.Parse(Environment.GetEnvironmentVariable("TABMP_PROBE_PLAYERS"));
-        if (players < 2 || players > AuthorityWire.MaxPlayers || slot < 0 || slot > players ||
+        if (players < (PlayerRoom ? 1 : 2) || players > AuthorityWire.MaxPlayers || slot < 0 || slot > players ||
+            (PlayerRoom && slot != 0) ||
             !Replaying || Coop || _refHashes.Count != 0 || _refCmds.Count != 0 ||
             Lock.NextTick != 0 || _lastTick != limit - 1 || EndGame.Active)
             throw new InvalidOperationException("Expected an empty, tick-zero authority run");
@@ -55,6 +57,9 @@ public sealed partial class Session
         using var hash = SHA256.Create();
         using var data = new MemoryStream();
         using var w = new BinaryWriter(data);
+        // Seat bundles are usable only with the same diagnostic Mod binary.
+        w.Write(typeof(Session).Module.ModuleVersionId.ToByteArray());
+        w.Write(typeof(DXGame).Module.ModuleVersionId.ToByteArray());
         foreach (var name in new[] { "header.txt", "session.zxsav", "session.zxcheck", "start.bin", "grid.bin" })
         {
             using var input = File.OpenRead(Path.Combine(_recDir, name));
@@ -116,23 +121,37 @@ public sealed partial class Session
                 File.WriteAllLines(ticket + ".tmp", new[] { port.ToString(), tickets[i].ToString() });
                 File.Move(ticket + ".tmp", ticket);
             }
-            for (int i = 0; i < peers.Length; i++)
+            var clock = Stopwatch.StartNew();
+            int deadline = PlayerRoom ? 300000 : AuthorityWire.LobbyMs;
+            int joined = 0;
+            while (joined < peers.Length)
             {
-                WaitFor(listener.Pending, AuthorityWire.LobbyMs);
+                if (clock.ElapsedMilliseconds >= deadline) throw new TimeoutException("Room expired");
+                WaitFor(listener.Pending, deadline - (int)clock.ElapsedMilliseconds);
                 var socket = listener.AcceptTcpClient();
+                int index;
                 try
                 {
                     AuthorityWire.Configure(socket);
-                    int index = AuthorityWire.Identify(socket, tickets, SimContext.SessionSeed, initial, limit);
+                    // The complete greeting is fixed-size. A partial greeting
+                    // cannot indefinitely occupy a slot by trickling bytes.
+                    WaitFor(() => socket.Available >= 4 + 16 + 8 + 32 + 8 ||
+                        (socket.Available == 0 && socket.Client.Poll(0, SelectMode.SelectRead)),
+                        Math.Min(4000, deadline - (int)clock.ElapsedMilliseconds));
+                    index = AuthorityWire.Identify(socket, tickets, SimContext.SessionSeed, initial, limit);
                     if (peers[index] != null) throw new InvalidDataException("Seat already occupied");
-                    peers[index] = new AuthorityWire.Peer(socket, (byte)(index + 1), limit);
-                    File.Delete(TicketPath(room, index + 1));
                 }
-                catch
+                catch (Exception e) when (e is IOException || e is SocketException ||
+                                          e is InvalidDataException || e is TimeoutException)
                 {
                     socket.Close();
-                    throw;
+                    Log.Warn("AUTH REJECT " + e.GetType().Name);
+                    continue;
                 }
+                peers[index] = new AuthorityWire.Peer(socket, (byte)(index + 1), limit);
+                joined++;
+                File.Delete(TicketPath(room, index + 1));
+                Log.Info($"AUTH ADMITTED slot={index + 1} joined={joined}/{peers.Length}");
             }
         }
         finally { listener.Stop(); }
@@ -167,6 +186,8 @@ public sealed partial class Session
             var pacing = AuthorityBenchmark.Smooth ? new AuthorityPacing() : null;
             for (long tick = 0; tick < limit; tick++)
             {
+                if (PlayerRoom && peers.All(p => p.Failure != null))
+                    throw new IOException("All room participants disconnected");
                 bool physics = pacing != null && Driver.AuthorityPhysicsDue(tick);
                 PaceAuthority(clock, ref due, pacing, tick, physics);
                 long begin = clock.ElapsedTicks;
@@ -209,8 +230,10 @@ public sealed partial class Session
             {
                 var peer = peers[i];
                 Log.Info($"AUTH FINAL slot={i + 1} ack={peer.VerifiedTick} duplicates={peer.Duplicates} failure={peer.Failure ?? "none"}");
-                if (peer.Failure != null) throw new IOException(peer.Failure);
+                if (!PlayerRoom && peer.Failure != null) throw new IOException(peer.Failure);
             }
+            if (PlayerRoom && !peers.Any(p => p.VerifiedTick == limit - 1))
+                throw new IOException("No participant verified the final tick");
         }
         finally
         {
@@ -250,9 +273,10 @@ public sealed partial class Session
                 if (tick == 0)
                 {
                     if (orders.Count != 0) throw new InvalidDataException("Orders before start verification");
-                    socket.ReceiveTimeout = 10000;
+                    socket.ReceiveTimeout = 30000;
                     clock.Start();
                 }
+                if (tick == 1) socket.ReceiveTimeout = 10000;
                 ulong actual = AuthorityStep(game, tick, orders);
                 if (actual != expected)
                     throw new InvalidDataException($"Authority mismatch at {tick}: {actual:X16} vs {expected:X16}");
