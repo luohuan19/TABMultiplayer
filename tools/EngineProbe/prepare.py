@@ -3,6 +3,7 @@
 import shutil
 import tempfile
 from pathlib import Path
+import prepare_interpolation
 
 
 def prepare(root):
@@ -27,7 +28,8 @@ def prepare(root):
     (lab / 'TABMP' / 'Boot.cs').write_text(prefix + anchor + body, encoding='utf-8')
     for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe',
                  'AuthorityWire', 'AuthorityBenchmark', 'EntityChecks', 'OrderTrace', 'Extension',
-                 'AuthorityPacing', 'SeatPacing', 'SeatFrameStats', 'DesktopSeat', 'SeatConnection', 'RoomProbe'):
+                 'AuthorityPacing', 'SeatPacing', 'SeatFrameStats', 'SeatFrameLimiter',
+                 'DesktopSeat', 'SeatConnection', 'RoomProbe'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -151,6 +153,11 @@ def prepare(root):
                '(!ReplayClock.SmoothSeat || Driver.TicksRun == 0))')
     patch_once(smooth, 'Math.Min(MaxOffset,',
                'Math.Min(ReplayClock.SmoothSeat ? Driver.TickMs : MaxOffset,')
+    prepare_interpolation.apply(lab)
+    for method, phase in [('Begin_Prefix', 'Capture'), ('End', 'Restore')]:
+        entry = f'public static void {method}()\n\t{{'
+        patch_once(smooth, entry, entry +
+                   f'\n\t\tusing var measure = SeatFrameStats.TimeView(SeatFrameStats.Part.{phase});')
     # Leave normal replay unchanged as an independent check of the journal.
     driver = lab / 'TABMP.Sim' / 'Driver.cs'
     before(driver, 'if (@lock is CatchUpReplay) num = 4;',

@@ -21,6 +21,7 @@ internal static class JoinRoom
     const string Launcher = "They Are Billions Unofficial Multiplayer Mod.exe";
     const string Mod = "TABMP.Multiplayer.dll";
     const int MiB = 1024 * 1024;
+    static readonly int[] FpsOptions = { 0, 60, 90, 120 };
     static readonly string[] Files = { "header.txt", "session.zxsav", "session.zxcheck", "start.bin", "grid.bin" };
     static readonly string Source = AppDomain.CurrentDomain.BaseDirectory;
 
@@ -38,11 +39,13 @@ internal static class JoinRoom
         public Seat Preview;
         public bool Tunnel => Ssh != null && IPAddress.IsLoopback(Address);
         public int Slot = 1;
+        public int? Fps;
         public bool Headless, TestOrders, Compact, Classic;
 
         public void Validate()
         {
             if (Headless && Classic) throw new ArgumentException("--classic 仅适用于桌面模式，不能与 --headless 同时使用。");
+            if (Headless && Fps.HasValue) throw new ArgumentException("--fps 仅适用于桌面模式，不能与 --headless 同时使用。");
             if (Ssh != null)
             {
                 RoomTunnel.Alias(Ssh);
@@ -54,6 +57,13 @@ internal static class JoinRoom
     }
 
     static string Number(int n) { return n.ToString(CultureInfo.InvariantCulture); }
+
+    static int FrameLimit(string text)
+    {
+        foreach (int value in FpsOptions)
+            if (text == Number(value)) return value;
+        throw new ArgumentException("--fps 只能设置为 0（不限）、60、90 或 120。");
+    }
 
     static int Integer(string text, int min, int max, string label)
     {
@@ -240,6 +250,7 @@ internal static class JoinRoom
             info.EnvironmentVariables["TABMP_ENGINE_PROBE"] = request.Headless ? "headless-seat" : "desktop-authority";
             info.EnvironmentVariables["TABMP_SEAT_ADDRESS"] = request.Address.ToString();
             info.EnvironmentVariables["TABMP_SEAT_PORT"] = Number(port);
+            if (!request.Headless) info.EnvironmentVariables["TABMP_SEAT_FPS"] = Number(request.Fps ?? 0);
             if (request.Classic) info.EnvironmentVariables["TABMP_SEAT_CLASSIC"] = "1";
             if (request.TestOrders) info.EnvironmentVariables["TABMP_SEAT_ORDERS"] = "1";
             using (var child = Process.Start(info))
@@ -323,7 +334,8 @@ internal static class JoinRoom
         try
         {
             const string usage = "JoinRoom.exe --game-dir <GOG> (--seat <ZIP> [--ssh <alias> | --netbird <IP>] | " +
-                                 "--ssh <alias> [--slot <1..6>] [--netbird <IP>]) [--port <1..65535>] [--compact] [--classic | --headless [--test-orders]]";
+                                 "--ssh <alias> [--slot <1..6>] [--netbird <IP>]) [--port <1..65535>] [--compact] " +
+                                 "[[--classic] [--fps <0|60|90|120>] | --headless [--test-orders]]";
             var options = new Dictionary<string, string>();
             for (int i = 0; i < args.Length; i++)
             {
@@ -331,7 +343,7 @@ internal static class JoinRoom
                 if (options.ContainsKey(key)) throw new ArgumentException(usage);
                 if (key == "--headless" || key == "--test-orders" || key == "--compact" || key == "--classic") options.Add(key, "");
                 else if ((key == "--game-dir" || key == "--seat" || key == "--port" || key == "--ssh" ||
-                          key == "--netbird" || key == "--slot") && ++i < args.Length && args[i].Length > 0)
+                          key == "--netbird" || key == "--slot" || key == "--fps") && ++i < args.Length && args[i].Length > 0)
                     options.Add(key, args[i]);
                 else throw new ArgumentException(usage);
             }
@@ -346,6 +358,7 @@ internal static class JoinRoom
                 Ssh = ssh ? RoomTunnel.Alias(options["--ssh"]) : null,
                 Address = direct ? NetBird(options["--netbird"]) : IPAddress.Loopback,
                 Slot = options.ContainsKey("--slot") ? Integer(options["--slot"], 1, 6, "席位号") : 1,
+                Fps = options.ContainsKey("--fps") ? FrameLimit(options["--fps"]) : (int?)null,
                 Port = options.ContainsKey("--port") ? options["--port"] : "",
                 Headless = options.ContainsKey("--headless"), TestOrders = options.ContainsKey("--test-orders"),
                 Compact = options.ContainsKey("--compact"), Classic = options.ContainsKey("--classic")
@@ -365,6 +378,7 @@ internal static class JoinRoom
         readonly TextBox alias = new TextBox { Text = "mc", MaxLength = 63 };
         readonly TextBox port = new TextBox { MaxLength = 5 }, address = new TextBox { MaxLength = 15 };
         readonly ComboBox route = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        readonly ComboBox fps = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
         readonly NumericUpDown slot = new NumericUpDown { Minimum = 1, Maximum = 6, Value = 1, Width = 56 };
         readonly FlowLayoutPanel seats = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
         readonly Button clear = new Button { AutoSize = true, Text = "清除已选 ZIP" };
@@ -392,7 +406,7 @@ internal static class JoinRoom
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
             AutoScroll = true;
-            ClientSize = new Size(696, 555);
+            ClientSize = new Size(696, 590);
             MinimumSize = new Size(535, 390);
             Padding = new Padding(16);
             Controls.Add(fields);
@@ -413,6 +427,10 @@ internal static class JoinRoom
             Wide(seats);
             Wide(hint);
             Wide(command);
+            foreach (int value in FpsOptions)
+                fps.Items.Add(value == 0 ? "不限（默认）" : Number(value) + " FPS");
+            fps.SelectedIndex = 0;
+            Row("画面帧率上限", fps);
             Wide(compact);
             Wide(classic);
             Wide(seatInfo);
@@ -490,6 +508,7 @@ internal static class JoinRoom
                 Ssh = Automatic || (!Manual && zip.Text.Length == 0) ? RoomTunnel.Alias(alias.Text.Trim()) : null,
                 Address = Automatic || Manual ? IPAddress.Loopback : NetBird(address.Text.Trim()),
                 Port = Automatic ? "" : port.Text.Trim(), Slot = (int)slot.Value,
+                Fps = FpsOptions[fps.SelectedIndex],
                 Compact = compact.Checked, Classic = classic.Checked
             };
         }

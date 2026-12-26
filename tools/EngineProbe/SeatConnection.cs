@@ -64,7 +64,44 @@ internal sealed class SeatTicket
 // and writer never touch game state or hold a lock across a game callback.
 internal sealed class SeatConnection : IDisposable
 {
+    // Only the socket writer and reader timestamp probes. Never include the
+    // wait for a render, a game-thread callback or the next server tick.
+    internal sealed class RoundTrip
+    {
+        sealed class Sample
+        {
+            internal readonly long Received;
+            internal readonly double Ms;
+            internal Sample(long sent, long received)
+            {
+                Received = received;
+                Ms = (received - sent) * 1000.0 / Stopwatch.Frequency;
+            }
+        }
+
+        readonly BlockingCollection<(long Tick, long Sent)> pending =
+            new BlockingCollection<(long, long)>(AuthorityWire.EchoWindow);
+        Sample latest;
+
+        // When a probe backlog reaches its bound, still send a normal ACK.
+        internal bool Begin(long tick, long sent) => pending.TryAdd((tick, sent));
+
+        internal void Echo(long tick, long received)
+        {
+            if (!pending.TryTake(out var probe) || probe.Tick != tick)
+                throw new InvalidDataException("Unexpected room echo");
+            Volatile.Write(ref latest, new Sample(probe.Sent, received));
+        }
+
+        internal double At(long now)
+        {
+            var sample = Volatile.Read(ref latest);
+            return sample == null || now - sample.Received > 5L * Stopwatch.Frequency ? -1 : sample.Ms;
+        }
+    }
+
     readonly SeatTicket ticket;
+    readonly RoundTrip rtt = new RoundTrip();
     readonly TcpClient socket = new TcpClient(AddressFamily.InterNetwork);
     readonly BlockingCollection<(long Tick, ulong Hash, List<NetCommand> Orders)> frames =
         new BlockingCollection<(long, ulong, List<NetCommand>)>(AuthorityWire.Window);
@@ -82,6 +119,7 @@ internal sealed class SeatConnection : IDisposable
     internal int Buffered => frames.Count;
     internal int Outstanding => outstanding;
     internal bool FinalAckSent => finalAckSent;
+    internal double RttMs => rtt.At(Stopwatch.GetTimestamp());
     internal double TakeReceiveGap() =>
         Interlocked.Exchange(ref maxReceiveGap, 0) * 1000.0 / Stopwatch.Frequency;
     bool Closed => Volatile.Read(ref closed) != 0;
@@ -111,12 +149,13 @@ internal sealed class SeatConnection : IDisposable
         var stream = socket.GetStream();
         Start(() => Write(stream));
         var reader = new BinaryReader(stream);
+        Action<long> echo = tick => rtt.Echo(tick, Stopwatch.GetTimestamp());
         uint sequence = 0;
         long last = 0;
         for (long tick = 0; tick < ticket.Ticks && !Closed; tick++)
         {
             if (tick <= 2) socket.ReceiveTimeout = tick == 0 ? 615000 : tick == 1 ? 30000 : 10000;
-            var orders = AuthorityWire.Receive(reader, tick, ticket.Players, ref sequence, out ulong hash);
+            var orders = AuthorityWire.Receive(reader, tick, ticket.Players, ref sequence, out ulong hash, echo);
             // Measure completed reads, including any local reader scheduling
             // delay. Exclude both handshake barriers from the live stream.
             long now = Stopwatch.GetTimestamp();
@@ -136,7 +175,12 @@ internal sealed class SeatConnection : IDisposable
         {
             if (Closed) return;
             packet.Position = 0;
-            if (message.Data == null) AuthorityWire.Ack(writer, message.Tick, message.Hash);
+            if (message.Data == null)
+            {
+                bool echo = AuthorityWire.EchoDue(message.Tick, ticket.Ticks) &&
+                            rtt.Begin(message.Tick, Stopwatch.GetTimestamp());
+                AuthorityWire.Ack(writer, message.Tick, message.Hash, echo);
+            }
             else AuthorityWire.Submit(writer, message.Request, message.Kind, message.Data);
             stream.Write(packet.GetBuffer(), 0, (int)packet.Position);
             if (message.Tick == ticket.Ticks - 1)

@@ -15,6 +15,8 @@ namespace TABMP.MP;
 public sealed partial class Session
 {
     static string seatSaves;
+    static int fpsLimit;
+    SeatFrameLimiter limiter;
     SeatConnection seat;
     SeatTicket ticket;
     readonly Stopwatch seatClock = new Stopwatch();
@@ -35,6 +37,15 @@ public sealed partial class Session
         UiText.Chinese = true;
         cfg.Smooth = ReplayClock.SmoothSeat;
         if (cfg.Smooth) cfg.EvenPhysics = true;
+        if (!ReplayClock.TestSeat)
+        {
+            fpsLimit = (Environment.GetEnvironmentVariable("TABMP_SEAT_FPS") ?? "0") switch
+            {
+                "0" => 0, "60" => 60, "90" => 90, "120" => 120,
+                _ => throw new InvalidDataException("Invalid desktop frame limit")
+            };
+            SceneDrawProbe.InstallDesktop(h);
+        }
         // TABMP_Rec is a fixed name inside the game's save pair. Redirect
         // the actual game loader too, not just the Mod's File.Copy calls.
         seatSaves = Directory.CreateDirectory(Path.Combine(cfg.ModDir, "saves-" +
@@ -42,7 +53,7 @@ public sealed partial class Session
         h.Patch(G.M("Class39::smethod_13"),
             prefix: new HarmonyMethod(typeof(Session), nameof(SeatSaveDirectory)));
         CheckSeatSaveDirectory(SaveDir());
-        Log.Info($"SEAT installed headless={ReplayClock.TestSeat} smooth={cfg.Smooth} saves={seatSaves}");
+        Log.Info($"SEAT installed headless={ReplayClock.TestSeat} smooth={cfg.Smooth} fpsLimit={fpsLimit} saves={seatSaves}");
     }
 
     static bool SeatSaveDirectory(ref string __result)
@@ -65,6 +76,11 @@ public sealed partial class Session
     // Lockstep itself remains a solo replay with its original internal slot.
     internal int DispatchPlayer => ticket?.Slot ?? Me;
     internal double SeatVisualStart(double nowMs) => displayClock.VisualStart(nowMs);
+
+    internal void PaceSeat()
+    {
+        if (limiter != null && sampleAt >= 0) SeatStats.Limited(limiter.Wait());
+    }
 
     // Called exactly once per outer frame, including when no tick can run.
     internal int SeatFrameBudget()
@@ -92,14 +108,18 @@ public sealed partial class Session
             double seconds = (now - sampleAt) / 1000.0;
             double fps = (render - sampleRender) / seconds;
             double tps = (checkedTick - sampleTick) / seconds;
+            double rtt = seat.RttMs;
+            string latency = rtt < 0 ? "测量中" : $"{rtt:F0} ms";
+            string cap = fpsLimit == 0 ? "" : $"  ·  上限 {fpsLimit} FPS";
             // Changing even one digit makes the overlay create a text image.
             // Refresh the counter and FPS together, not every overlay poll.
-            displayStatus = $"TABMP 云端测试 · 席位 {ticket.Slot}/{ticket.Players} · 已校验 {checkedTick + 1}/{ticket.Ticks} 帧" +
-                $"  ·  画面 {fps:F0} FPS  ·  模拟 {tps:F1} 帧/秒";
+            displayStatus = $"TABMP 云端测试 · 席位 {ticket.Slot}/{ticket.Players} · 已校验 {checkedTick + 1}/{ticket.Ticks} 帧{cap}\n" +
+                $"画面 {fps:F0} FPS  ·  模拟 {tps:F1} 帧/秒  ·  主机延迟 {latency}";
             var peak = SeatStats.Peak;
             Log.Info($"SEAT DISPLAY fps={fps:F1} tps={tps:F1} smoothFrames={Smooth.Frames - sampleSmooth} " +
                 $"maxQueue={sampleQueue} maxFrameMs={peak.Gap:F1} over50ms={SeatStats.Over50} " +
-                $"maxReceiveGapMs={seat.TakeReceiveGap():F1}" + (peak.Gap > 50 ? " " + peak.Detail() : ""));
+                $"maxReceiveGapMs={seat.TakeReceiveGap():F1} rttMs={rtt:F1} fpsLimit={fpsLimit} " +
+                SeatStats.ViewAverages() + (peak.Gap > 50 ? " " + peak.Detail() : ""));
         }
         else seat.TakeReceiveGap();
         sampleAt = now;
@@ -128,6 +148,7 @@ public sealed partial class Session
             throw new InvalidDataException("Expected a fresh, locked seat at tick zero");
         testOrders = ReplayClock.TestSeat && Environment.GetEnvironmentVariable("TABMP_SEAT_ORDERS") == "1";
         ReplayClock.PrepareDesktop();
+        if (fpsLimit != 0) limiter = new SeatFrameLimiter(fpsLimit);
         var loaded = Checksum.Take(-1);
         File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
         seat = new SeatConnection(ticket, SimContext.SessionSeed, StartingWorld(loaded));
@@ -206,6 +227,9 @@ public sealed partial class Session
     void CloseSeat()
     {
         ProbeSubmit = null;
+        limiter?.Dispose();
+        limiter = null;
+        SeatStats.Stop();
         if (seat == null) return;
         seat.Dispose();
         seat = null;

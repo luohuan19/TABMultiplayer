@@ -88,6 +88,7 @@ internal static class ReplayClock
             throw new InvalidOperationException("Desktop preparation requires an idle world at tick zero");
         IsUnit = EntityChecks.TypeTest<DXEntity>(Hud.ZXEntityType);
         OrderWarmup.Prepare(true);
+        SeatInterpolation.Prepare();
     }
 
     static bool BeforeRender()

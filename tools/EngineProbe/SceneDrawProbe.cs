@@ -11,7 +11,8 @@ using TABMP.MP;
 namespace TABMP;
 
 // Private test only. The original assembly and wrapper are left intact.
-// Only the solo paced recorder is eligible. Leave the menus and paused scene visible.
+// Only the solo paced recorder can skip drawing. Desktop seats time the
+// original call, including menus and transitions, without changing its result.
 internal static class SceneDrawProbe
 {
     static long skipped;
@@ -24,11 +25,36 @@ internal static class SceneDrawProbe
     {
         if (cfg.Mode != Mode.Record || string.IsNullOrEmpty(cfg.Continue) ||
             Environment.GetEnvironmentVariable("TABMP_ENGINE_PROBE") == "headless-record") return;
+        InstallDraw(new Harmony("tabmp.diagnostics.draw"));
+    }
+
+    internal static void InstallDesktop(Harmony h)
+    {
+        InstallDraw(h);
+        // OnRender starts outside the scene lock and before input processing.
+        h.Patch(AccessTools.Method(typeof(DXGame), "OnRender", Type.EmptyTypes),
+            prefix: new HarmonyMethod(typeof(SceneDrawProbe), nameof(Pace)));
+        h.Patch(TABMP.Game.Engine.WaitForGameLogic,
+            prefix: new HarmonyMethod(typeof(SceneDrawProbe), nameof(BeforeWait)),
+            postfix: new HarmonyMethod(typeof(SceneDrawProbe), nameof(AfterWait)));
+    }
+
+    static void Pace()
+    {
+        if (Session.LockstepRunning) Session.Instance?.PaceSeat();
+    }
+
+    static void BeforeWait(out SeatFrameStats.Timer __state) =>
+        __state = SeatFrameStats.TimeView(SeatFrameStats.Part.LogicWait);
+
+    static void AfterWait(SeatFrameStats.Timer __state) => __state.Dispose();
+
+    static void InstallDraw(Harmony h)
+    {
         var methods = typeof(DXScene).GetMethods(BindingFlags.Public | BindingFlags.NonPublic |
             BindingFlags.Instance | BindingFlags.DeclaredOnly).Where(m => m.Name == "DrawScene" &&
             m.GetParameters().Length == 0 && m.ReturnType == typeof(bool)).ToArray();
         if (methods.Length != 1) throw new InvalidOperationException("No unique DXScene.DrawScene");
-        var h = new Harmony("tabmp.diagnostics.draw");
         target = methods[0];
         original = (Func<DXScene, bool>)Delegate.CreateDelegate(typeof(Func<DXScene, bool>), target);
         var render = AccessTools.Method(typeof(DXScene), "RenderScene", Type.EmptyTypes);
@@ -56,6 +82,10 @@ internal static class SceneDrawProbe
 
     static bool Draw(DXScene scene)
     {
+        if (ReplayClock.Seat)
+        {
+            using (SeatFrameStats.TimeView(SeatFrameStats.Part.Draw)) return original(scene);
+        }
         if (TABMP.Sim.Driver.TicksRun < 3 || !Session.LockstepRunning || DXGame.Current == null || DXGame.Current.Paused ||
             !(DXScene.Current?.RootObject is DXIsometricGridObject) || !ReferenceEquals(scene, DXScene.Current))
             return original(scene);

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -11,8 +12,41 @@ using static TABMP.MP.AuthorityWire;
 
 static partial class Program
 {
+    static void RoomEchoChecks()
+    {
+        Require(!EchoDue(0, 240) && EchoDue(1, 240) && !EchoDue(30, 240) &&
+                EchoDue(31, 240) && !EchoDue(241, 242));
+        long second = Stopwatch.Frequency;
+        var rtt = new SeatConnection.RoundTrip();
+        Require(rtt.At(0) == -1);
+        Require(rtt.Begin(1, second) && rtt.Begin(31, 2 * second));
+        rtt.Echo(1, 3 * second);
+        Require(rtt.At(3 * second) == 2000);
+        rtt.Echo(31, 5 * second);
+        Require(rtt.At(10 * second) == 3000 && rtt.At(10 * second + 1) == -1);
+        Reject(() => rtt.Echo(31, 11 * second));
+        Require(rtt.Begin(61, 12 * second) && rtt.Begin(91, 13 * second));
+        Reject(() => rtt.Echo(91, 14 * second));
+
+        // A marker cannot bypass hash verification or opt legacy peers in.
+        foreach (bool room in new[] { false, true })
+            Pair((host, client) =>
+            {
+                using var peer = new Peer(host, 1, 240, room);
+                peer.Start();
+                var writer = new BinaryWriter(client.GetStream());
+                peer.Publish(0, 42, Complete(0, 42, new List<NetCommand>()));
+                peer.Publish(1, 43, Complete(1, 43, new List<NetCommand>()));
+                Ack(writer, 0, 42);
+                Ack(writer, 1, room ? 44UL : 43UL, echo: true);
+                Require(SpinWait.SpinUntil(() => peer.Failure != null, 3000));
+                Require(peer.VerifiedTick == 0);
+            });
+    }
+
     static void DesktopSeats()
     {
+        RoomEchoChecks();
         var listener = new TcpListener(IPAddress.Loopback, 0);
         var directory = Directory.CreateTempSubdirectory();
         var previous = Environment.GetEnvironmentVariable("TABMP_SEAT_PORT");
@@ -71,8 +105,9 @@ static partial class Program
 
             Connect((client, host) =>
             {
-                using var peer = new Peer(host, 2, ticks);
+                using var peer = new Peer(host, 2, ticks, room: true);
                 peer.Start();
+                Require(client.RttMs == -1);
                 var hud = new byte[77];
                 hud[0] = 1;
                 Require(!client.TryReceive(out _, out _, out _) && !client.Submit(CmdKind.HudExecute, hud));
@@ -109,12 +144,23 @@ static partial class Program
                     }
                     if (i == 1)
                     {
+                        // Do not publish tick 2 until the networking threads
+                        // alone have processed the reply for ACK 1.
+                        Require(SpinWait.SpinUntil(() => client.RttMs >= 0, 3000));
+                        Require(peer.VerifiedTick == 1 && client.Buffered == 0 && client.TakeReceiveGap() == 0);
                         hud[4] = PendingLimit + 1;
                         Require(client.Submit(CmdKind.HudRightClick, hud));
                     }
                 }
                 Require(SpinWait.SpinUntil(() => client.FinalAckSent && peer.VerifiedTick == ticks - 1, 3000));
                 Require(!client.Submit(CmdKind.HudExecute, hud) && client.Failure == null && peer.Failure == null);
+            });
+
+            Connect((client, host) =>
+            {
+                new BinaryWriter(host.GetStream()).Write(~1L);
+                Require(SpinWait.SpinUntil(() => client.Failure == "Unexpected room echo", 3000));
+                Require(client.RttMs == -1 && client.Buffered == 0);
             });
 
             Connect((client, host) =>

@@ -20,7 +20,11 @@ internal static class AuthorityWire
     internal const int LobbyMs = 180000;
     internal const int RoomMs = 600000;
     const int Magic = 0x02424154; // TAB, experiment 2
-    const byte Input = 1, Verified = 2;
+    const byte Input = 1, Verified = 2, VerifiedWithEcho = 3;
+    const int EchoInterval = 30;
+    internal const int EchoWindow = Window / EchoInterval + 1;
+    internal static bool EchoDue(long tick, long limit) =>
+        tick % EchoInterval == 1 && tick < limit - 1;
 
     internal static void Configure(TcpClient socket)
     {
@@ -186,7 +190,7 @@ internal static class AuthorityWire
                     pending.RemoveAt(i);
                     if (!accepted) { entry.Socket.Close(); continue; }
                     int index = entry.Index;
-                    peers[index] = new Peer(entry.Socket, (byte)(index + 1), limit);
+                    peers[index] = new Peer(entry.Socket, (byte)(index + 1), limit, room: true);
                     admitted(index + 1);
                     if (++count == peers.Length) break;
                 }
@@ -238,11 +242,21 @@ internal static class AuthorityWire
         w.Write(data);
     }
 
-    internal static void Ack(BinaryWriter w, long tick, ulong hash)
+    internal static void Ack(BinaryWriter w, long tick, ulong hash, bool echo = false)
     {
-        w.Write(Verified);
+        w.Write(echo ? VerifiedWithEcho : Verified);
         w.Write(tick);
         w.Write(hash);
+    }
+
+    // A room echo is just a negative 64-bit header. Ordinary frame numbers
+    // are non-negative, so no hash, command sequence or frame slot is consumed.
+    static byte[] Echo(long tick)
+    {
+        using var b = new MemoryStream(sizeof(long));
+        using var w = new BinaryWriter(b);
+        w.Write(~tick);
+        return b.ToArray();
     }
 
     internal static byte[] Complete(long tick, ulong hash, List<NetCommand> orders)
@@ -256,9 +270,15 @@ internal static class AuthorityWire
     }
 
     internal static List<NetCommand> Receive(BinaryReader r, long tick, int players,
-                                            ref uint sequence, out ulong hash)
+                                            ref uint sequence, out ulong hash, Action<long> echo = null)
     {
-        if (r.ReadInt64() != tick) throw new InvalidDataException("Out of order frame");
+        long header = r.ReadInt64();
+        while (header < 0 && echo != null)
+        {
+            echo(~header);
+            header = r.ReadInt64();
+        }
+        if (header != tick) throw new InvalidDataException("Out of order frame");
         hash = r.ReadUInt64();
         int count = r.ReadUInt16();
         if (count > players) throw new InvalidDataException("Too many orders");
@@ -281,13 +301,14 @@ internal static class AuthorityWire
     // pending queue and the number of unverified frames (including TCP buffers).
     internal sealed class Peer : IDisposable
     {
-        readonly BlockingCollection<byte[]> frames = new BlockingCollection<byte[]>(Window);
+        readonly BlockingCollection<(byte[] Data, bool Final)> frames;
         readonly BlockingCollection<NetCommand> pending = new BlockingCollection<NetCommand>(PendingLimit);
         readonly ulong[] hashes = new ulong[Window];
         readonly TcpClient socket;
         readonly NetworkStream stream;
         readonly byte slot;
         readonly long limit;
+        readonly bool room;
         long ack = -1, published = -1;
         int duplicates;
         string failure;
@@ -296,12 +317,15 @@ internal static class AuthorityWire
         internal string Failure => Volatile.Read(ref failure);
         internal int Duplicates => Volatile.Read(ref duplicates);
 
-        internal Peer(TcpClient client, byte player, long ticks)
+        internal Peer(TcpClient client, byte player, long ticks, bool room = false)
         {
             socket = client;
             stream = socket.GetStream();
             slot = player;
             limit = ticks;
+            this.room = room;
+            // Allow room for replies without extending the verification window.
+            frames = new BlockingCollection<(byte[], bool)>(Window + (room ? EchoWindow : 0));
         }
 
         internal void Start()
@@ -323,14 +347,17 @@ internal static class AuthorityWire
             while (VerifiedTick < limit - 1)
             {
                 byte message = r.ReadByte();
-                if (message == Verified)
+                if (message == Verified || message == VerifiedWithEcho)
                 {
                     long tick = r.ReadInt64();
                     ulong hash = r.ReadUInt64();
-                    if (tick != VerifiedTick + 1 || tick > Interlocked.Read(ref published)
-                        || hash != hashes[tick % Window])
+                    long latest = Interlocked.Read(ref published);
+                    if (tick != VerifiedTick + 1 || tick > latest || hash != hashes[tick % Window]
+                        || (message == VerifiedWithEcho && (!room || !EchoDue(tick, limit))))
                         throw new InvalidDataException("Invalid acknowledgement");
                     Interlocked.Exchange(ref ack, tick);
+                    if (message == VerifiedWithEcho && latest < limit - 1 && !frames.TryAdd((Echo(tick), false)))
+                        throw new InvalidDataException("Room reply queue full");
                     continue;
                 }
                 if (message != Input) throw new InvalidDataException("Unknown client message");
@@ -355,7 +382,10 @@ internal static class AuthorityWire
             foreach (var frame in frames.GetConsumingEnumerable())
             {
                 if (Failure != null) return;
-                stream.Write(frame, 0, frame.Length);
+                stream.Write(frame.Data, 0, frame.Data.Length);
+                // A concurrently queued reply can no longer be read after
+                // the client has received the final authoritative frame.
+                if (frame.Final) return;
             }
         }
 
@@ -370,7 +400,7 @@ internal static class AuthorityWire
             if (tick - VerifiedTick > Window) { Fail("Verification window full"); return; }
             hashes[tick % Window] = hash;
             Interlocked.Exchange(ref published, tick);
-            if (!frames.TryAdd(frame)) Fail("Frame queue full");
+            if (!frames.TryAdd((frame, tick == limit - 1))) Fail("Frame queue full");
         }
 
         void Fail(string reason)

@@ -96,7 +96,7 @@ class IsolatedBuild(TestCase):
                         'tools/EngineProbe/AuthorityBenchmark.cs', 'tools/EngineProbe/EntityChecks.cs',
                         'tools/EngineProbe/OrderTrace.cs', 'tools/EngineProbe/Extension.cs',
                         'tools/EngineProbe/AuthorityPacing.cs', 'tools/EngineProbe/SeatPacing.cs',
-                        'tools/EngineProbe/SeatFrameStats.cs',
+                        'tools/EngineProbe/SeatFrameStats.cs', 'tools/EngineProbe/SeatFrameLimiter.cs',
                         'mod/TABMP.LS2/TABMP.Sim/Smooth.cs',
                         'mod/TABMP.LS2/TABMP.MP/Replay.cs', 'mod/TABMP.LS2/TABMP.MP/Builds.cs',
                         'mod/TABMP.LS2/TABMP.Sim/Profiler.cs', 'mod/TABMP.LS2/TABMP.Sim/Checksum.cs',
@@ -136,6 +136,9 @@ class IsolatedBuild(TestCase):
                 self.assertEqual(driver.count('SeatFrameStats.Part.' + part), 1)
             self.assertIn('tick % 300 == 0L && !ReplayClock.SmoothSeat', seat)
             self.assertTrue((mod / 'SeatFrameStats.cs').is_file())
+            self.assertTrue((mod / 'SeatFrameLimiter.cs').is_file())
+            self.assertTrue((mod / 'SeatInterpolation.cs').is_file())
+            self.assertIn('SeatFrameStats.TimeView(SeatFrameStats.Part.Capture)', (mod / 'TABMP.Sim/Smooth.cs').read_text())
             for file, parts in [('TABMP.MP/Replay.cs', ['Lookup', 'Diagnose', 'HudCall', 'HudCall']),
                                 ('TABMP.MP/Builds.cs', ['Overlap', 'Site', 'Refund']),
                                 ('TABMP.Sim/Driver.cs', ['Deferred', 'Dispatch'])]:
