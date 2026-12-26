@@ -17,15 +17,18 @@ internal static class ReplayClock
     static long limit;
     static bool accelerated;
     static bool headless;
+    static bool recording;
 
     public static void Install(Config cfg)
     {
         string mode = Environment.GetEnvironmentVariable("TABMP_ENGINE_PROBE");
-        headless = mode == "headless" || mode == "headless-fast";
+        recording = mode == "headless-record";
+        headless = recording || mode == "headless" || mode == "headless-fast";
         if (!headless && mode != "clock" && mode != "clock-fast") return;
-        if (cfg.Mode != Mode.Replay || cfg.MaxTicks <= 0 || cfg.MaxTicks > 100000 ||
+        if (cfg.Mode != (recording ? Mode.Record : Mode.Replay) || cfg.MaxTicks <= 0 || cfg.MaxTicks > 100000 ||
             cfg.LiveInput || cfg.CameraJitter != 0 || !cfg.QuitAtEnd || cfg.ResultDialog)
-            throw new InvalidOperationException("The clock probe requires a bounded unattended replay.");
+            throw new InvalidOperationException("The clock probe requires a bounded unattended offline run.");
+        if (recording) ProbeRecording.Validate(cfg);
         accelerated = mode == "clock-fast" || mode == "headless-fast";
         // Session.Pump can make the level ready in the middle of a desktop
         // frame. Keep pacing on there so Step only establishes its time anchor.
@@ -37,6 +40,8 @@ internal static class ReplayClock
             ?? throw new MissingMethodException("DXGame.OnRender");
         var h = new Harmony("tabmp.diagnostics.clock");
         h.Patch(render, prefix: new HarmonyMethod(typeof(ReplayClock), nameof(BeforeRender)));
+        h.Patch(AccessTools.Method(typeof(Replay), nameof(Replay.Execute)),
+            postfix: new HarmonyMethod(typeof(ProbeRecording), nameof(ProbeRecording.Dispatched)));
         if (headless) NullPlatform.Install();
         Log.Info($"CLOCK PROBE armed, accelerated={accelerated}, limit={limit}");
     }
@@ -55,8 +60,7 @@ internal static class ReplayClock
         {
             Log.Error("CLOCK PROBE stopped", ex);
         }
-        // FinishReplay exits normally with the stock exit code. Returning here
-        // means we lost the session or the replay failed to finish.
+        // Both completed recordings and FinishReplay exit explicitly.
         Environment.Exit(3);
         return false;
     }
@@ -69,8 +73,10 @@ internal static class ReplayClock
         if (first != 0)
             throw new InvalidOperationException($"Replay advanced {first} ticks before takeover");
         if (accelerated) Session.Instance.Cfg.Fast = true;
+        if (recording) ProbeRecording.Begin(Session.Instance);
         long previous = first;
         long progressAt = 0;
+        bool reported = false;
         if (headless) NullPlatform.Report();
         var timer = Stopwatch.StartNew();
         Log.Info($"CLOCK PROBE took over at {first}, thread={Thread.CurrentThread.ManagedThreadId}");
@@ -81,6 +87,13 @@ internal static class ReplayClock
             long tick = Driver.TicksRun;
             if (tick == previous)
             {
+                // One more driver call delivers the last deferred checksum.
+                // The stock replay exits from Pump on the following call.
+                if (headless && !recording && !reported && tick == limit && Driver.DeferredRanFor == tick)
+                {
+                    ProbeRecording.Replayed(Session.Instance);
+                    reported = true;
+                }
                 if (timer.ElapsedMilliseconds - progressAt > 15000)
                     throw new TimeoutException($"No tick progress at {tick}");
                 Thread.Sleep(1);
@@ -93,6 +106,11 @@ internal static class ReplayClock
             if (headless && tick == limit) NullPlatform.Report();
             if (tick == limit || (tick - first) % 300 == 0)
                 Log.Info($"CLOCK PROBE tick={tick} advanced={tick-first} elapsedMs={progressAt} TPS={(tick-first)/timer.Elapsed.TotalSeconds:F3}");
+            if (recording)
+            {
+                if (tick == limit) ProbeRecording.Finish(Session.Instance, game, tick);
+                else ProbeRecording.Order(Session.Instance, tick);
+            }
         }
     }
 }

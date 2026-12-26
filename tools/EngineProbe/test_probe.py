@@ -35,6 +35,12 @@ class ReplayChecks(TestCase):
         ]
         correct = '\n'.join(lines)
         self.assertEqual(check_clock(correct, 900), (30317, 0))
+        saved = '\n'.join(lines[:-1] + ['PROBE SAVED ticks=900 elapsedMs=520'])
+        self.assertEqual(check_clock(saved, 900, recording=True), (30317, 0))
+        with self.assertRaises(ValueError):
+            check_clock(saved, 900)
+        with self.assertRaises(ValueError):
+            check_clock(correct, 900, recording=True)
         with_handles = correct.replace('images=10', 'images=2', 1)
         self.assertEqual(check_clock(with_handles, 900), (30317, 8))
         with self.assertRaises(ValueError):
@@ -67,6 +73,7 @@ class IsolatedBuild(TestCase):
             for rel in ('mod/TABMP.LS2/TABMP/Boot.cs', 'mod/TABMP.LS2/TABMP.LS2.csproj',
                         'mod/TABMP.LS2.Launcher/TABMP.LS2.Launcher.csproj',
                         'tools/EngineProbe/SceneDrawProbe.cs', 'tools/EngineProbe/NullPlatform.cs',
+                        'mod/TABMP.LS2/TABMP.MP/Bot.cs', 'tools/EngineProbe/ProbeRecording.cs',
                         'tools/EngineProbe/ReplayClock.cs'):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source / rel, root / rel)
@@ -76,6 +83,9 @@ class IsolatedBuild(TestCase):
             self.assertEqual(before, (root / 'mod/TABMP.LS2/TABMP/Boot.cs').read_bytes())
             mod = copy / 'mod/TABMP.LS2'
             self.assertTrue((mod / 'NullPlatform.cs').exists())
+            self.assertTrue((mod / 'ProbeRecording.cs').exists())
+            self.assertIn('partial class Bot', (mod / 'TABMP.MP/Bot.cs').read_text())
+            self.assertNotIn('partial class Bot', (root / 'mod/TABMP.LS2/TABMP.MP/Bot.cs').read_text())
             self.assertEqual((mod / 'TABMP/Boot.cs').read_text(encoding='utf-8').count('ReplayClock.Install(cfg);'), 1)
             ref = ElementTree.parse(mod / 'TABMP.LS2.csproj').findtext('.//HintPath')
             self.assertEqual((mod / ref.replace('$(MSBuildThisFileDirectory)', '')).resolve(),

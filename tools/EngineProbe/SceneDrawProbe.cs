@@ -22,7 +22,8 @@ internal static class SceneDrawProbe
 
     public static void Install(Config cfg)
     {
-        if (cfg.Mode != Mode.Record || string.IsNullOrEmpty(cfg.Continue)) return;
+        if (cfg.Mode != Mode.Record || string.IsNullOrEmpty(cfg.Continue) ||
+            Environment.GetEnvironmentVariable("TABMP_ENGINE_PROBE") == "headless-record") return;
         var methods = typeof(DXScene).GetMethods(BindingFlags.Public | BindingFlags.NonPublic |
             BindingFlags.Instance | BindingFlags.DeclaredOnly).Where(m => m.Name == "DrawScene" &&
             m.GetParameters().Length == 0 && m.ReturnType == typeof(bool)).ToArray();
