@@ -45,7 +45,7 @@ internal static class SceneDrawProbe
 
     static void Pace(DXGame __instance)
     {
-        SeatFrameStats.Mark(SeatFrameStats.Phase.None);
+        SeatFrameStats.RenderStarted();
         SeatFrameStats.ObserveFocus(__instance.Focused);
         if (Session.LockstepRunning) Session.Instance?.PaceSeat();
         SeatFrameStats.Mark(SeatFrameStats.Phase.Start);
@@ -53,12 +53,17 @@ internal static class SceneDrawProbe
 
     static void Rendered() => SeatFrameStats.Mark(SeatFrameStats.Phase.Between);
 
-    // The game polls input at both ends of the frame. Resume the respective
-    // phase after each call instead of charging both polls to frame startup.
+    // The game polls at both ends of the frame. DXForm also polls directly
+    // on mouse and keyboard events between paints.
     static void BeforeInput(out SeatFrameStats.Phase __state) =>
         __state = SeatFrameStats.Mark(SeatFrameStats.Phase.Input);
 
-    static void AfterInput(SeatFrameStats.Phase __state) => SeatFrameStats.Mark(__state);
+    static void AfterInput(SeatFrameStats.Phase __state)
+    {
+        SeatFrameStats.Mark(__state);
+        if (__state == SeatFrameStats.Phase.Between && ReplayClock.SmoothSeat)
+            Session.Instance?.SeatInputProcessed();
+    }
 
     static void BeforeWait(out SeatFrameStats.Timer __state) =>
         __state = SeatFrameStats.TimeView(SeatFrameStats.Part.LogicWait);

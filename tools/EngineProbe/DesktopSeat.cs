@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Windows.Forms;
 using DXVision;
 using HarmonyLib;
 using TABMP.Game;
@@ -17,6 +18,11 @@ public sealed partial class Session
     static string seatSaves;
     static int fpsLimit;
     SeatFrameLimiter limiter;
+    Form seatWindow;
+    readonly SeatPaintPacing paintClock = new SeatPaintPacing();
+    System.Windows.Forms.MethodInvoker servicePaint;
+    int paintRequests, paintsServiced, submitted;
+    bool servicingPaint;
     SeatConnection seat;
     SeatTicket ticket;
     readonly Stopwatch seatClock = new Stopwatch();
@@ -80,6 +86,48 @@ public sealed partial class Session
     internal void PaceSeat()
     {
         if (limiter != null && sampleAt >= 0) SeatStats.Limited(limiter.Wait());
+        if (seatWindow != null)
+        {
+            paintClock.RenderStarted(Driver.WallMs);
+            if (servicingPaint) paintsServiced++;
+        }
+    }
+
+    internal void SeatInputProcessed()
+    {
+        if (seatWindow == null || servicingPaint || checkedTick < 0 ||
+            !paintClock.Input(Driver.WallMs)) return;
+        try
+        {
+            // Do not draw inside a mouse/key handler, replace any events, or
+            // dispatch a tick ourselves. Post at most one UI callback.
+            seatWindow.BeginInvoke(servicePaint);
+            paintRequests++;
+        }
+        catch (InvalidOperationException)
+        {
+            // The handle can go away during a display change or shutdown.
+            seatWindow = null;
+        }
+    }
+
+    void ServicePaint()
+    {
+        var window = seatWindow;
+        if (!paintClock.Take(Driver.WallMs) || !SeatFrameStats.BetweenRenders ||
+            !LockstepRunning || window == null || window.IsDisposed || window.Disposing ||
+            !window.IsHandleCreated || !window.Visible || !window.ContainsFocus ||
+            window.WindowState == FormWindowState.Minimized || DXGame.Current?.Focused != true ||
+            !ReferenceEquals(window, Control.FromHandle(DXPlatform.Current.WindowHandle))) return;
+        // A paint delivered by Windows before this callback makes it stale.
+        // Use the original window Paint handler and keep its entire lifecycle.
+        servicingPaint = true;
+        try
+        {
+            window.Invalidate(false);
+            window.Update();
+        }
+        finally { servicingPaint = false; }
     }
 
     // Called exactly once per outer frame, including when no tick can run.
@@ -119,7 +167,8 @@ public sealed partial class Session
             Log.Info($"SEAT DISPLAY fps={fps:F1} tps={tps:F1} smoothFrames={Smooth.Frames - sampleSmooth} " +
                 $"maxQueue={sampleQueue} maxFrameMs={peak.Gap:F1} over50ms={SeatStats.Over50} " +
                 $"maxReceiveGapMs={seat.TakeReceiveGap():F1} rttMs={rtt:F1} fpsLimit={fpsLimit} " +
-                SeatStats.ViewAverages() + (peak.Gap > 50 ? " " + peak.Detail() : ""));
+                $"seatInputs={submitted} paintRequests={paintRequests} paintsServiced={paintsServiced} " +
+                SeatStats.ViewAverages() + (peak.Gap > 33 ? " " + peak.Detail() : ""));
         }
         else seat.TakeReceiveGap();
         sampleAt = now;
@@ -127,6 +176,7 @@ public sealed partial class Session
         sampleRender = render;
         sampleSmooth = Smooth.Frames;
         sampleQueue = buffered;
+        submitted = paintRequests = paintsServiced = 0;
         SeatStats.ResetWindow();
     }
 
@@ -148,6 +198,12 @@ public sealed partial class Session
             throw new InvalidDataException("Expected a fresh, locked seat at tick zero");
         testOrders = ReplayClock.TestSeat && Environment.GetEnvironmentVariable("TABMP_SEAT_ORDERS") == "1";
         ReplayClock.PrepareDesktop();
+        if (ReplayClock.SmoothSeat)
+        {
+            seatWindow = Control.FromHandle(DXPlatform.Current.WindowHandle) as Form;
+            servicePaint = ServicePaint;
+            Log.Info($"SEAT paint scheduling enabled={seatWindow != null}");
+        }
         if (fpsLimit != 0) limiter = new SeatFrameLimiter(fpsLimit);
         var loaded = Checksum.Take(-1);
         File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
@@ -159,7 +215,8 @@ public sealed partial class Session
                 ShowNotice("指令未提交。仅支持常规指令和右键操作，单次最多选中 128 个单位。", 3500);
                 return;
             }
-            Log.Info($"SEAT INPUT slot={ticket.Slot} seen={checkedTick} kind={kind}");
+            if (ReplayClock.SmoothSeat) submitted++;
+            else Log.Info($"SEAT INPUT slot={ticket.Slot} seen={checkedTick} kind={kind}");
         };
         seatClock.Start();
         // The server paces us. Drain a small backlog without monopolising a
@@ -232,6 +289,7 @@ public sealed partial class Session
     void CloseSeat()
     {
         ProbeSubmit = null;
+        seatWindow = null;
         limiter?.Dispose();
         limiter = null;
         SeatStats.Stop();

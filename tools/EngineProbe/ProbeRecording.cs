@@ -60,6 +60,9 @@ internal static class ProbeRecording
     // A return from the dispatcher does not guarantee an order was affordable.
     public static void Dispatched(NetCommand __0)
     {
+        // Desktop seats report per-window order counts. Do not flush a log
+        // record on the UI thread for each command. Keep verification traces.
+        if (ReplayClock.SmoothSeat) return;
         if (__0.Kind == (ushort)CmdKind.HudExecute || __0.Kind == (ushort)CmdKind.HudRightClick)
             Log.Info($"PROBE HUD tick={SimContext.Tick} player={__0.Player} kind={__0.Kind} seq={__0.Seq}");
     }

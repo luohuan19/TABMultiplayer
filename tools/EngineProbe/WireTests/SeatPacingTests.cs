@@ -199,8 +199,41 @@ internal static class SeatPacingTests
         Check(peak >= 60 && peak < AuthorityWire.Window, "slow display exhausted verification window");
     }
 
+    static void PaintDuringInput()
+    {
+        var clock = new SeatPaintPacing();
+        Check(!clock.Input(200) && !clock.Input(300), "scheduled before first paint");
+        clock.RenderStarted(500);
+        Check(!clock.Input(520), "one isolated keyboard or mouse message forced a paint");
+        Check(clock.Input(521), "missed sustained input");
+        for (int i = 0; i < 38; i++)
+            Check(!clock.Input(522 + i * 3), "posted multiple callbacks during a burst");
+        Check(clock.Take(638) && !clock.Take(638), "posted request was not one-shot");
+        Check(!clock.Input(639), "busy retry after unsuccessful paint");
+        Check(clock.Input(655), "suppressed a later attempt");
+        clock.RenderStarted(656);
+        Check(!clock.Take(658), "stale callback repainted a fresh frame");
+        Check(!clock.Input(659) && !clock.Input(672), "advanced the paint target");
+        Check(clock.Input(673) && clock.Take(674), "missed next deadline");
+
+        // Replay the 39 extra input polls observed over ~120 ms. Emulate
+        // servicing the posted paint just after the message handler returns.
+        clock.RenderStarted(1000);
+        int paints = 0;
+        for (int i = 1; i <= 39; i++)
+        {
+            double t = 1000 + 3 * i;
+            if (!clock.Input(t)) continue;
+            Check(clock.Take(t + .1), "lost paint on a busy message queue");
+            clock.RenderStarted(t + .2);
+            paints++;
+        }
+        Check(paints == 6, "lost render opportunities or scheduled an input-rate paint loop");
+    }
+
     internal static void Run()
     {
+        PaintDuringInput();
         Boundaries();
         foreach (int fps in new[] { 60, 75, 120, 144 })
         {

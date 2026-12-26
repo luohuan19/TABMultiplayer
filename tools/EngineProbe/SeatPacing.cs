@@ -2,6 +2,41 @@ using System;
 
 namespace TABMP.MP;
 
+// WinForms can dispatch many input messages before it services WM_PAINT.
+// Offer the window one paint opportunity after the current input returns.
+// The normal frame limiter still controls actual renders.
+internal sealed class SeatPaintPacing
+{
+    const double Period = 1000.0 / 60;
+    double due = double.PositiveInfinity;
+    int events;
+    bool posted, stale;
+
+    internal void RenderStarted(double now)
+    {
+        due = now + Period;
+        events = 0;
+        stale = posted;
+    }
+
+    internal bool Input(double now)
+    {
+        if (++events < 2 || posted || now < due) return false;
+        posted = true;
+        stale = false;
+        return true;
+    }
+
+    internal bool Take(double now)
+    {
+        if (!posted) return false;
+        posted = false;
+        if (stale) return false;
+        due = now + Period;
+        return true;
+    }
+}
+
 // A display clock for already received desktop frames. Never blocks the render
 // thread, invents an order or advances the simulation without a server frame.
 internal sealed class SeatPacing

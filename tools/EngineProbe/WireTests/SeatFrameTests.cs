@@ -20,7 +20,9 @@ internal static class SeatFrameTests
         spans.Mark(SeatFrameStats.Phase.Start, 1515 * ms);
         spans.Mark(SeatFrameStats.Phase.None, 1517 * ms);
         double scale = 1000.0 * ms / Stopwatch.Frequency;
-        if (spans.Windows != 1 || spans.Inputs != 2 ||
+        // Phase transitions alone never signal an actual OnRender entry.
+        // InputBetweenRenders exercises the explicit RenderStarted hook.
+        if (spans.Windows != 1 || spans.Inputs != 2 || spans.ExtraInputs != 0 || spans.RenderStarts != 0 ||
             Math.Abs(spans.Between - 1500 * scale) > .001 ||
             Math.Abs(spans.Finish - 3 * scale) > .001 ||
             Math.Abs(spans.Input - 3 * scale) > .001 ||
@@ -50,9 +52,84 @@ internal static class SeatFrameTests
         stats.Stop();
     }
 
+    static void InputBetweenRenders()
+    {
+        var stats = new SeatFrameStats();
+        void Poll()
+        {
+            var previous = SeatFrameStats.Mark(SeatFrameStats.Phase.Input);
+            if (SeatFrameStats.BetweenRenders) throw new Exception("Reentrant poll counted as a new event");
+            SeatFrameStats.Mark(previous);
+        }
+        void RenderGap(int events)
+        {
+            // Regular end-of-frame poll, platform events, next OnRender
+            // entry and regular start-of-frame poll.
+            SeatFrameStats.Mark(SeatFrameStats.Phase.Finish);
+            Poll();
+            SeatFrameStats.Mark(SeatFrameStats.Phase.Between);
+            for (int i = 0; i < events; i++)
+            {
+                if (!SeatFrameStats.BetweenRenders) throw new Exception("Lost the event phase after input");
+                Poll();
+            }
+            SeatFrameStats.RenderStarted();
+            if (SeatFrameStats.BetweenRenders) throw new Exception("Render start treated as platform input");
+            SeatFrameStats.Mark(SeatFrameStats.Phase.Start);
+            Poll();
+        }
+
+        if (SeatFrameStats.BetweenRenders) throw new Exception("Idle driver treated as a render gap");
+        stats.Begin(0, 20, 1);
+        stats.Took(3);
+        using (stats.Measure(SeatFrameStats.Part.Orders)) { }
+        stats.EndDriver(6);
+        stats.EndOverlay(8);
+        RenderGap(39);
+        stats.Begin(140, 21, 4);
+        // Exactly 33 ms doesn't count. Include this quiet interval in the
+        // averages even though it contains no polls or commands.
+        stats.Begin(173, 21, 5);
+        var peak = stats.Peak;
+        string averages = stats.ViewAverages();
+        if (!peak.Detail().Contains("loops=40 inputs=41 extraInputs=39 renderStarts=1") ||
+            !averages.Contains("over33ms=1 multiLoopFrames=1 totalLoops=40 totalInputs=41 maxLoops=40 peakLoops=40 totalExtraInputs=39 totalRenderStarts=1") ||
+            !averages.Contains("driverAvgMs=3.00") || !averages.Contains("overlayAvgMs=1.00") ||
+            !averages.Contains("totalOrders=3 ") ||
+            !averages.Contains(FormattableString.Invariant($"betweenAvgMs={peak.View.Between / 2:F2} ")) ||
+            !averages.Contains(FormattableString.Invariant($"inputAvgMs={peak.View.Input / 2:F2} ")) ||
+            !averages.Contains(FormattableString.Invariant($"ordersAvgMs={peak.Orders / 2:F2} ")))
+            throw new Exception("Extra input polls counted as separate renders or driver intervals");
+
+        stats.ResetWindow();
+        if (!stats.ViewAverages().Contains("over33ms=0 multiLoopFrames=0 totalLoops=0 totalInputs=0 maxLoops=0 peakLoops=0 totalExtraInputs=0 totalRenderStarts=0"))
+            throw new Exception("Stale render or input counters");
+        stats.EndDriver(174);
+        stats.EndOverlay(174);
+        RenderGap(0);
+        stats.Begin(219, 22, 2);
+        stats.EndDriver(220);
+        stats.EndOverlay(220);
+        RenderGap(41);
+        stats.Begin(253, 23, 2);
+        if (stats.Over50 != 0 ||
+            !stats.ViewAverages().Contains("over33ms=2 multiLoopFrames=1 totalLoops=43 totalInputs=45 maxLoops=42 peakLoops=1 totalExtraInputs=41 totalRenderStarts=2") ||
+            !stats.Summary().Contains("over33ms=3 multiLoopFrames=2 totalLoops=83 totalInputs=86 maxLoops=42 peakLoops=40 totalExtraInputs=80 totalRenderStarts=3"))
+            throw new Exception("Conflated busiest input interval with longest frame or lost previous window");
+        stats.ResetWindow();
+        stats.EndDriver(254);
+        stats.EndOverlay(254);
+        SeatFrameStats.Mark(SeatFrameStats.Phase.Between);
+        stats.Begin(260, 23, 1);
+        if (!stats.ViewAverages().Contains("totalRenderStarts=0"))
+            throw new Exception("Closing a sample counted as a render");
+        stats.Stop();
+    }
+
     internal static void Run()
     {
         LongRenderGap();
+        InputBetweenRenders();
         var stats = new SeatFrameStats();
         // Loading and the tick-zero barrier must not appear as bad frames.
         stats.Begin(9000, 1, 1);
