@@ -15,6 +15,7 @@ internal static class AuthorityBenchmark
     internal static bool Baseline { get; private set; }
     internal static bool Paced { get; private set; }
     internal static bool ExportView { get; private set; }
+    internal static int LiveSeats { get; private set; }
     internal static bool Cold { get; private set; }
     internal static bool Smooth { get; private set; }
     internal static int Workers { get; private set; }
@@ -35,6 +36,9 @@ internal static class AuthorityBenchmark
         Paced = benchmark && Option("PACED", 1) == 1;
         Cold = benchmark && Option("COLD", 1) == 1;
         ExportView = benchmark && Option("VIEW", 1) == 1;
+        LiveSeats = benchmark ? Option("LIVE", 6) : 0;
+        if (LiveSeats > 0 && (!Paced || Cold || Baseline || ExportView))
+            throw new InvalidDataException("Live readers require a paced optimized benchmark without capture");
         if (ExportView && (Cold || Baseline))
             throw new InvalidDataException("View export requires the optimized benchmark");
         Smooth = Option("SMOOTH", 1) == 1;
@@ -78,6 +82,9 @@ public sealed partial class Session
         int paced = AuthorityBenchmark.Paced ? 1 : 0;
         AuthorityBenchmark.Sorted = AuthorityBenchmark.Skipped = 0;
         var view = AuthorityBenchmark.ExportView ? new ViewTrace() : null;
+        using var live = AuthorityBenchmark.LiveSeats > 0 ? new ViewLive(_runDir, AuthorityBenchmark.LiveSeats, 6) : null;
+        var publishUs = live == null ? null : new long[limit];
+        live?.Start();
         OrderTrace.Start();
         Log.Info($"BENCH START workers={workers} baseline={baseline} paced={paced}");
         double due = 0;
@@ -92,6 +99,12 @@ public sealed partial class Session
             ulong hash = AuthorityStep(game, i, orders);
             AuthorityWire.Complete(i, hash, orders);
             view?.Record(i);
+            if (live != null)
+            {
+                long copyStart = clock.ElapsedTicks;
+                live.Publish(Checksum.Get(i));
+                publishUs[i] = (clock.ElapsedTicks - copyStart) * 1000000 / Stopwatch.Frequency;
+            }
             long end = clock.ElapsedTicks;
             pacing?.Observe(i, physics, orders.Count != 0, (end - start) * 1000.0 / Stopwatch.Frequency);
             elapsed[i] = end * 1000000 / Stopwatch.Frequency;
@@ -103,6 +116,12 @@ public sealed partial class Session
             if (i == 0 && paced != 0) due = clock.Elapsed.TotalMilliseconds + 1000.0 / 30;
         }
         clock.Stop();
+        live?.Finish();
+        if (publishUs != null)
+        {
+            Array.Sort(publishUs);
+            Log.Info($"VIEW PUBLISH ticks={limit} p95Us={publishUs[(95 * limit - 1) / 100]} maxUs={publishUs[limit-1]}");
+        }
         if (pacing != null) Log.Info(pacing.Report);
         ReportElapsed(clock, limit);
         Log.Info($"BENCH END tileWorkers={TilePhase.Threads} sorted={AuthorityBenchmark.Sorted} skipped={AuthorityBenchmark.Skipped}");

@@ -1,6 +1,7 @@
 """Measure one headless engine against a verified authority journal."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 import csv
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import shutil
 import struct
 import subprocess
 from tempfile import mkdtemp
+from time import monotonic
 
 from authority import START, check_loaded, check_preparation, check_smoothing
 from check_replay import ROW, check_clock, compare
@@ -18,6 +20,9 @@ COMMAND_FIELDS = ['tick', 'player', 'kind', 'seq', 'dispatch_us', 'deferred_us',
                   'overlap_us', 'diagnose_us', 'hud_us', 'site_us', 'refund_us']
 VIEW_HEADER = struct.Struct('<4sqqQQi')
 VIEW_LENGTH = struct.Struct('<i')
+LIVE_MODES = ('clean', 'stall', 'drop', 'corrupt', 'disconnect')
+LIVE_FIELDS = ['seat', 'frames', 'keys', 'skipped', 'final', 'count', 'hash', 'bytes', 'max_queue',
+               'connections', 'nacks']
 
 
 def check_journal(data, ticks):
@@ -179,6 +184,81 @@ def read_view(replay, ticks):
             f'steadyFiveAt30Mbps={mbps:.4f} encodeP95Us={sorted(encode)[p95]} decodeP95Us={sorted(decode)[p95]}')
 
 
+@contextmanager
+def live_readers(work, dll, seats, ticks, ack_ms=0):
+    """Start the loopback readers before Wine and reap every reader on all exits."""
+    if any(mode != 'clean' for mode in seats) and ticks < 240:
+        raise ValueError('Live view fault tests require at least 240 ticks')
+    with ExitStack() as stack:
+        readers = []
+        for seat, mode in enumerate(seats, 1):
+            path = work / f'view-seat-{seat}.log'
+            with path.open('xb') as log:
+                path.chmod(0o600)
+                command = ['dotnet', dll, '--live', work, str(seat), str(ticks), mode]
+                if ack_ms:
+                    command.append(str(ack_ms))
+                reader = stack.enter_context(subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT))
+                stack.callback(reader.kill)
+                readers.append(reader)
+        yield
+        # The engine has finished the last ACK round. Bound the final drain
+        # across all seats, independent of the simulation duration.
+        deadline = monotonic() + 15
+        for seat, reader in enumerate(readers, 1):
+            if reader.wait(timeout=max(0, deadline - monotonic())) != 0:
+                raise ValueError(f'Live reader {seat} failed. See view-seat-{seat}.log')
+
+
+def read_live(replay, ticks, seats, ack_ms=0):
+    """Cross-check each private reader report against verified server ACKs."""
+    summaries = []
+    suffix = f' ackMs={ack_ms}' if ack_ms else ''
+    endpoint = None
+    total = peak = 0
+    with (replay / 'view-live.csv').open(encoding='utf-8-sig', newline='') as stream:
+        records = csv.reader(stream, strict=True)
+        if next(records, None) != LIVE_FIELDS:
+            raise ValueError('Invalid live view header')
+        for seat, mode in enumerate(seats, 1):
+            row = next(records, [])
+            if (len(row) != len(LIVE_FIELDS) or not re.fullmatch('[0-9A-F]{16}', row[6]) or
+                    not all(v.isascii() and v.isdecimal() for v in row[:6] + row[7:])):
+                raise ValueError(f'Invalid live view record for seat {seat}')
+            index, frames, keys, skipped, final, count = map(int, row[:6])
+            size, queued, connections, nacks = map(int, row[7:])
+            if (index != seat or not 1 <= keys <= frames <= ticks or skipped != ticks - frames or
+                    final != ticks - 1 or count > 262144 or size < frames * VIEW_HEADER.size or
+                    not 1 <= queued <= 2 or connections != (2 if mode == 'disconnect' else 1) or
+                    nacks != int(mode in ('drop', 'corrupt'))):
+                raise ValueError(f'Inconsistent live view counters for seat {seat}')
+            if endpoint is not None and endpoint != (count, row[6]):
+                raise ValueError('Live readers disagree on the final world')
+            endpoint = count, row[6]
+            with (replay.parent / f'view-seat-{seat}.log').open(encoding='utf-8-sig') as log:
+                line = log.read(1025)
+            match = re.fullmatch(
+                rf'LIVE seat={seat} mode={mode} frames={frames} keys={keys} skipped={skipped} '
+                rf'fault=(-1|[0-9]+) recovered=(-1|[0-9]+) final={final} count={count} hash={row[6]}{suffix}\n?', line)
+            if not match or len(line) > 1024:
+                raise ValueError(f'Live reader {seat} disagrees with server ACKs')
+            fault, recovered = map(int, match.groups())
+            if mode == 'clean':
+                if (keys, skipped, fault, recovered) != (1, 0, -1, -1):
+                    raise ValueError(f'Uninterrupted live reader {seat} missed an update')
+            elif (fault != 60 or not fault < recovered <= final or keys < 2 or skipped < 1 or
+                  skipped < recovered - fault - int(mode == 'stall')):
+                raise ValueError(f'Live reader {seat} did not recover from {mode}')
+            summaries.append(line.rstrip())
+            total += size
+            peak = max(peak, queued)
+        if next(records, None) is not None:
+            raise ValueError('Unexpected extra live view record')
+    summaries.append(f'LIVE TOTAL seats={len(seats)} bytes={total} maxQueue={peak}')
+    return summaries
+
+
 def percentiles(samples):
     """Nearest-rank percentiles and peak for sorted microsecond samples."""
     n = len(samples)
@@ -203,11 +283,14 @@ def summary(rows, start=0):
             f'work_tps={n*1000000/sum(work):.3f} actual_tps={n*1000000/elapsed:.3f}')
 
 
-def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smooth=False, view_stream=False):
+def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smooth=False, view_stream=False,
+           live_seats=(), ack_ms=0):
     if smooth and (not paced or baseline):
         raise ValueError('--smooth requires --paced and cannot be used with --baseline')
     if view_stream and (baseline or cold):
         raise ValueError('--view-stream cannot be used with --baseline or --cold')
+    if live_seats and (not paced or baseline or cold or view_stream):
+        raise ValueError('Live view requires the paced optimized engine without offline capture')
     replay, = work.glob('replay-*')
     log = (replay / 'probe-replay.log').read_text(encoding='utf-8-sig', errors='replace')
     mode = f'BENCH START workers={workers} baseline={int(baseline)} paced={int(paced)}'
@@ -237,6 +320,16 @@ def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smo
         raise ValueError('Timing trace and engine clock disagree')
     first = read_commands(replay / 'commands.csv', events, rows)
     view = read_view(replay, ticks) if view_stream else None
+    live = read_live(replay, ticks, live_seats, ack_ms) if live_seats else []
+    if live_seats:
+        if any(replay.glob('view-*.ready*')):
+            raise ValueError('Live view endpoint was not removed')
+        metrics = re.findall(r'VIEW PUBLISH[^\r\n]*', log)
+        publish = re.fullmatch(rf'VIEW PUBLISH ticks={ticks} p95Us=([0-9]+) maxUs=([0-9]+)',
+                               metrics[0]) if len(metrics) == 1 else None
+        if not publish or int(publish[1]) > int(publish[2]):
+            raise ValueError('Missing or malformed live publish timings')
+        live.append(metrics[0])
     print(mode)
     print(ends[0])
     print(prep)
@@ -244,6 +337,8 @@ def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smo
         print(pacing)
     if view:
         print(view)
+    for line in live:
+        print(line)
     for values in first:
         print('FIRST', *(f'{k}={v}' for k, v in zip(COMMAND_FIELDS, values)), f'work_us={rows[values[0]][0]}')
     print(f'MATCH ticks={ticks} orders={len(events)} buckets=64 final=identical')
@@ -266,11 +361,34 @@ def main():
     parser.add_argument('--smooth', action='store_true', help='Advance heavy ticks by up to 8 ms with --paced')
     parser.add_argument('--view-stream', action='store_true',
                         help='Capture and measure an offline entity stream on the optimized engine')
+    parser.add_argument('--live-view', type=Path, metavar='ViewReplay.dll',
+                        help='Run loopback readers alongside the paced engine')
+    parser.add_argument('--view-seats', metavar='MODES',
+                        help='Comma-separated modes for 1..6 readers: clean, stall, drop, corrupt, disconnect')
+    parser.add_argument('--view-ack-ms', type=int, metavar='MS',
+                        help='Delay acknowledgements by 0..160 ms on an all-clean live test')
     args = parser.parse_args()
     if args.smooth and (not args.paced or args.baseline):
         parser.error('--smooth requires --paced and cannot be used with --baseline')
     if args.view_stream and (args.baseline or args.cold):
         parser.error('--view-stream cannot be used with --baseline or --cold')
+    seats = ()
+    ack_ms = args.view_ack_ms or 0
+    if args.live_view is not None:
+        if not args.paced or args.cold or args.baseline or args.view_stream:
+            parser.error('--live-view requires --paced and excludes --cold, --baseline and --view-stream')
+        seats = ('clean',) * 4 + ('stall',) if args.view_seats is None else args.view_seats.split(',')
+        if not 1 <= len(seats) <= 6 or any(mode not in LIVE_MODES for mode in seats):
+            parser.error('--view-seats expects 1..6 modes from ' + ', '.join(LIVE_MODES))
+        if not 0 <= ack_ms <= 160:
+            parser.error('--view-ack-ms must be between 0 and 160')
+        if ack_ms and any(mode != 'clean' for mode in seats):
+            parser.error('Nonzero --view-ack-ms requires all --view-seats to be clean')
+        if not args.live_view.is_file():
+            parser.error('Missing ViewReplay.dll')
+        args.live_view = args.live_view.resolve()
+    elif args.view_seats is not None or args.view_ack_ms is not None:
+        parser.error('--view-seats and --view-ack-ms require --live-view')
     try:
         args.output.mkdir(exist_ok=True, parents=True)
         work = Path(mkdtemp(prefix='benchmark-', dir=args.output.resolve()))
@@ -280,14 +398,15 @@ def main():
                    TABMP_PROBE_COLD=str(int(args.cold)),
                    TABMP_PROBE_SMOOTH=str(int(args.smooth)),
                    TABMP_PROBE_VIEW=str(int(args.view_stream)),
+                   TABMP_PROBE_LIVE=str(len(seats)),
                    TABMP_PROBE_BASELINE=str(int(args.baseline)), TABMP_PROBE_PACED=str(int(args.paced)))
         runner = Path(__file__).with_name('run-headless.sh')
-        with (work / 'console.log').open('xb') as log:
+        with (work / 'console.log').open('xb') as log, live_readers(work, args.live_view, seats, ticks, ack_ms):
             subprocess.run(['bash', runner, args.game, work, str(ticks), '--benchmark'],
                            env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
         verify(work, ticks, events, final, args.workers, args.baseline, args.paced, args.cold, args.smooth,
-               args.view_stream)
-    except (OSError, ValueError, csv.Error, subprocess.CalledProcessError) as exc:
+               args.view_stream, seats, ack_ms)
+    except (OSError, ValueError, csv.Error, subprocess.SubprocessError) as exc:
         parser.exit(1, f'Benchmark failed: {exc}\n')
 
 

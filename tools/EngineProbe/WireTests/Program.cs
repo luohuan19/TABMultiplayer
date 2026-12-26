@@ -355,6 +355,7 @@ static partial class Program
         SeatInterpolationTests.Run();
         EntityTests.Run();
         ViewDeltaTests.Run();
+        ViewLiveTests.Run();
         RoomChecks();
         MayorCodec();
         MayorElections();

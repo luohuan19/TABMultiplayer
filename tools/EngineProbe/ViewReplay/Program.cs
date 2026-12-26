@@ -7,6 +7,7 @@ using TABMP.MP;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args.Length > 0 && args[0] == "--") args = args[1..];
+if (args.Length > 0 && args[0] == "--live") return LiveReader.Run(args);
 int tps = 0;
 if ((args.Length != 2 && args.Length != 4) ||
     !int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out int ticks) ||

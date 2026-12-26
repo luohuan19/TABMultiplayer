@@ -11,7 +11,7 @@ internal static class ViewDelta
 {
     const uint Magic = 0x31564d54; // TMV1, little endian
     const int Header = 40;
-    const int MaxRows = 262144;
+    internal const int MaxRows = 262144;
     internal const int MaxBytes = 8 * 1024 * 1024;
     const byte Copy = 0, Remove = 1, Insert = 2, Move = 3, ShortCopy = 32;
 

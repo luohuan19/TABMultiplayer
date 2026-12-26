@@ -4,12 +4,15 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import struct
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
 from authority import START
-from benchmark import check_journal, intervals, main, prepare, read_commands, read_timings, read_view, summary, verify
+from benchmark import (check_journal, intervals, live_readers, main, prepare, read_commands, read_live,
+                       read_timings, read_view, summary, verify)
 from check_replay import ROW
 from roundtrip import BATCH, COMMAND, ENTITY, HEADER
 
@@ -20,6 +23,9 @@ SMOOTH = 'PACE SMOOTH advanced=1 maxLeadUs=7000'
 VIEW_FIELDS = 'tick,rows,bytes,encode_us,decode_us\n'
 VIEW_HASH = 3554543661169652019  # One all-zero entity.
 VIEW_KEY = struct.pack('<i4sqqQQi20x', 60, b'TMV1', 0, -1, 0, VIEW_HASH, 1)
+LIVE_HEADER = 'seat,frames,keys,skipped,final,count,hash,bytes,max_queue,connections,nacks\n'
+PUBLISH = 'VIEW PUBLISH ticks=2 p95Us=81 maxUs=81'
+LIVE_HASH = '0123456789ABCDEF'
 
 
 def copy_frame(tick):
@@ -92,6 +98,7 @@ class BenchmarkTest(TestCase):
                 self.assertEqual(kwargs['env']['TABMP_PROBE_SMOOTH'], str(int(smooth)))
                 view = '--view-stream' in extra
                 self.assertEqual(kwargs['env']['TABMP_PROBE_VIEW'], str(int(view)))
+                self.assertEqual(kwargs['env']['TABMP_PROBE_LIVE'], '0')
                 mode = ' '.join(f'{k}={v}' for k, v in zip(settings, values))
                 replay = self.result(work, mode, prep + ('\n' + SMOOTH if smooth else ''))
                 if view:
@@ -100,7 +107,7 @@ class BenchmarkTest(TestCase):
 
             argv = ['benchmark', str(self.root), str(self.world), str(self.root), *extra]
             with patch('sys.argv', argv), patch('benchmark.subprocess.run', run), redirect_stdout(StringIO()) as out, \
-                    patch.dict('os.environ', TABMP_PROBE_VIEW='1'):
+                    patch.dict('os.environ', TABMP_PROBE_VIEW='1', TABMP_PROBE_LIVE='6'):
                 main()
                 self.assertIn(prep, out.getvalue())
                 self.assertEqual(SMOOTH in out.getvalue(), '--smooth' in extra)
@@ -113,6 +120,169 @@ class BenchmarkTest(TestCase):
                 self.assertNotIn('INTERVAL', out.getvalue())
         self.assertEqual(len(list(self.root.glob('benchmark-*'))), len(cases))
         self.assertEqual((self.journal / 'hashes.bin').read_bytes(), self.hashes)
+
+    def test_live_options_and_short_fault_journal(self):
+        dll = self.root / 'ViewReplay.dll'
+        dll.touch()
+        base = ['benchmark', str(self.root), str(self.world), str(self.root)]
+        live = ['--live-view', str(dll)]
+        for extra in (live, ['--view-seats', 'clean'], ['--paced', '--live-view', 'missing.dll'],
+                      ['--view-ack-ms', '0'], ['--paced', *live, '--view-ack-ms', '50'],
+                      ['--paced', *live, '--view-seats', 'clean,drop', '--view-ack-ms', '160'],
+                      *(['--paced', *live, '--view-seats', 'clean', '--view-ack-ms', delay]
+                        for delay in ('-1', '161', '1.5')),
+                      *(['--paced', *live, flag] for flag in ('--cold', '--baseline', '--view-stream')),
+                      *(['--paced', *live, '--view-seats', modes] for modes in
+                        ('', 'unknown', 'clean,', 'clean,clean,clean,clean,clean,clean,clean'))):
+            with self.subTest(extra=extra), patch('sys.argv', base + extra), redirect_stderr(StringIO()), \
+                    self.assertRaises(SystemExit) as failure:
+                main()
+            self.assertEqual(failure.exception.code, 2)
+        with patch('sys.argv', base + live + ['--paced']), patch('benchmark.subprocess.Popen') as start, \
+                redirect_stdout(StringIO()), redirect_stderr(StringIO()) as error, self.assertRaises(SystemExit):
+            main()
+        self.assertIn('at least 240 ticks', error.getvalue())
+        start.assert_not_called()
+
+    def test_live_ack_delay_must_match_every_clean_reader(self):
+        dll = self.root / 'ViewReplay.dll'
+        dll.touch()
+        for delay in (0, 1, 160):
+            argv = ['benchmark', str(self.root), str(self.world), str(self.root), '--paced',
+                    '--live-view', str(dll), '--view-seats', 'clean,clean', '--view-ack-ms', str(delay)]
+            suffix = f' ackMs={delay}' if delay else ''
+
+            def engine(args, **kwargs):
+                work = args[3]
+                replay = self.result(work, 'workers=0 baseline=0 paced=1', WARM + '\n' + PUBLISH)
+                (replay / 'view-live.csv').write_text(
+                    LIVE_HEADER + ''.join(f'{n},2,1,0,1,1,{LIVE_HASH},113,1,1,0\n' for n in (1, 2)))
+                for n in (1, 2):
+                    (work / f'view-seat-{n}.log').write_text(
+                        f'LIVE seat={n} mode=clean frames=2 keys=1 skipped=0 fault=-1 recovered=-1 '
+                        f'final=1 count=1 hash={LIVE_HASH}{suffix}\n')
+
+            with self.subTest(delay=delay), patch('sys.argv', argv), patch('benchmark.subprocess.Popen') as start, \
+                    patch('benchmark.subprocess.run', engine), redirect_stdout(StringIO()) as output:
+                start.return_value.__enter__.return_value.wait.return_value = 0
+                main()
+            self.assertEqual(start.call_count, 2)
+            for call in start.call_args_list:
+                self.assertEqual(call.args[0][6:], ['clean', str(delay)] if delay else ['clean'])
+            self.assertEqual(output.getvalue().count(' ackMs='), 2 if delay else 0)
+            work = start.call_args.args[0][3]
+            log = work / 'view-seat-2.log'
+            log.write_text(log.read_text().split(' ackMs=')[0].strip() + ' ackMs=99\n')
+            with self.assertRaisesRegex(ValueError, 'Live reader 2'):
+                read_live(work / 'replay-new', 2, ['clean', 'clean'], delay)
+            if delay:
+                log.write_text(log.read_text().split(' ackMs=')[0])
+                with self.assertRaisesRegex(ValueError, 'Live reader 2'):
+                    read_live(work / 'replay-new', 2, ['clean', 'clean'], delay)
+
+    def test_live_children_started_before_engine_and_verified_before_match(self):
+        dll = self.root / 'ViewReplay.dll'
+        dll.touch()
+        seats = ['clean'] * 6
+        argv = ['benchmark', str(self.root), str(self.world), str(self.root), '--paced',
+                '--live-view', str(dll), '--view-seats', ','.join(seats)]
+        launch = subprocess.Popen
+        processes = []
+
+        def reader(args, **kwargs):
+            seat = len(processes) + 1
+            self.assertEqual(args[:3], ['dotnet', dll, '--live'])
+            self.assertEqual(args[4:], [str(seat), '2', 'clean'])
+            self.assertEqual(Path(kwargs['stdout'].name), args[3] / f'view-seat-{seat}.log')
+            self.assertEqual(Path(kwargs['stdout'].name).stat().st_mode & 0o777, 0o600)
+            line = (f'LIVE seat={seat} mode=clean frames=2 keys=1 skipped=0 fault=-1 recovered=-1 '
+                    f'final=1 count=1 hash={LIVE_HASH}')
+            child = launch([sys.executable, '-c', f'print({line!r})'], **kwargs)
+            processes.append(child)
+            return child
+
+        def engine(args, **kwargs):
+            self.assertEqual(len(processes), 6)
+            self.assertEqual(kwargs['env']['TABMP_PROBE_LIVE'], '6')
+            replay = self.result(args[3], 'workers=0 baseline=0 paced=1', WARM + '\n' + PUBLISH)
+            (replay / 'view-live.csv').write_text(
+                LIVE_HEADER + ''.join(f'{n},2,1,0,1,1,{LIVE_HASH},113,1,1,0\n' for n in range(1, 7)),
+                encoding='utf-8-sig')
+
+        with patch('sys.argv', argv), patch('benchmark.subprocess.Popen', reader), \
+                patch('benchmark.subprocess.run', engine), redirect_stdout(StringIO()) as output:
+            main()
+        self.assertTrue(all(p.returncode == 0 for p in processes))
+        self.assertLess(output.getvalue().index('LIVE TOTAL seats=6 bytes=678 maxQueue=1'),
+                        output.getvalue().index('MATCH ticks=2'))
+        self.assertIn(PUBLISH, output.getvalue())
+        work, = self.root.glob('benchmark-*')
+        ready = work / 'replay-new' / 'view-4.ready'
+        ready.touch()
+        with self.assertRaisesRegex(ValueError, 'endpoint'):
+            verify(work, 2, [(1, 1, 2, 1)], self.final, 0, False, True, live_seats=seats)
+        ready.unlink()
+        log = work / 'replay-new' / 'probe-replay.log'
+        data = log.read_text()
+        log.write_text(data.replace('maxUs=81', 'maxUs=3'))
+        with self.assertRaisesRegex(ValueError, 'publish timings'):
+            verify(work, 2, [(1, 1, 2, 1)], self.final, 0, False, True, live_seats=seats)
+        log.write_text(data)
+        (work / 'view-seat-4.log').write_text('unexpected')
+        with redirect_stdout(StringIO()) as output, self.assertRaisesRegex(ValueError, 'Live reader 4'):
+            verify(work, 2, [(1, 1, 2, 1)], self.final, 0, False, True, live_seats=seats)
+        self.assertNotIn('MATCH', output.getvalue())
+
+    def test_live_fault_recovery_and_per_seat_counters(self):
+        replay = self.root / 'replay-live'
+        replay.mkdir()
+        modes = ['clean', 'stall', 'drop', 'corrupt', 'disconnect']
+        rows = [LIVE_HEADER]
+        for n, mode in enumerate(modes, 1):
+            skipped = [0, 43, 1, 1, 2][n-1]
+            keys = 2 if skipped else 1
+            recovered = [-1, 104, 61, 61, 62][n-1]
+            rows.append(f'{n},{480-skipped},{keys},{skipped},479,9419,{LIVE_HASH},6000000,2,'
+                        f'{2 if n == 5 else 1},{int(n in (3, 4))}\n')
+            (self.root / f'view-seat-{n}.log').write_text(
+                f'LIVE seat={n} mode={mode} frames={480-skipped} keys={keys} skipped={skipped} '
+                f'fault={60 if skipped else -1} recovered={recovered} final=479 count=9419 hash={LIVE_HASH}\n')
+        output = replay / 'view-live.csv'
+        table = ''.join(rows)
+        output.write_text(table)
+        self.assertEqual(read_live(replay, 480, modes)[-1], 'LIVE TOTAL seats=5 bytes=30000000 maxQueue=2')
+        for bad in (table.replace('seat,', 'id,'), table + rows[1], ''.join(rows[:-1]),
+                    table.replace('480,1,0', '479,1,0'), table.replace('479,9419', '480,9419'),
+                    table.replace('6000000,2', '6000000,3'), table.replace('6000000,2', '0,2'),
+                    table.replace(',2,2,0', ',2,1,0'), table.replace(',2,1,1', ',2,1,0'),
+                    table.replace(LIVE_HASH, LIVE_HASH.lower()), table.replace(LIVE_HASH, 'F'*16, 1)):
+            output.write_text(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                read_live(replay, 480, modes)
+        output.write_text(table)
+        report = self.root / 'view-seat-2.log'
+        line = report.read_text()
+        for bad in (line + line, line.replace('fault=60', 'fault=61'), line.replace('stall', 'clean'),
+                    line.replace('104', '60'), line.replace('104', '105'), line.replace('keys=2', 'keys=1')):
+            report.write_text(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                read_live(replay, 480, modes)
+
+    def test_live_process_cleanup_on_engine_error_and_drain_timeout(self):
+        for reason in ('engine', 'timeout', 'reader'):
+            with self.subTest(reason=reason), patch('benchmark.subprocess.Popen') as start:
+                reader = start.return_value.__enter__.return_value
+                reader.wait.return_value = 1
+                if reason == 'timeout':
+                    reader.wait.side_effect = subprocess.TimeoutExpired('dotnet', 0)
+                work = self.root / reason
+                work.mkdir()
+                with self.assertRaises((ValueError, subprocess.TimeoutExpired)):
+                    with live_readers(work, 'test.dll', ['clean', 'clean'], 480):
+                        if reason == 'engine':
+                            raise ValueError('engine failed')
+                self.assertEqual(reader.kill.call_count, 2)
+                self.assertEqual(start.return_value.__exit__.call_count, 2)
 
     def test_view_requires_optimized_benchmark(self):
         for option in ('--cold', '--baseline'):

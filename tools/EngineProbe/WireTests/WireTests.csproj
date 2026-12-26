@@ -22,6 +22,7 @@
     <Compile Include="../AuthorityPacing.cs" />
     <Compile Include="../EntityChecks.cs" />
     <Compile Include="../ViewDelta.cs" />
+    <Compile Include="../ViewLive.cs" />
     <Compile Include="../ViewReplay/Checksum.cs" />
     <Compile Include="../ViewReplay/ViewPoses.cs" />
     <Compile Include="$(Mod)/TABMP.MP/CmdKind.cs" />

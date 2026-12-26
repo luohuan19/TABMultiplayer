@@ -46,6 +46,7 @@ class ExtensionTest(TestCase):
         work, ticks, option = args[-3:]
         n = int(ticks)
         env = kwargs['env']
+        self.assertEqual((env['TABMP_PROBE_VIEW'], env['TABMP_PROBE_LIVE']), ('0', '0'))
         settings = ' '.join(f'{k}={env["TABMP_PROBE_" + k.upper()]}' for k in ('workers', 'baseline', 'paced'))
         self.calls.append((work.name, n, option, settings))
         inputs = START if option == '--sample' else INPUTS

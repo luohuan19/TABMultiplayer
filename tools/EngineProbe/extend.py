@@ -19,6 +19,7 @@ INPUTS = (*START, 'commands.bin', 'hashes.bin')
 
 def run(game, work, ticks, workers, *, baseline, paced=False, mode='--benchmark'):
     env = dict(os.environ, TABMP_PROBE_WORKERS=str(workers), TABMP_PROBE_COLD='0', TABMP_PROBE_SMOOTH='0',
+               TABMP_PROBE_VIEW='0', TABMP_PROBE_LIVE='0',
                TABMP_PROBE_BASELINE=str(int(baseline)), TABMP_PROBE_PACED=str(int(paced)))
     runner = Path(__file__).with_name('run-headless.sh')
     print(f'Running {work.name} for {ticks} ticks', flush=True)
