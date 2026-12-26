@@ -24,6 +24,7 @@ internal static class ReplayClock
     internal static bool Streaming { get; private set; }
     internal static bool Seat { get; private set; }
     internal static bool TestSeat { get; private set; }
+    internal static bool SmoothSeat { get; private set; }
     internal static bool Benchmark { get; private set; }
     internal static bool Extending { get; private set; }
     internal static bool Sampling { get; private set; }
@@ -43,6 +44,7 @@ internal static class ReplayClock
         Benchmark = mode == "headless-benchmark" || Extending;
         TestSeat = mode == "headless-seat";
         Seat = TestSeat || mode == "desktop-authority";
+        SmoothSeat = Seat && !TestSeat && Environment.GetEnvironmentVariable("TABMP_SEAT_CLASSIC") != "1";
         Streaming = mode == "headless-authority" || Benchmark || Seat;
         headless = (Streaming && (!Seat || TestSeat)) || warmProjectile || recording || capture || resume || recover ||
                    mode == "headless" || mode == "headless-fast";

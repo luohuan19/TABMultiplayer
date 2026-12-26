@@ -146,6 +146,7 @@ static partial class Program
     static void Main()
     {
         Pacing();
+        SeatPacingTests.Run();
         EntityTests.Run();
         RoomChecks();
         DesktopSeats();
@@ -203,6 +204,6 @@ static partial class Program
         });
 
         SixSeats();
-        Console.WriteLine("PASS  pacing, entity checks, authority protocol, room preflight and admission, desktop seats, malformed input, duplicate and six-seat backlog checks");
+        Console.WriteLine("PASS  authority and seat pacing, entity checks, authority protocol, room preflight and admission, desktop seats, malformed input, duplicate and six-seat backlog checks");
     }
 }

@@ -27,7 +27,7 @@ def prepare(root):
     (lab / 'TABMP' / 'Boot.cs').write_text(prefix + anchor + body, encoding='utf-8')
     for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe',
                  'AuthorityWire', 'AuthorityBenchmark', 'EntityChecks', 'OrderTrace', 'Extension',
-                 'AuthorityPacing', 'DesktopSeat', 'SeatConnection', 'RoomProbe'):
+                 'AuthorityPacing', 'SeatPacing', 'DesktopSeat', 'SeatConnection', 'RoomProbe'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -116,6 +116,11 @@ def prepare(root):
     for action in ('HudExecute', 'HudRightClick', 'RepairAll'):
         error = f'Log.Error("{action} capture failed", e);\n\t\t\treturn '
         patch_once(lab / 'TABMP/Patches.cs', error + 'true;', error + '!ReplayClock.Seat;')
+    # Room seats verify every tick and retain their own start/end snapshots.
+    # They never consume the replay's extra deflated history, which otherwise
+    # runs synchronously on the game thread every second.
+    patch_once(session, 'bool flag = tick % 30 == 0;',
+               'bool flag = tick % 30 == 0 && !ReplayClock.Seat && !(ReplayClock.Streaming && PlayerRoom);')
     # The normal profiler switches to serial entity updates every tenth tick.
     # Retain phase timing but keep the original path on every benchmark tick.
     patch_once(lab / 'TABMP.Sim/Profiler.cs', 'Sample = On && n % 10 == 5;',
@@ -134,14 +139,22 @@ def prepare(root):
             raise ValueError(f'Unexpected type checks in {path.name}')
         path.write_text(text.replace(check, fast), encoding='utf-8')
 
-    # A desktop frame overlaps the logic task with drawing. This clock never
-    # draws and immediately waits for each tick, so avoid a thread handoff.
+    # Only the desktop seat can interpolate an unpaced replay. Leave physics
+    # synchronous and cap the visual offset at the next simulated tick.
+    smooth = lab / 'TABMP.Sim/Smooth.cs'
+    patch_once(smooth, 'instance == null || instance.Unpaced || Driver.InTick',
+               'instance == null || Driver.InTick || (instance.Unpaced && '
+               '(!ReplayClock.SmoothSeat || Driver.TicksRun == 0))')
+    patch_once(smooth, 'Math.Min(MaxOffset,',
+               'Math.Min(ReplayClock.SmoothSeat ? Driver.TickMs : MaxOffset,')
     # Leave normal replay unchanged as an independent check of the journal.
     driver = lab / 'TABMP.Sim' / 'Driver.cs'
     before(driver, 'if (@lock is CatchUpReplay) num = 4;',
-           'if (ReplayClock.Seat) num = instance.SeatBudget;')
+           'if (ReplayClock.Seat) num = instance.SeatFrameBudget();')
     patch_once(driver, 'DeferredRanFor = i;',
                'DeferredRanFor = i;\n\t\tif (ReplayClock.Seat && !s.SeatBoundary(i)) return false;')
+    before(driver, 'List<NetCommand> list = ls.Take(i);',
+           'if (ReplayClock.SmoothSeat) VisualWallMs = s.SeatVisualStart(wallNow);', 2)
     # Reuse the driver's actual physics threshold, including the tolerance.
     # Looking ahead must not consume a step or advance the game clock.
     condition = 'tickTime - DXPhysicWorld.LastGameTimeUpdatePhysics >= 83.33323333333333'
@@ -185,7 +198,9 @@ def prepare(root):
     task = 'Task task = Task.Factory.StartNew(delegate'
     if text.count(task) != 1:
         raise ValueError('Expected one game logic task')
-    inline = 'if (ReplayClock.Streaming) { RunTick(g, i); return true; }'
+    # Keep the engine's ordinary logic task for the desktop so drawing can
+    # overlap a tick. Headless and legacy modes still execute inline.
+    inline = 'if (ReplayClock.Streaming && !ReplayClock.SmoothSeat) { RunTick(g, i); return true; }'
     driver.write_text(text.replace(task, inline + '\n\t\t' + task), encoding='utf-8')
 
     # The generic object reader only creates value types. The engine's AI

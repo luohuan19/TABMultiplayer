@@ -95,7 +95,8 @@ class IsolatedBuild(TestCase):
                         'mod/TABMP.LS2/TABMP/Patches.cs', 'mod/TABMP.LS2/TABMP/Overlay.cs',
                         'tools/EngineProbe/AuthorityBenchmark.cs', 'tools/EngineProbe/EntityChecks.cs',
                         'tools/EngineProbe/OrderTrace.cs', 'tools/EngineProbe/Extension.cs',
-                        'tools/EngineProbe/AuthorityPacing.cs',
+                        'tools/EngineProbe/AuthorityPacing.cs', 'tools/EngineProbe/SeatPacing.cs',
+                        'mod/TABMP.LS2/TABMP.Sim/Smooth.cs',
                         'mod/TABMP.LS2/TABMP.MP/Replay.cs', 'mod/TABMP.LS2/TABMP.MP/Builds.cs',
                         'mod/TABMP.LS2/TABMP.Sim/Profiler.cs', 'mod/TABMP.LS2/TABMP.Sim/Checksum.cs',
                         'tools/EngineProbe/ProbeRecording.cs',
@@ -150,7 +151,16 @@ class IsolatedBuild(TestCase):
             self.assertIn('!near && !_tileRev && _orderSeed == 0 && ReplayClock.Optimize',
                           (mod / driver).read_text())
             self.assertNotIn('EntityChecks.ScheduleTiles', (root / 'mod/TABMP.LS2' / driver).read_text())
-            self.assertIn('if (ReplayClock.Streaming) { RunTick(g, i); return true; }', (mod / driver).read_text())
+            self.assertIn('if (ReplayClock.Streaming && !ReplayClock.SmoothSeat) { RunTick(g, i); return true; }',
+                          (mod / driver).read_text())
+            self.assertIn('instance.SeatFrameBudget()', (mod / driver).read_text())
+            self.assertIn('VisualWallMs = s.SeatVisualStart(wallNow)', (mod / driver).read_text())
+            self.assertIn('!ReplayClock.Seat && !(ReplayClock.Streaming && PlayerRoom)', (mod / session).read_text())
+            self.assertTrue((mod / 'SeatPacing.cs').is_file())
+            smooth = Path('TABMP.Sim/Smooth.cs')
+            self.assertIn('!ReplayClock.SmoothSeat || Driver.TicksRun == 0', (mod / smooth).read_text())
+            self.assertIn('ReplayClock.SmoothSeat ? Driver.TickMs : MaxOffset', (mod / smooth).read_text())
+            self.assertNotIn('ReplayClock', (root / 'mod/TABMP.LS2' / smooth).read_text())
             self.assertNotIn('ReplayClock.Streaming', (root / 'mod/TABMP.LS2' / driver).read_text())
             deep = Path('TABMP.Sim/DeepState.cs')
             self.assertIn('ReplayClock.RestoringCheckpoint ?', (mod / deep).read_text())

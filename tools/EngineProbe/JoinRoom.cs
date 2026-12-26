@@ -38,10 +38,11 @@ internal static class JoinRoom
         public Seat Preview;
         public bool Tunnel => Ssh != null && IPAddress.IsLoopback(Address);
         public int Slot = 1;
-        public bool Headless, TestOrders, Compact;
+        public bool Headless, TestOrders, Compact, Classic;
 
         public void Validate()
         {
+            if (Headless && Classic) throw new ArgumentException("--classic 仅适用于桌面模式，不能与 --headless 同时使用。");
             if (Ssh != null)
             {
                 RoomTunnel.Alias(Ssh);
@@ -239,6 +240,7 @@ internal static class JoinRoom
             info.EnvironmentVariables["TABMP_ENGINE_PROBE"] = request.Headless ? "headless-seat" : "desktop-authority";
             info.EnvironmentVariables["TABMP_SEAT_ADDRESS"] = request.Address.ToString();
             info.EnvironmentVariables["TABMP_SEAT_PORT"] = Number(port);
+            if (request.Classic) info.EnvironmentVariables["TABMP_SEAT_CLASSIC"] = "1";
             if (request.TestOrders) info.EnvironmentVariables["TABMP_SEAT_ORDERS"] = "1";
             using (var child = Process.Start(info))
             {
@@ -302,13 +304,13 @@ internal static class JoinRoom
         try
         {
             const string usage = "JoinRoom.exe --game-dir <GOG> (--seat <ZIP> [--ssh <alias> | --netbird <IP>] | " +
-                                 "--ssh <alias> [--slot <1..6>] [--netbird <IP>]) [--port <1..65535>] [--compact] [--headless [--test-orders]]";
+                                 "--ssh <alias> [--slot <1..6>] [--netbird <IP>]) [--port <1..65535>] [--compact] [--classic | --headless [--test-orders]]";
             var options = new Dictionary<string, string>();
             for (int i = 0; i < args.Length; i++)
             {
                 string key = args[i];
                 if (options.ContainsKey(key)) throw new ArgumentException(usage);
-                if (key == "--headless" || key == "--test-orders" || key == "--compact") options.Add(key, "");
+                if (key == "--headless" || key == "--test-orders" || key == "--compact" || key == "--classic") options.Add(key, "");
                 else if ((key == "--game-dir" || key == "--seat" || key == "--port" || key == "--ssh" ||
                           key == "--netbird" || key == "--slot") && ++i < args.Length && args[i].Length > 0)
                     options.Add(key, args[i]);
@@ -327,7 +329,7 @@ internal static class JoinRoom
                 Slot = options.ContainsKey("--slot") ? Integer(options["--slot"], 1, 6, "席位号") : 1,
                 Port = options.ContainsKey("--port") ? options["--port"] : "",
                 Headless = options.ContainsKey("--headless"), TestOrders = options.ContainsKey("--test-orders"),
-                Compact = options.ContainsKey("--compact")
+                Compact = options.ContainsKey("--compact"), Classic = options.ContainsKey("--classic")
             };
             return Run(request, Console.Error.WriteLine, path => Console.Error.WriteLine("TABMP run " + path));
         }
@@ -348,6 +350,7 @@ internal static class JoinRoom
         readonly FlowLayoutPanel seats = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
         readonly Button clear = new Button { AutoSize = true, Text = "清除已选 ZIP" };
         readonly CheckBox compact = new CheckBox { AutoSize = true, Text = "使用 800 × 600 小窗口（默认 1280 × 720）" };
+        readonly CheckBox classic = new CheckBox { AutoSize = true, Text = "兼容模式（使用旧版绘制和追帧方式）" };
         readonly TextBox command = new TextBox { ReadOnly = true, Dock = DockStyle.Fill };
         readonly TextBox results = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, Visible = false };
         readonly Label hint = Paragraph(), status = Paragraph(), seatInfo = Paragraph();
@@ -370,7 +373,7 @@ internal static class JoinRoom
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
             AutoScroll = true;
-            ClientSize = new Size(696, 520);
+            ClientSize = new Size(696, 555);
             MinimumSize = new Size(535, 390);
             Padding = new Padding(16);
             Controls.Add(fields);
@@ -392,6 +395,7 @@ internal static class JoinRoom
             Wide(hint);
             Wide(command);
             Wide(compact);
+            Wide(classic);
             Wide(seatInfo);
             Wide(status);
             Wide(results);
@@ -466,7 +470,8 @@ internal static class JoinRoom
                 Game = game.Text.Trim().Trim('"'), Zip = zip.Text, Preview = preview,
                 Ssh = Automatic || (!Manual && zip.Text.Length == 0) ? RoomTunnel.Alias(alias.Text.Trim()) : null,
                 Address = Automatic || Manual ? IPAddress.Loopback : NetBird(address.Text.Trim()),
-                Port = Automatic ? "" : port.Text.Trim(), Slot = (int)slot.Value, Compact = compact.Checked
+                Port = Automatic ? "" : port.Text.Trim(), Slot = (int)slot.Value,
+                Compact = compact.Checked, Classic = classic.Checked
             };
         }
 

@@ -1,0 +1,126 @@
+using System;
+using TABMP.MP;
+
+// Use synthetic frame times. The tests exercise scheduling without sleeping,
+// opening a window or running the game.
+internal static class SeatPacingTests
+{
+    const double Step = 1000.0 / 30;
+
+    static void Check(bool ok, string what)
+    {
+        if (!ok) throw new Exception("Seat pacing: " + what);
+    }
+
+    static SeatPacing Start(double first)
+    {
+        var pacing = new SeatPacing();
+        Check(pacing.Ready(0, 0, 1), "tick zero delayed");
+        pacing.Took(0, 0);
+        Check(pacing.Ready(1, first, 1), "first live tick delayed");
+        pacing.Took(1, first);
+        return pacing;
+    }
+
+    static void Boundaries()
+    {
+        foreach (var (queued, budget) in new[] { (0, 1), (1, 1), (2, 2), (6, 2),
+                     (7, 3), (19, 3), (20, 6), (180, 6) })
+            Check(SeatPacing.Budget(queued) == budget, "budget for " + queued);
+
+        const double first = 12000;
+        var pacing = Start(first);
+        Check(pacing.Ready(2, first + 2, 3), "backlog not released");
+        Check(!pacing.Ready(2, first + 2, 2), "early release without backlog");
+        Check(!pacing.Ready(2, first + Step - 1.1, 1), "outside early tolerance");
+        Check(pacing.Ready(2, first + Step - 0.9, 1), "missed early tolerance");
+        // No frame is taken during these polls, even after the deadline.
+        for (int i = 34; i <= 48; i++) pacing.Ready(2, first + i, 0);
+        Check(pacing.Ready(2, first + 49, 1), "empty polls moved the deadline");
+        pacing.Took(2, first + 49);
+        Check(Math.Abs(pacing.VisualStart(first + 49) - (first + Step)) < 0.001,
+            "moderately late packet discarded the visual phase");
+        Check(!pacing.Ready(3, first + 2 * Step - 2, 1), "next tick too early");
+        double early = first + 2 * Step - 0.5;
+        Check(pacing.Ready(3, early, 1), "small delay shifted the clock");
+        pacing.Took(3, early);
+        Check(pacing.VisualStart(early) == early, "visual phase starts in the future");
+
+        foreach (int late in new[] { 99, 101 })
+        {
+            var clock = Start(0);
+            double now = Step + late;
+            Check(clock.Ready(2, now, 1), "delayed tick did not run");
+            clock.Took(2, now);
+            double expected = late < 100 ? now - 20 : now;
+            Check(Math.Abs(clock.VisualStart(now) - expected) < 0.001, "visual jump after a stall");
+            Check(clock.Ready(3, now, 1) == (late < 100), "unexpected reset at +" + late);
+            Check(clock.Ready(3, now + Step, 1), "reset did not resume");
+        }
+    }
+
+    static void Cadence(int fps)
+    {
+        // A slightly early render occasionally misses the tick. The next
+        // deadline must stay on the original 30 Hz clock over two minutes.
+        var pacing = Start(0);
+        int taken = 0;
+        for (int frame = 1; frame <= fps * 120; frame++)
+        {
+            double jitter = frame % 7 == 1 ? 2 : frame % 7 == 2 ? -2 : 0;
+            double now = frame * 1000.0 / fps + jitter;
+            if (!pacing.Ready(taken + 2, now, 1)) continue;
+            double late = now - (taken + 1) * Step;
+            Check(late >= -1.001 && late <= 1000.0 / fps + 4.001, "clock drift at " + fps + " Hz");
+            pacing.Took(taken + 2, now);
+            taken++;
+        }
+        Check(taken == 3600, "lost ticks at " + fps + " Hz");
+    }
+
+    static void NetworkBurst(int fps)
+    {
+        // Ordered TCP delivery, including a half-second gap and a burst,
+        // then exactly paced traffic. The last packet has no successor.
+        int[] delays = { 0, 9, 25, 1, 39, 0 };
+        var arrivals = new double[150];
+        for (int i = 0; i < arrivals.Length; i++)
+        {
+            double due = (i + 1) * Step;
+            double arrive = due < 1000 ? due + delays[i % delays.Length] : Math.Max(1500, due);
+            arrivals[i] = i == 0 ? arrive : Math.Max(arrive, arrivals[i - 1]);
+        }
+        var pacing = Start(0);
+        int delivered = 0, taken = 0, peak = 0, largestBatch = 0;
+        for (int frame = 1; frame <= fps * 5.15; frame++)
+        {
+            double now = frame * 1000.0 / fps;
+            while (delivered < arrivals.Length && arrivals[delivered] <= now) delivered++;
+            int buffered = delivered - taken;
+            peak = Math.Max(peak, buffered);
+            int budget = SeatPacing.Budget(buffered);
+            int batch = 0;
+            while (batch < budget && delivered > taken && pacing.Ready(taken + 2, now, delivered - taken))
+            {
+                pacing.Took(taken + 2, now);
+                taken++;
+                batch++;
+            }
+            largestBatch = Math.Max(largestBatch, batch);
+            // With three frames buffered the clock must release at least one.
+            if (now >= 2000) Check(delivered - taken <= 2, "backlog persisted after network recovered");
+        }
+        Check(peak >= 15 && largestBatch == 3, "half-second burst was not drained in bounded batches");
+        Check(taken == arrivals.Length, "last queued ticks did not drain");
+    }
+
+    internal static void Run()
+    {
+        Boundaries();
+        foreach (int fps in new[] { 60, 75, 120, 144 })
+        {
+            Cadence(fps);
+            NetworkBurst(fps);
+        }
+    }
+}
