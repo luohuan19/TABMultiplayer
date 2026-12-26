@@ -40,15 +40,21 @@ static class Program
         finally { server.Stop(); }
     }
 
-    static void BadClient(Action<BinaryWriter> send)
+    static void BadClient(Action<BinaryWriter> send, bool verified = true)
     {
         Pair((host, client) =>
         {
             using var peer = new Peer(host, 1, 20);
             peer.Start();
-            send(new BinaryWriter(client.GetStream()));
+            var writer = new BinaryWriter(client.GetStream());
+            if (verified)
+            {
+                peer.Publish(0, 42, Complete(0, 42, new List<NetCommand>()));
+                Ack(writer, 0, 42);
+            }
+            send(writer);
             Require(SpinWait.SpinUntil(() => peer.Failure != null, 2000));
-            Require(peer.VerifiedTick == -1 && peer.Take() == null);
+            Require(peer.VerifiedTick == (verified ? 0 : -1) && peer.Take() == null);
         });
     }
 
@@ -134,29 +140,37 @@ static class Program
         Pair((host, client) =>
         {
             var tickets = new[] { Guid.NewGuid(), Guid.NewGuid() };
-            Join(client, tickets[1], 100, 10, 20);
-            Require(Identify(host, tickets, 100, 10, 20) == 1);
-            Join(client, tickets[0], 100, 10, 20);
-            Reject(() => Identify(host, tickets, 100, 9, 20));
+            var digest = new byte[32];
+            Reject(() => Join(client, tickets[1], 100, new byte[31], 20));
+            Join(client, tickets[1], 100, digest, 20);
+            Require(Identify(host, tickets, 100, digest, 20) == 1);
+            Join(client, tickets[0], 100, digest, 20);
+            digest[31] = 1;
+            Reject(() => Identify(host, tickets, 100, digest, 20));
         });
         BadClient(w => Submit(w, 1, CmdKind.TestEnd, new byte[69]));
         BadClient(w => Submit(w, 2, CmdKind.HudRightClick, new byte[69]));
         BadClient(w => Submit(w, 1, CmdKind.HudRightClick, new byte[4096]));
+        BadClient(w => Ack(w, 0, 42), false);
+        BadClient(w => Submit(w, 1, CmdKind.HudRightClick, new byte[69]), false);
         BadClient(w => Ack(w, 0, 42));
 
         Pair((host, client) =>
         {
-            using var peer = new Peer(host, 2, 1);
+            using var peer = new Peer(host, 2, 2);
             peer.Start();
             var writer = new BinaryWriter(client.GetStream());
+            var start = Complete(0, 42, new List<NetCommand>());
+            peer.Publish(0, 42, start);
+            Require(Decode(new BinaryReader(client.GetStream()).ReadBytes(start.Length)).Count == 0);
+            Ack(writer, 0, 42);
             for (int i = 0; i < 2; i++) Submit(writer, 1, CmdKind.HudRightClick, new byte[69]);
             Require(SpinWait.SpinUntil(() => peer.Duplicates == 1, 2000));
             Require(peer.Take()?.Player == 2 && peer.Take() == null);
-            peer.Publish(0, 42, frame);
-            Require(Decode(new BinaryReader(client.GetStream()).ReadBytes(frame.Length)).Count == 1);
-            Ack(writer, 0, 43);
+            peer.Publish(1, 42, Complete(1, 42, new List<NetCommand>()));
+            Ack(writer, 1, 43);
             Require(SpinWait.SpinUntil(() => peer.Failure != null, 2000));
-            Require(peer.VerifiedTick == -1);
+            Require(peer.VerifiedTick == 0);
         });
 
         SixSeats();

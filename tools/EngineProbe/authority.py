@@ -145,6 +145,13 @@ def progress(rows, ticks, players):
         raise ValueError('Slow client never caught up during play')
     return first, last, healthy, recovered
 
+def verify_start(log, events, players, checksum):
+    expected = f'AUTH START verified={players} tick=0 hash={checksum:016X}'
+    starts = re.findall(r'AUTH START [^\r\n]*', log)
+    if starts != [expected] or any(e[0] == 0 for e in events):
+        raise ValueError('Initial verification missing or a command ran before admission')
+
+
 def verify_orders(logs, events, ticks):
     accepted = matches(r'AUTH ACCEPT tick=(\d+) slot=(\d+) request=(\d+) seq=(\d+) kind=(\d+)', logs[0])
     if ([(t, s, k, n) for t, s, _, n, k in accepted] != events or
@@ -188,6 +195,8 @@ def verify(room, ticks, players):
             if final != (run / 'probe-replayed.bin').read_bytes():
                 raise ValueError(f'Slot {slot} final snapshot differs')
     events = read_hud((runs[0] / 'commands.bin').read_bytes(), ticks)
+    with (runs[0] / 'hashes.bin').open('rb') as f:
+        verify_start(logs[0], events, players, ROW.unpack(f.read(ROW.size))[1])
     verify_orders(logs, events, ticks)
     stalled = matches(r'AUTH STALL after=(\d+) elapsedMs=(\d+)', logs[-1])
     if len(stalled) != 1 or stalled[0][0] != ticks // 3 or stalled[0][1] < 490:

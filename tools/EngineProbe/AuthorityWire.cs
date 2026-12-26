@@ -1,9 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
-using System.Net;
+using System.Linq;
 using System.Net.Sockets;
 using System.Threading;
 using TABMP.Net;
@@ -17,7 +16,7 @@ internal static class AuthorityWire
     internal const int MaxPlayers = 6;
     internal const int Window = 180;
     internal const int LobbyMs = 180000;
-    const int Magic = 0x01424154; // TAB, experiment 1
+    const int Magic = 0x02424154; // TAB, experiment 2
     const byte Input = 1, Verified = 2;
 
     internal static void Configure(TcpClient socket)
@@ -26,8 +25,9 @@ internal static class AuthorityWire
         socket.ReceiveTimeout = socket.SendTimeout = 10000;
     }
 
-    internal static void Join(TcpClient socket, Guid ticket, ulong seed, ulong start, long ticks)
+    internal static void Join(TcpClient socket, Guid ticket, ulong seed, byte[] start, long ticks)
     {
+        if (start.Length != 32) throw new InvalidDataException("Invalid starting world digest");
         var w = new BinaryWriter(socket.GetStream());
         w.Write(Magic);
         w.Write(ticket.ToByteArray());
@@ -36,12 +36,12 @@ internal static class AuthorityWire
         w.Write(ticks);
     }
 
-    internal static int Identify(TcpClient socket, Guid[] tickets, ulong seed, ulong start, long ticks)
+    internal static int Identify(TcpClient socket, Guid[] tickets, ulong seed, byte[] start, long ticks)
     {
         var r = new BinaryReader(socket.GetStream());
         if (r.ReadInt32() != Magic) throw new InvalidDataException("Unknown protocol");
         int seat = Array.IndexOf(tickets, new Guid(Exact(r, 16)));
-        if (seat < 0 || r.ReadUInt64() != seed || r.ReadUInt64() != start || r.ReadInt64() != ticks)
+        if (seat < 0 || r.ReadUInt64() != seed || !Exact(r, 32).SequenceEqual(start) || r.ReadInt64() != ticks)
             throw new InvalidDataException("Seat or starting world differs");
         return seat;
     }
@@ -183,6 +183,7 @@ internal static class AuthorityWire
                     continue;
                 }
                 if (message != Input) throw new InvalidDataException("Unknown client message");
+                if (VerifiedTick < 0) throw new InvalidDataException("Input before start verification");
                 uint id = r.ReadUInt32();
                 ushort kind = r.ReadUInt16();
                 var data = ReadHud(r, kind);

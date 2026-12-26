@@ -19,6 +19,7 @@ internal static class ReplayClock
     static bool headless;
     static bool recording;
     static bool capture, resume, recover;
+    static bool warmProjectile;
     internal static bool RestoringCheckpoint => resume;
     internal static bool Streaming { get; private set; }
 
@@ -29,8 +30,10 @@ internal static class ReplayClock
         capture = mode == "headless-capture";
         resume = mode == "headless-resume";
         recover = mode == "headless-recover";
+        warmProjectile = mode == "headless-warm-projectile";
         Streaming = mode == "headless-authority";
-        headless = Streaming || recording || capture || resume || recover || mode == "headless" || mode == "headless-fast";
+        headless = Streaming || warmProjectile || recording || capture || resume || recover ||
+                   mode == "headless" || mode == "headless-fast";
         if (!headless && mode != "clock" && mode != "clock-fast") return;
         if (cfg.Mode != (recording ? Mode.Record : Mode.Replay) || cfg.MaxTicks <= 0 || cfg.MaxTicks > 100000 ||
             cfg.LiveInput || cfg.CameraJitter != 0 || !cfg.QuitAtEnd || cfg.ResultDialog)
@@ -82,6 +85,18 @@ internal static class ReplayClock
         long first = Driver.TicksRun;
         if (first != 0)
             throw new InvalidOperationException($"Replay advanced {first} ticks before takeover");
+        if (warmProjectile)
+        {
+            // A template created on the first shot can consume a simulation ID
+            // on a tile worker. Compare a cold process with one that already
+            // has the template, without changing the recorded ID or commands.
+            long nextId = SimContext.NextId;
+            if (SimContext.InSim || Session.Instance.Coop ||
+                !(G.M("ZX.Entities.Proyectile::smethod_0").Invoke(null, null) is DXEntityTemplate) ||
+                SimContext.NextId != nextId)
+                throw new InvalidOperationException("Unexpected projectile template initialization");
+            Log.Info($"CLOCK PROBE projectile template ready before tick 0, NextId={nextId}");
+        }
         if (accelerated) Session.Instance.Cfg.Fast = true;
         if (recording) ProbeRecording.Begin(Session.Instance);
         long handoff = -1;

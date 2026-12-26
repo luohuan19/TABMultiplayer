@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Threading;
 using DXVision;
 using TABMP.Game;
@@ -29,8 +30,10 @@ public sealed partial class Session
             throw new InvalidOperationException("Expected an empty, tick-zero authority run");
 
         string room = Path.GetDirectoryName(_recDir);
-        ulong initial = Checksum.Take(-1).Hash;
-        Log.Info($"AUTH READY slot={slot} players={players} start={initial:X16}");
+        var loaded = Checksum.Take(-1);
+        File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
+        byte[] initial = StartingWorld(loaded);
+        Log.Info($"AUTH READY slot={slot} players={players} start={loaded.Hash:X16}");
         if (slot == 0) Serve(game, room, players, initial, limit);
         else Follow(game, room, slot, players, initial, limit);
 
@@ -41,6 +44,25 @@ public sealed partial class Session
         Log.Info($"AUTH COMPLETE ticks={limit} slot={slot}");
         Diag.Shutdown("authority probe complete");
         Environment.Exit(0);
+    }
+
+    // Production totals can still be transient after loading. Require identical
+    // files, entity IDs, types, positions and next ID up front. Verify the full
+    // checksum (including production) on tick zero before applying any input.
+    byte[] StartingWorld(Checksum.Snapshot loaded)
+    {
+        using var hash = SHA256.Create();
+        using var data = new MemoryStream();
+        using var w = new BinaryWriter(data);
+        foreach (var name in new[] { "header.txt", "session.zxsav", "session.zxcheck", "start.bin", "grid.bin" })
+        {
+            using var input = File.OpenRead(Path.Combine(_recDir, name));
+            w.Write(hash.ComputeHash(input));
+        }
+        w.Write(loaded.Count);
+        w.Write(loaded.EntityHash);
+        w.Write(loaded.Globals[0]);
+        return hash.ComputeHash(data.ToArray());
     }
 
     ulong AuthorityStep(DXGame game, long tick, List<NetCommand> orders)
@@ -61,6 +83,8 @@ public sealed partial class Session
         if (state == null || Driver.TicksRun != tick + 1 || Driver.DeferredRanFor != tick + 1 ||
             _compared != tick + 1 || EndGame.Active)
             throw new InvalidOperationException($"Incomplete boundary at {tick}");
+        if (tick == 0)
+            File.WriteAllBytes(Path.Combine(_runDir, "probe-start.bin"), Checksum.Serialize(state));
         return state.Hash;
     }
 
@@ -76,7 +100,7 @@ public sealed partial class Session
         }
     }
 
-    static void Lobby(string room, AuthorityWire.Peer[] peers, ulong initial, long limit)
+    static void Lobby(string room, AuthorityWire.Peer[] peers, byte[] initial, long limit)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         var tickets = new Guid[peers.Length];
@@ -119,7 +143,7 @@ public sealed partial class Session
         Log.Info($"CLOCK PROBE tick={ticks} advanced={ticks} elapsedMs={clock.ElapsedMilliseconds}");
     }
 
-    void Serve(DXGame game, string room, int players, ulong initial, long limit)
+    void Serve(DXGame game, string room, int players, byte[] initial, long limit)
     {
         var peers = new AuthorityWire.Peer[players];
         try
@@ -156,6 +180,13 @@ public sealed partial class Session
                 }
                 foreach (var peer in peers) peer.Publish(tick, hash, packet);
                 csv.WriteLine($"{tick},{clock.ElapsedMilliseconds}," + string.Join(",", peers.Select(p => p.VerifiedTick)));
+                if (tick == 0)
+                {
+                    WaitFor(() => peers.Any(p => p.Failure != null) || peers.All(p => p.VerifiedTick == 0), 15000);
+                    if (peers.Any(p => p.Failure != null)) throw new InvalidDataException("Start verification failed");
+                    Log.Info($"AUTH START verified={players} tick=0 hash={hash:X16}");
+                    due = clock.Elapsed.TotalMilliseconds + 1000.0 / 30;
+                }
             }
             ReportElapsed(clock, limit);
             // The final drain is outside the measured simulation. A lost seat
@@ -174,7 +205,7 @@ public sealed partial class Session
         }
     }
 
-    void Follow(DXGame game, string room, int slot, int players, ulong initial, long limit)
+    void Follow(DXGame game, string room, int slot, int players, byte[] initial, long limit)
     {
         string path = TicketPath(room, slot);
         WaitFor(() => File.Exists(path), AuthorityWire.LobbyMs);
@@ -205,6 +236,7 @@ public sealed partial class Session
                 var orders = AuthorityWire.Receive(r, tick, players, ref sequence, out ulong expected);
                 if (tick == 0)
                 {
+                    if (orders.Count != 0) throw new InvalidDataException("Orders before start verification");
                     socket.ReceiveTimeout = 10000;
                     clock.Start();
                 }

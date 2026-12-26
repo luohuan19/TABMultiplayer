@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 if [[ ( $# != 3 && $# != 4 ) || ! $3 =~ ^[1-9][0-9]{0,5}$ ]] || (( 10#$3 > 100000 )); then
-    echo "Usage: $0 GAME_DIRECTORY RECORDING_COPY TICKS [--fast|--record|--capture|--resume|--recover|--authority] (1..100000)" >&2
+    echo "Usage: $0 GAME_DIRECTORY RECORDING_COPY TICKS [--fast|--record|--capture|--resume|--recover|--authority|--warm-projectile] (1..100000)" >&2
     exit 2
 fi
 
@@ -14,7 +14,7 @@ ticks=$3
 start=0
 case ${4:-} in
     '') export TABMP_ENGINE_PROBE=headless ;;
-    --fast|--record|--capture|--recover|--resume|--authority) export TABMP_ENGINE_PROBE="headless-${4:2}" ;;
+    --fast|--record|--capture|--recover|--resume|--authority|--warm-projectile) export TABMP_ENGINE_PROBE="headless-${4:2}" ;;
     *) echo 'Unknown probe mode' >&2; exit 2 ;;
 esac
 if [[ ${4:-} == --resume || ${4:-} == --recover ]]; then
@@ -87,4 +87,7 @@ log="$bin/logs/TABMP_replay_woven_$instance.log"
 cp "$log" "${results[0]%/*}/probe-replay.log"
 if (( status )); then exit "$status"; fi
 if [[ ${4:-} == --authority ]]; then exit 0; fi  # authority.py compares independent runs.
+if [[ ${4:-} == --warm-projectile ]]; then
+    grep -q 'CLOCK PROBE projectile template ready before tick 0, NextId=' "$log" || exit 1
+fi
 python3 "$here/check_replay.py" "$recording/hashes.bin" "${results[0]}" "$ticks" --start "$start" --headless-log "$log"

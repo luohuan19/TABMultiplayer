@@ -4,10 +4,20 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from authority import START, prepare_seat, progress, verify_orders
+from authority import START, prepare_seat, progress, verify_orders, verify_start
 
 
 class AuthorityTest(TestCase):
+    def test_first_tick_requires_every_seat_and_the_recorded_hash_before_orders(self):
+        start = '[INF] AUTH START verified=2 tick=0 hash=000000000000002A\r\n'
+        verify_start(start, [(1, 1, 2, 1)], 2, 42)
+        for log in ('', start + start, start.replace('verified=2', 'verified=1'),
+                    start.replace('tick=0', 'tick=1'), start.replace('2A', '2B')):
+            with self.assertRaises(ValueError):
+                verify_start(log, [], 2, 42)
+        with self.assertRaises(ValueError):
+            verify_start(start, [(0, 1, 2, 1)], 2, 42)
+
     def test_only_starting_state_is_available(self):
         with TemporaryDirectory() as directory:
             room = Path(directory)
