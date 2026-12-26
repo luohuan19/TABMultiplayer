@@ -1,0 +1,261 @@
+"""Prepare a separate diagnostic build tree without changing the regular Mod."""
+
+import shutil
+import tempfile
+from pathlib import Path
+import prepare_interpolation
+
+
+def prepare(root):
+    mod = root / 'mod' / 'TABMP.LS2'
+    boot = (mod / 'TABMP' / 'Boot.cs').read_text(encoding='utf-8')
+    anchor = 'private static void InstallHarness(Assembly game, Config cfg)'
+    prefix, body = boot.split(anchor)
+    hook = 'Patches.Install();'
+    if body.count(hook) != 1:
+        raise ValueError('Expected one patch installation in InstallHarness')
+    probes = ('SceneDrawProbe', 'ReplayClock')
+    body = body.replace(hook, hook + ''.join(f'\n\t\t{name}.Install(cfg);' for name in probes))
+
+    output = root / 'dist'
+    output.mkdir(exist_ok=True)
+    project = Path(tempfile.mkdtemp(prefix='engine-probe-', dir=output))
+    for name in ('TABMP.LS2', 'TABMP.LS2.Launcher'):
+        shutil.copytree(root / 'mod' / name, project / 'mod' / name,
+                        ignore=shutil.ignore_patterns('bin', 'obj', 'logs', 'runs'))
+
+    lab = project / 'mod' / 'TABMP.LS2'
+    (lab / 'TABMP' / 'Boot.cs').write_text(prefix + anchor + body, encoding='utf-8')
+    for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe',
+                 'AuthorityWire', 'AuthorityBenchmark', 'EntityChecks', 'OrderTrace', 'Extension',
+                 'AuthorityPacing', 'SeatPacing', 'SeatFrameStats', 'SeatFrameLimiter',
+                 'DesktopSeat', 'SeatConnection', 'RoomProbe'):
+        shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
+
+    # Reuse the normal bot's order builders, without running its co-op timers.
+    bot = lab / 'TABMP.MP' / 'Bot.cs'
+    text = bot.read_text(encoding='utf-8')
+    if text.count('public static class Bot\n') != 1:
+        raise ValueError('Expected one Bot declaration')
+    bot.write_text(text.replace('public static class Bot\n', 'public static partial class Bot\n'),
+                   encoding='utf-8')
+
+    # Reuse the normal save loader and HUD builders. Streaming starts with no
+    # recorded commands or hashes and releases only one completed tick at a time.
+    session = lab / 'TABMP.MP' / 'Session.cs'
+    text = session.read_text(encoding='utf-8')
+    for anchor, extra in [
+        ('_lastTick = ((_refHashes.Count == 0) ? (-1) : _refHashes.Keys.Max());',
+         'if (ReplayClock.Streaming) _lastTick = Cfg.MaxTicks - 1;'),
+        ('public void QueueCommand(CmdKind kind, byte[] data)\n\t{',
+         'if (ProbeSubmit != null) { ProbeSubmit(kind, data); return; }'),
+    ]:
+        if text.count(anchor) != 1:
+            raise ValueError(f'Expected one Session hook for {anchor}')
+        text = text.replace(anchor, anchor + '\n\t\t' + extra)
+    session.write_text(text, encoding='utf-8')
+
+    def patch_once(path, old, new):
+        text = path.read_text(encoding='utf-8')
+        if text.count(old) != 1:
+            raise ValueError(f'Unexpected {path.name} hook: {old}')
+        path.write_text(text.replace(old, new), encoding='utf-8')
+
+    # Supply commands to the benchmark one tick at a time via AuthorityStep.
+    preload = 'Lock.Preload(_refCmds.Where('
+    patch_once(session, preload,
+               'if (ReplayClock.Seat) Lock.Preload(new Dictionary<long, List<NetCommand>>(), -1L);\n'
+               '\t\telse if (!ReplayClock.Benchmark) ' + preload)
+
+    # A seat loads a replay's initial world but has no precommitted frames.
+    # Never fall through to the replay's success path on disconnect or quit.
+    def before(file, anchor, code, tabs=3):
+        patch_once(file, anchor, code + '\n' + '\t' * tabs + anchor)
+
+    # A room ZIP is an external input even though it uses the replay loader.
+    save_filter = lab / 'TABMP.Net/SaveFilter.cs'
+    patch_once(save_filter, 'public static volatile bool Enforce;',
+               'internal static bool Installed;\n\tpublic static volatile bool Enforce;')
+    before(save_filter, 'Log.Info("Save filter: installed', 'Installed = true;', 2)
+    patch_once(session, 'SaveFilter.Enforce = IsClient && Cfg.SaveFilter;',
+               'SaveFilter.Enforce = ReplayClock.Seat || (IsClient && Cfg.SaveFilter);')
+    before(session, 'Log.Error("Loading failed", ex.InnerException ?? ex);',
+           'if (ReplayClock.Seat) FailSeat(ex.InnerException ?? ex);')
+    before(session, 'SetStatus("Loading the start state failed',
+           'if (ReplayClock.Seat) FailSeat(new TimeoutException("Seat load timed out"));')
+    before(session, 'Log.Error("Applying the recorded start state failed", ex);',
+           'if (ReplayClock.Seat) FailSeat(ex);')
+    patch_once(session, 'if (_replay != null && (missing != 0 || extra != 0))',
+               'if ((_replay != null || ReplayClock.Seat) && (missing != 0 || extra != 0))')
+    before(session, 'Log.Info("World grid vs the recording: " + text4);',
+           'if (ReplayClock.Seat && (text4.Contains("missing or") || text4.Contains("not fixed") || '
+           'text4.Contains("no terrain resource map") || !text4.Contains(": grid "))) '
+           'throw new InvalidDataException("Incompatible seat grid: " + text4);')
+    before(session, 'CopyStartFile(Path.Combine(_recDir, "session.zxsav"),',
+           'if (ReplayClock.Seat) CheckSeatSaveDirectory(path);', 4)
+    patch_once(session, 'File.Copy(src, dst, overwrite: true);',
+               'File.Copy(src, dst, overwrite: !ReplayClock.Seat);')
+    before(session, 'Log.Error("Reading the recording failed", ex);',
+           'if (ReplayClock.Seat) FailSeat(ex);')
+    before(session, 'long num = Math.Min(_lastTick, _stopAt);',
+           'if (ReplayClock.Seat) return;')
+    before(session, 'ShowNotice($"TABMP REPLAY of ',
+           'if (ReplayClock.Seat) return;', 2)
+    before(session, 'if (s == null || !s.Coop || s.Replaying || Replay.Active || SimContext.InSim)',
+           'if (ReplayClock.Seat && !Replay.Active && !SimContext.InSim) return s?.AcceptSeatOrders != true;')
+    patch_once(session, 'if (State == SessionState.Running && Replaying)',
+               'if (State == SessionState.Running && Replaying && !ReplayClock.Seat)')
+    patch_once(session, 'private void End(string why)\n\t{',
+               'private void End(string why)\n\t{\n\t\tif (ReplayClock.Seat) CloseSeat();')
+    before(lab / 'TABMP/Overlay.cs', 'StringBuilder stringBuilder = new StringBuilder();',
+           'if (ReplayClock.Seat) return instance.SeatStatus;', 2)
+    # Only the smooth desktop's compact status line needs a smaller texture.
+    # Notices, the player list, and the classic two-line status keep their size.
+    patch_once(lab / 'TABMP/Overlay.cs', '_infoW = 560f * _scale;',
+               '_infoW = (ReplayClock.SmoothSeat ? 360f : 560f) * _scale;')
+    # Reject cancel actions unsupported by this protocol and fail closed if
+    # capture fails. Neither case may mutate a single replica on its own.
+    queue = lab / 'TABMP.MP/Queue.cs'
+    for args in ('CancelCurrentPrefix(object __instance)', 'CancelQueuedPrefix(object __instance, int __0)'):
+        head = 'private static bool ' + args + '\n\t{'
+        patch_once(queue, head, head + '\n\t\tif (Session.BlockSeatCancel()) return false;')
+    for action in ('HudExecute', 'HudRightClick', 'RepairAll'):
+        error = f'Log.Error("{action} capture failed", e);\n\t\t\treturn '
+        patch_once(lab / 'TABMP/Patches.cs', error + 'true;', error + '!ReplayClock.Seat;')
+    # Room seats verify every tick and retain their own start/end snapshots.
+    # They never consume the replay's extra deflated history, which otherwise
+    # runs synchronously on the game thread every second.
+    patch_once(session, 'bool flag = tick % 30 == 0;',
+               'bool flag = tick % 30 == 0 && !ReplayClock.Seat && !(ReplayClock.Streaming && PlayerRoom);')
+    # The final type table is still written on exit. Don't rewrite it on
+    # the desktop's main thread every 10 seconds during the live session.
+    patch_once(session, 'if (tick % 300 == 0L)\n\t\t{\n\t\t\tWriteTypes();',
+               'if (tick % 300 == 0L && !ReplayClock.SmoothSeat)\n\t\t{\n\t\t\tWriteTypes();')
+    # The normal profiler switches to serial entity updates every tenth tick.
+    # Retain phase timing but keep the original path on every benchmark tick.
+    patch_once(lab / 'TABMP.Sim/Profiler.cs', 'Sample = On && n % 10 == 5;',
+               'Sample = On && !ReplayClock.Benchmark && n % 10 == 5;')
+    sort = 'Array.Sort(array, 0, num, _byId);'
+    patch_once(lab / 'TABMP.Sim/Checksum.cs', sort,
+               'if (TABMP.MP.AuthorityBenchmark.NeedsSort(array, num)) ' + sort)
+    # Use the compiled type check only after clock takeover in a tuned run.
+    # The classifier and checksum each have a serial and a tiled path.
+    check = 'Hud.ZXEntityType.IsInstanceOfType(dXEntity)'
+    fast = f'(ReplayClock.IsUnit != null ? ReplayClock.IsUnit(dXEntity) : {check})'
+    for name in ('Driver', 'Checksum'):
+        path = lab / 'TABMP.Sim' / f'{name}.cs'
+        text = path.read_text(encoding='utf-8')
+        if text.count(check) != 2:
+            raise ValueError(f'Unexpected type checks in {path.name}')
+        path.write_text(text.replace(check, fast), encoding='utf-8')
+
+    # Only the desktop seat can interpolate an unpaced replay. Leave physics
+    # synchronous and cap the visual offset at the next simulated tick.
+    smooth = lab / 'TABMP.Sim/Smooth.cs'
+    patch_once(smooth, 'instance == null || instance.Unpaced || Driver.InTick',
+               'instance == null || Driver.InTick || (instance.Unpaced && '
+               '(!ReplayClock.SmoothSeat || Driver.TicksRun == 0))')
+    patch_once(smooth, 'Math.Min(MaxOffset,',
+               'Math.Min(ReplayClock.SmoothSeat ? Driver.TickMs : MaxOffset,')
+    prepare_interpolation.apply(lab)
+    for method, phase in [('Begin_Prefix', 'Capture'), ('End', 'Restore')]:
+        entry = f'public static void {method}()\n\t{{'
+        patch_once(smooth, entry, entry +
+                   f'\n\t\tusing var measure = SeatFrameStats.TimeView(SeatFrameStats.Part.{phase});')
+    # Leave normal replay unchanged as an independent check of the journal.
+    driver = lab / 'TABMP.Sim' / 'Driver.cs'
+    before(driver, 'if (@lock is CatchUpReplay) num = 4;',
+           'if (ReplayClock.Seat) num = instance.SeatFrameBudget();')
+    join = 'Engine.WaitForGameLogic.Invoke(g, null);'
+    patch_once(driver, '\t\t\t\t\t' + join,
+               '\t\t\t\t\tif (ReplayClock.SmoothSeat && !instance.AllowSeatExtra(i)) break;\n'
+               '\t\t\t\t\tusing (instance.SeatStats.Measure(SeatFrameStats.Part.Join)) ' + join)
+    # Attribute the synchronous parts excluded from Driver.LastTickMs.
+    # Measurements are dormant until the first verified desktop frame.
+    patch_once(driver, '\n\t\tDeferred.RunDue(i);\n',
+               '\n\t\tusing (s.SeatStats.Measure(SeatFrameStats.Part.Deferred)) Deferred.RunDue(i);\n')
+    before(driver, 'if (_physicsDoneFor != i && PhysicsBefore(g, s, i))',
+           'using (s.SeatStats.Measure(SeatFrameStats.Part.Physics))', 2)
+    before(driver, 'foreach (NetCommand item in list)',
+           'using (s.SeatStats.Measure(SeatFrameStats.Part.Orders))', 2)
+    patch_once(lab / 'TABMP/Patches.cs', 'Overlay.Update(__instance);',
+               'var stats = ReplayClock.Seat ? Session.Instance?.SeatStats : null;\n'
+               '\t\t\tstats?.EndDriver(Driver.WallMs);\n'
+               '\t\t\tOverlay.Update(__instance);\n'
+               '\t\t\tstats?.EndOverlay(Driver.WallMs);')
+    patch_once(driver, 'DeferredRanFor = i;',
+               'DeferredRanFor = i;\n\t\tif (ReplayClock.Seat && !s.SeatBoundary(i)) return false;')
+    before(driver, 'List<NetCommand> list = ls.Take(i);',
+           'if (ReplayClock.SmoothSeat) VisualWallMs = s.SeatVisualStart(wallNow);', 2)
+    # Reuse the driver's actual physics threshold, including the tolerance.
+    # Looking ahead must not consume a step or advance the game clock.
+    condition = 'tickTime - DXPhysicWorld.LastGameTimeUpdatePhysics >= 83.33323333333333'
+    if driver.read_text(encoding='utf-8').count(f'while ({condition})') != 1:
+        raise ValueError('Unexpected physics cadence')
+    tick_time = 'private static double TickTime(long i)'
+    patch_once(driver, tick_time, 'internal static bool AuthorityPhysicsDue(long i) => '
+               + condition.replace('tickTime', 'TickTime(i)') + ';\n\n\t' + tick_time)
+    # Trace only the synchronous order path. Site/refund timings are nested
+    # inside the game's HUD call. The driver can dispatch several orders per tick.
+    replay = lab / 'TABMP.MP' / 'Replay.cs'
+    builds = lab / 'TABMP.MP' / 'Builds.cs'
+    patch_once(driver, 'Replay.Execute(item, s.Me);',
+               'OrderTrace.Begin(i, item);\n\t\t\t\t\tusing (OrderTrace.Measure(OrderTrace.Part.Dispatch)) Replay.Execute(item, s.DispatchPlayer);')
+    patch_once(driver, '\n\t\t\tDeferred.RunDue(i);\n',
+               '\n\t\t\tusing (OrderTrace.Measure(OrderTrace.Part.Deferred)) Deferred.RunDue(i);\n\t\t\tOrderTrace.End();\n')
+    for part, call in (
+        ('Lookup', 'Hud.F_Command.SetValue(obj, Hud.CommandFromId(s.CommandId, list));'),
+        ('Diagnose', 'Diagnose(obj, list, s);'),
+        ('HudCall', 'Hud.ExecuteCommand.Invoke(obj, new object[1] { s.Flag });'),
+        ('HudCall', 'Hud.RightClick.Invoke(obj, new object[1]);'),
+    ):
+        patch_once(replay, call, f'using (OrderTrace.Measure(OrderTrace.Part.{part})) {call}')
+    for part, signature in (
+        ('Overlap', 'public static bool SiteHasPlayerStructure(object boxedTarget, DXEntity builder, out string what)'),
+        ('Site', 'public static bool SiteCheck(object e, int x, int y)'),
+    ):
+        head = signature + '\n\t{'
+        patch_once(builds, head, head + f'\n\t\tusing var timer = OrderTrace.Measure(OrderTrace.Part.{part});')
+    refund = ('object obj = _costOf.Invoke(null, new object[1] { __2 });\n'
+              '\t\t\t\t_refund.Invoke(Hud.LevelState(), new object[1] { obj });')
+    patch_once(builds, refund, 'using (OrderTrace.Measure(OrderTrace.Part.Refund)) {\n'
+               + '\t\t\t\t' + refund + '\n\t\t\t\t}')
+    # Only dispatch regular unit updates by load. Preserve the sprite pass
+    # and the engine's explicit reverse/shuffle determinism tests.
+    colour = 'TilePhase.RunColour(array[i], num, _runOrder, _tileEnts, body, ThreadsWanted);'
+    patch_once(driver, colour,
+               'if (!near && !_tileRev && _orderSeed == 0 && ReplayClock.Optimize && ThreadsWanted > 1)\n'
+               '\t\t\t\tTABMP.MP.EntityChecks.ScheduleTiles(_runOrder, array[i], num);\n\t\t\t' + colour)
+    text = driver.read_text(encoding='utf-8')
+    task = 'Task task = Task.Factory.StartNew(delegate'
+    if text.count(task) != 1:
+        raise ValueError('Expected one game logic task')
+    # Keep the engine's ordinary logic task for the desktop so drawing can
+    # overlap a tick. Headless and legacy modes still execute inline.
+    inline = 'if (ReplayClock.Streaming && !ReplayClock.SmoothSeat) { RunTick(g, i); return true; }'
+    driver.write_text(text.replace(task, inline + '\n\t\t' + task), encoding='utf-8')
+
+    # The generic object reader only creates value types. The engine's AI
+    # snapshot is a class. Supply that specific destination during restore,
+    # without changing how the other modes or the regular Mod decode data.
+    deep = lab / 'TABMP.Sim' / 'DeepState.cs'
+    text = deep.read_text(encoding='utf-8')
+    call = 'Read(r, typeof(DXBehaviourData.SerializableData), null)'
+    if text.count(call) != 1:
+        raise ValueError('Expected one behaviour data reader')
+    replacement = ('Read(r, typeof(DXBehaviourData.SerializableData), '
+                   'ReplayClock.RestoringCheckpoint ? new DXBehaviourData.SerializableData() : null)')
+    deep.write_text(text.replace(call, replacement), encoding='utf-8')
+
+    # Reference the user's existing engine without copying it into dist.
+    csproj = lab / 'TABMP.LS2.csproj'
+    text = csproj.read_text(encoding='utf-8')
+    ref = '$(MSBuildThisFileDirectory)../../refs/DXVision.woven.dll'
+    if text.count(ref) != 1:
+        raise ValueError('Unexpected engine reference in TABMP.LS2.csproj')
+    csproj.write_text(text.replace(ref, ref.replace('../../', '../../../../')), encoding='utf-8')
+    return project
+
+
+if __name__ == '__main__':
+    print(prepare(Path(__file__).resolve().parents[2]))

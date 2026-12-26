@@ -1,0 +1,148 @@
+"""Exercise the optional TLS entrance entirely on loopback."""
+
+import asyncio
+import base64
+from contextlib import suppress
+import hashlib
+from pathlib import Path
+import shutil
+import socket
+import ssl
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import public_room as room
+
+
+PUBLIC = '8.8.8.8'  # Metadata only. No sockets leave loopback.
+
+
+def packages(directory, port, count=2):
+    for slot in range(1, count + 1):
+        with zipfile.ZipFile(directory / f'seat-{slot}.zip', 'x') as archive:
+            archive.writestr('seat.txt', f'TABMP-SEAT-1\n{slot}\n{count}\n900\n{port}\nplaceholder\n')
+            archive.writestr('start.bin', bytes(range(256)))
+
+
+class PublicRoomTests(unittest.TestCase):
+    def test_address_and_package_checks(self):
+        for host in ('0.0.0.0', 'localhost', '::1', '224.0.0.1', '255.255.255.255'):
+            with self.assertRaises(ValueError):
+                room.check_address(host)
+        for host in ('127.0.0.1', '10.0.0.1', '100.64.0.1'):
+            with self.assertRaises(ValueError):
+                room.check_address(host, public=True)
+        with TemporaryDirectory() as directory:
+            seats = Path(directory)
+            args = (seats, 34567, PUBLIC, 8212, 'A' * 64, b'b' * 32)
+            packages(seats, 34567)
+            with self.assertRaises(ValueError):
+                room.publish(seats, 23456, *args[2:])
+            with zipfile.ZipFile(seats / 'seat-2.zip', 'a') as archive:
+                archive.writestr('Public.txt', b'old')
+            with self.assertRaises(ValueError):
+                room.publish(*args)
+            with zipfile.ZipFile(seats / 'seat-1.zip') as archive:
+                self.assertNotIn('public.txt', archive.namelist())
+
+    @unittest.skipUnless(shutil.which('openssl'), 'OpenSSL CLI unavailable')
+    def test_tls_reconnect_and_shutdown(self):
+        try:
+            with socket.socket() as check:
+                check.bind((room.LOOPBACK, 0))
+        except PermissionError:
+            self.skipTest('Local TCP sockets unavailable in this sandbox')
+        with TemporaryDirectory() as directory:
+            asyncio.run(asyncio.wait_for(self.exercise(Path(directory)), 15))
+
+    async def exercise(self, seats):
+        connections = asyncio.Queue()
+        backend = await asyncio.start_server(
+            lambda r, w: connections.put_nowait((r, w)), room.LOOPBACK, 0)
+        target = backend.sockets[0].getsockname()[1]
+        packages(seats, target)
+        ready = asyncio.get_running_loop().create_future()
+        clients = []
+        server = asyncio.create_task(room.serve(
+            room.LOOPBACK, PUBLIC, 0, target, seats, ready.set_result))
+        try:
+            done, _ = await asyncio.wait([ready, server], return_when=asyncio.FIRST_COMPLETED)
+            if server in done:
+                await server
+                self.fail('Exited before accepting connections')
+            port = ready.result()
+            copies = []
+            for slot in (1, 2):
+                path = seats / f'seat-{slot}.zip'
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                with zipfile.ZipFile(path) as archive:
+                    self.assertEqual(archive.namelist(), ['seat.txt', 'start.bin', 'public.txt'])
+                    self.assertEqual(archive.read('start.bin'), bytes(range(256)))
+                    self.assertEqual(archive.read('seat.txt').splitlines()[1], str(slot).encode())
+                    copies.append(archive.read('public.txt'))
+            self.assertEqual(*copies)
+            spec = copies[0].decode('ascii').split('\n')
+            self.assertEqual(spec[:3], ['TABMP-PUBLIC-1', PUBLIC, str(port)])
+            self.assertEqual(spec[5:], [''])
+            self.assertRegex(spec[3], '^[A-F0-9]{64}$')
+            self.assertEqual(len(spec[4]), 44)
+            token = base64.b64decode(spec[4], validate=True)
+            self.assertEqual(len(token), 32)
+
+            async def connect():
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.maximum_version = ssl.TLSVersion.TLSv1_2
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                r, w = await asyncio.open_connection(
+                    room.LOOPBACK, port, ssl=context, server_hostname='tabmp-room')
+                clients.append(w)
+                der = w.get_extra_info('ssl_object').getpeercert(binary_form=True)
+                self.assertEqual(hashlib.sha256(der).hexdigest().upper(), spec[3])
+                return r, w
+
+            r, w = await connect()
+            w.write(bytes([token[0] ^ 1]) + token[1:] + b'hello')
+            self.assertEqual(await r.read(1), b'')
+            self.assertTrue(connections.empty())
+            await room.close_stream(w)
+
+            # A partial token must not consume an engine handshake slot.
+            with patch.object(room, 'HANDSHAKE_SECONDS', 0.3):
+                r, w = await connect()
+                w.write(token[:25])
+                self.assertEqual(await r.read(1), b'')
+                self.assertTrue(connections.empty())
+                await room.close_stream(w)
+
+            for payload in (b'preflight', b'join' + bytes(range(256)) * 512):
+                r, w = await connect()
+                w.write(token[:1])
+                await w.drain()
+                w.write(token[1:] + payload)
+                inner, reply = await connections.get()
+                clients.append(reply)
+                self.assertEqual(await inner.readexactly(len(payload)), payload)
+                reply.write(b'answer')
+                self.assertEqual(await r.readexactly(6), b'answer')
+                if payload == b'preflight':
+                    reply.close()
+                    self.assertEqual(await r.read(1), b'')
+                    await room.close_stream(w)
+            # Stop during an active session and release the listening port.
+            server.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await server
+            self.assertEqual(await inner.read(1), b'')
+            self.assertEqual(await r.read(1), b'')
+            with self.assertRaises(OSError):
+                await asyncio.open_connection(room.LOOPBACK, port)
+        finally:
+            server.cancel()
+            with suppress(asyncio.CancelledError):
+                await server
+            backend.close()
+            await backend.wait_closed()
+            await asyncio.gather(*(room.close_stream(w) for w in clients), return_exceptions=True)

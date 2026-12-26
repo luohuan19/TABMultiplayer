@@ -1,0 +1,184 @@
+"""Checks that do not require a game install, a display, or a Wine prefix."""
+
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from xml.etree import ElementTree
+import shutil
+import re
+
+from check_replay import ROW, check_clock, compare
+from prepare import prepare
+from rates import window
+
+
+class ReplayChecks(TestCase):
+    def test_ordered_rows_and_prefix(self):
+        self.assertEqual(ROW.size, 528)
+        first, second = (ROW.pack(i, *range(65)) for i in (0, 1))
+        data = first + second
+        compare(BytesIO(data), BytesIO(first), 1)
+        compare(BytesIO(data), BytesIO(data), 2)
+        for invalid in (first, data[:-1], data + first, first * 2, second + first,
+                        data[:-1] + b'\xff', first + second[:8] + b'\xff' + second[9:]):
+            with self.assertRaises(ValueError):
+                compare(BytesIO(data), BytesIO(invalid), 2)
+
+    def test_clock_must_take_over_and_stop_drawing(self):
+        lines = [
+            'HEADLESS platform selected',
+            'HEADLESS images=10 drawRequests=200 bitmaps=1',
+            'CLOCK PROBE took over at 0, thread=1',
+            'HEADLESS images=10 drawRequests=200 bitmaps=1',
+            'CLOCK PROBE tick=900 advanced=900 elapsedMs=30317 TPS=29.686',
+            'Replay finished: MATCH: all 900 compared ticks (0..899)',
+        ]
+        correct = '\n'.join(lines)
+        self.assertEqual(check_clock(correct, 900), (30317, 0))
+        saved = '\n'.join(lines[:-1] + ['PROBE SAVED ticks=900 elapsedMs=520'])
+        self.assertEqual(check_clock(saved, 900, recording=True), (30317, 0))
+        with self.assertRaises(ValueError):
+            check_clock(saved, 900)
+        with self.assertRaises(ValueError):
+            check_clock(correct, 900, recording=True)
+        with_handles = correct.replace('images=10', 'images=2', 1)
+        self.assertEqual(check_clock(with_handles, 900), (30317, 8))
+        with self.assertRaises(ValueError):
+            check_clock(with_handles, 900, strict_images=True)
+        for invalid in (correct.replace('at 0,', 'at 4,'), correct.replace('advanced=900', 'advanced=895'),
+                        correct.replace('drawRequests=200', 'drawRequests=199', 1),
+                        correct.replace('bitmaps=1', 'bitmaps=0', 1),
+                        correct.replace('MATCH', 'DIVERGED'), correct + '\nDIVERGED at tick 0'):
+            with self.assertRaises(ValueError):
+                check_clock(invalid, 900)
+
+    def test_rate_window_excludes_pauses_gaps_and_resets(self):
+        def sample(t, n):
+            return f'{t} stats: logic 30.0 ticks/s, game time x1.00 of wall, tick {n}, entities 50, paused=False'
+
+        a = sample('23:59:55.000', 30)
+        b = sample('00:00:05.000', 330)
+        c = sample('00:00:15.000', 630)
+        self.assertEqual(len(window([a, b, c], 2)), 3)
+        for bad in (c.replace('False', 'True'), sample('00:00:25.000', 930), b, sample('00:00:15.000', 1)):
+            with self.assertRaises(ValueError):
+                window([a, b, bad], 2)
+
+
+class IsolatedBuild(TestCase):
+    def test_command_preparation_targets_exist_in_both_maps(self):
+        root = Path(__file__).resolve().parents[2]
+        code = (root / 'tools/EngineProbe/OrderTrace.cs').read_text()
+        targets = re.findall(r'"([\w.]+::\w+)"', code)
+        self.assertTrue(targets)
+        self.assertEqual(len(set(targets)), len(targets))
+        for name in ('TABMP.namemap.tsv', 'TABMP.namemap.steam.tsv'):
+            lines = (root / 'mod/TABMP.LS2' / name).read_text(encoding='utf-8-sig').splitlines()
+            methods = {line.split('\t')[1] for line in lines if line.startswith('M\t')}
+            self.assertEqual(set(targets) - methods, set(), name)
+
+    def test_copy_only(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = Path(__file__).resolve().parents[2]
+            for rel in ('mod/TABMP.LS2/TABMP/Boot.cs', 'mod/TABMP.LS2/TABMP.LS2.csproj',
+                        'mod/TABMP.LS2.Launcher/TABMP.LS2.Launcher.csproj',
+                        'tools/EngineProbe/SceneDrawProbe.cs', 'tools/EngineProbe/NullPlatform.cs',
+                        'mod/TABMP.LS2/TABMP.MP/Bot.cs', 'mod/TABMP.LS2/TABMP.Sim/DeepState.cs',
+                        'mod/TABMP.LS2/TABMP.MP/Session.cs', 'tools/EngineProbe/AuthorityProbe.cs',
+                        'mod/TABMP.LS2/TABMP.Sim/Driver.cs',
+                        'tools/EngineProbe/AuthorityWire.cs', 'tools/EngineProbe/SeatConnection.cs',
+                        'tools/EngineProbe/RoomProbe.cs',
+                        'mod/TABMP.LS2/TABMP.Net/SaveFilter.cs',
+                        'tools/EngineProbe/DesktopSeat.cs', 'mod/TABMP.LS2/TABMP.MP/Queue.cs',
+                        'mod/TABMP.LS2/TABMP/Patches.cs', 'mod/TABMP.LS2/TABMP/Overlay.cs',
+                        'tools/EngineProbe/AuthorityBenchmark.cs', 'tools/EngineProbe/EntityChecks.cs',
+                        'tools/EngineProbe/OrderTrace.cs', 'tools/EngineProbe/Extension.cs',
+                        'tools/EngineProbe/AuthorityPacing.cs', 'tools/EngineProbe/SeatPacing.cs',
+                        'tools/EngineProbe/SeatFrameStats.cs', 'tools/EngineProbe/SeatFrameLimiter.cs',
+                        'mod/TABMP.LS2/TABMP.Sim/Smooth.cs',
+                        'mod/TABMP.LS2/TABMP.MP/Replay.cs', 'mod/TABMP.LS2/TABMP.MP/Builds.cs',
+                        'mod/TABMP.LS2/TABMP.Sim/Profiler.cs', 'mod/TABMP.LS2/TABMP.Sim/Checksum.cs',
+                        'tools/EngineProbe/ProbeRecording.cs',
+                        'tools/EngineProbe/Continuation.cs', 'tools/EngineProbe/ReplayClock.cs'):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source / rel, root / rel)
+            before = (root / 'mod/TABMP.LS2/TABMP/Boot.cs').read_bytes()
+            copy = prepare(root)
+            self.assertNotEqual(copy, prepare(root))
+            self.assertEqual(before, (root / 'mod/TABMP.LS2/TABMP/Boot.cs').read_bytes())
+            mod = copy / 'mod/TABMP.LS2'
+            self.assertTrue((mod / 'NullPlatform.cs').exists())
+            self.assertTrue((mod / 'ProbeRecording.cs').exists())
+            self.assertTrue((mod / 'Continuation.cs').exists())
+            self.assertTrue((mod / 'AuthorityWire.cs').exists())
+            self.assertTrue((mod / 'AuthorityProbe.cs').exists())
+            self.assertTrue((mod / 'Extension.cs').exists())
+            self.assertTrue((mod / 'DesktopSeat.cs').exists())
+            self.assertTrue((mod / 'SeatConnection.cs').exists())
+            self.assertTrue((mod / 'RoomProbe.cs').exists())
+            self.assertFalse((mod / 'SeatDownload.cs').exists())
+            self.assertFalse((mod / 'RoomTunnel.cs').exists())
+            seat = (mod / 'TABMP.MP/Session.cs').read_text()
+            self.assertIn('if (ReplayClock.Seat) Lock.Preload(new Dictionary<long, List<NetCommand>>(), -1L)', seat)
+            self.assertIn('SaveFilter.Enforce = ReplayClock.Seat ||', seat)
+            self.assertIn('if (ReplayClock.Seat) CheckSeatSaveDirectory(path);', seat)
+            self.assertEqual((mod / 'TABMP/Patches.cs').read_text().count('return !ReplayClock.Seat;'), 3)
+            self.assertEqual((mod / 'TABMP.MP/Queue.cs').read_text().count('Session.BlockSeatCancel()'), 2)
+            driver = (mod / 'TABMP.Sim/Driver.cs').read_text()
+            self.assertLess(driver.index('DeferredRanFor = i;'), driver.index('s.SeatBoundary(i)'))
+            self.assertLess(driver.index('s.SeatBoundary(i)'), driver.index('if (!ls.CanRun(i))'))
+            join = driver.index('if (ReplayClock.SmoothSeat && !instance.AllowSeatExtra(i)) break;')
+            self.assertLess(join, driver.index('SeatFrameStats.Part.Join'))
+            self.assertLess(driver.index('SeatFrameStats.Part.Join'), driver.index('if (!Step(g, instance, @lock))'))
+            for part in ('Join', 'Physics', 'Deferred', 'Orders'):
+                self.assertEqual(driver.count('SeatFrameStats.Part.' + part), 1)
+            self.assertIn('tick % 300 == 0L && !ReplayClock.SmoothSeat', seat)
+            self.assertTrue((mod / 'SeatFrameStats.cs').is_file())
+            self.assertTrue((mod / 'SeatFrameLimiter.cs').is_file())
+            self.assertTrue((mod / 'SeatInterpolation.cs').is_file())
+            self.assertIn('SeatFrameStats.TimeView(SeatFrameStats.Part.Capture)', (mod / 'TABMP.Sim/Smooth.cs').read_text())
+            for file, parts in [('TABMP.MP/Replay.cs', ['Lookup', 'Diagnose', 'HudCall', 'HudCall']),
+                                ('TABMP.MP/Builds.cs', ['Overlap', 'Site', 'Refund']),
+                                ('TABMP.Sim/Driver.cs', ['Deferred', 'Dispatch'])]:
+                code = (mod / file).read_text()
+                self.assertEqual(code.count('OrderTrace.Measure('), len(parts))
+                for part in set(parts):
+                    self.assertEqual(code.count('OrderTrace.Part.' + part), parts.count(part))
+                self.assertNotIn('OrderTrace', (root / 'mod/TABMP.LS2' / file).read_text())
+            session = Path('TABMP.MP/Session.cs')
+            for hook in ('ReplayClock.Streaming', 'ProbeSubmit', 'if (!ReplayClock.Benchmark) Lock.Preload'):
+                self.assertIn(hook, (mod / session).read_text())
+                self.assertNotIn(hook, (root / 'mod/TABMP.LS2' / session).read_text())
+            self.assertIn('!ReplayClock.Benchmark', (mod / 'TABMP.Sim/Profiler.cs').read_text())
+            self.assertIn('AuthorityBenchmark.NeedsSort', (mod / 'TABMP.Sim/Checksum.cs').read_text())
+            for file in ('TABMP.Sim/Driver.cs', 'TABMP.Sim/Checksum.cs'):
+                self.assertEqual((mod / file).read_text().count('ReplayClock.IsUnit(dXEntity)'), 2)
+                self.assertNotIn('ReplayClock.IsUnit', (root / 'mod/TABMP.LS2' / file).read_text())
+            driver = Path('TABMP.Sim/Driver.cs')
+            self.assertIn('AuthorityPhysicsDue(long i) => TickTime(i) - DXPhysicWorld.LastGameTimeUpdatePhysics',
+                          (mod / driver).read_text())
+            self.assertIn('!near && !_tileRev && _orderSeed == 0 && ReplayClock.Optimize',
+                          (mod / driver).read_text())
+            self.assertNotIn('EntityChecks.ScheduleTiles', (root / 'mod/TABMP.LS2' / driver).read_text())
+            self.assertIn('if (ReplayClock.Streaming && !ReplayClock.SmoothSeat) { RunTick(g, i); return true; }',
+                          (mod / driver).read_text())
+            self.assertIn('instance.SeatFrameBudget()', (mod / driver).read_text())
+            self.assertIn('VisualWallMs = s.SeatVisualStart(wallNow)', (mod / driver).read_text())
+            self.assertIn('!ReplayClock.Seat && !(ReplayClock.Streaming && PlayerRoom)', (mod / session).read_text())
+            self.assertTrue((mod / 'SeatPacing.cs').is_file())
+            smooth = Path('TABMP.Sim/Smooth.cs')
+            self.assertIn('!ReplayClock.SmoothSeat || Driver.TicksRun == 0', (mod / smooth).read_text())
+            self.assertIn('ReplayClock.SmoothSeat ? Driver.TickMs : MaxOffset', (mod / smooth).read_text())
+            self.assertNotIn('ReplayClock', (root / 'mod/TABMP.LS2' / smooth).read_text())
+            self.assertNotIn('ReplayClock.Streaming', (root / 'mod/TABMP.LS2' / driver).read_text())
+            deep = Path('TABMP.Sim/DeepState.cs')
+            self.assertIn('ReplayClock.RestoringCheckpoint ?', (mod / deep).read_text())
+            self.assertNotIn('ReplayClock', (root / 'mod/TABMP.LS2' / deep).read_text())
+            self.assertIn('partial class Bot', (mod / 'TABMP.MP/Bot.cs').read_text())
+            self.assertNotIn('partial class Bot', (root / 'mod/TABMP.LS2/TABMP.MP/Bot.cs').read_text())
+            self.assertEqual((mod / 'TABMP/Boot.cs').read_text(encoding='utf-8').count('ReplayClock.Install(cfg);'), 1)
+            ref = ElementTree.parse(mod / 'TABMP.LS2.csproj').findtext('.//HintPath')
+            self.assertEqual((mod / ref.replace('$(MSBuildThisFileDirectory)', '')).resolve(),
+                             (root / 'refs/DXVision.woven.dll').resolve())

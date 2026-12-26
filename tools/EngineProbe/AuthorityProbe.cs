@@ -1,0 +1,319 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Threading;
+using DXVision;
+using TABMP.Game;
+using TABMP.Net;
+using TABMP.Sim;
+
+namespace TABMP.MP;
+
+// Exercise a real engine per seat in the isolated diagnostic build. The stock
+// replay loader is used only for the common initial world, never for inputs.
+public sealed partial class Session
+{
+    Action<CmdKind, byte[]> ProbeSubmit;
+    static readonly bool PlayerRoom = Environment.GetEnvironmentVariable("TABMP_AUTHORITY_ROOM") == "1";
+
+    internal void RunAuthorityProbe(DXGame game, long limit)
+    {
+        int slot = int.Parse(Environment.GetEnvironmentVariable("TABMP_PROBE_SLOT"));
+        int players = int.Parse(Environment.GetEnvironmentVariable("TABMP_PROBE_PLAYERS"));
+        if (players < (PlayerRoom ? 1 : 2) || players > AuthorityWire.MaxPlayers || slot < 0 || slot > players ||
+            (PlayerRoom && slot != 0) ||
+            !Replaying || Coop || _refHashes.Count != 0 || _refCmds.Count != 0 ||
+            Lock.NextTick != 0 || _lastTick != limit - 1 || EndGame.Active)
+            throw new InvalidOperationException("Expected an empty, tick-zero authority run");
+
+        string room = Path.GetDirectoryName(_recDir);
+        var loaded = Checksum.Take(-1);
+        File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
+        byte[] initial = StartingWorld(loaded);
+        Log.Info($"AUTH READY slot={slot} players={players} start={loaded.Hash:X16}");
+        Log.Info($"AUTH ENGINE slot={slot} optimized={ReplayClock.Optimize} workers={AuthorityBenchmark.Workers}");
+        if (slot == 0) Serve(game, room, players, initial, limit);
+        else Follow(game, room, slot, players, initial, limit);
+
+        NullPlatform.Report();
+        ProbeRecording.Replayed(this);
+        _w.Flush();
+        End("authority probe complete");
+        Log.Info($"AUTH COMPLETE ticks={limit} slot={slot}");
+        Diag.Shutdown("authority probe complete");
+        Environment.Exit(0);
+    }
+
+    // Production totals can still be transient after loading. Require identical
+    // files, entity IDs, types, positions and next ID up front. Verify the full
+    // checksum (including production) on tick zero before applying any input.
+    byte[] StartingWorld(Checksum.Snapshot loaded)
+    {
+        using var hash = SHA256.Create();
+        using var data = new MemoryStream();
+        using var w = new BinaryWriter(data);
+        // Seat bundles are usable only with the same diagnostic Mod binary.
+        w.Write(typeof(Session).Module.ModuleVersionId.ToByteArray());
+        w.Write(typeof(DXGame).Module.ModuleVersionId.ToByteArray());
+        foreach (var name in new[] { "header.txt", "session.zxsav", "session.zxcheck", "start.bin", "grid.bin" })
+        {
+            using var input = File.OpenRead(Path.Combine(_recDir, name));
+            w.Write(hash.ComputeHash(input));
+        }
+        w.Write(loaded.Count);
+        w.Write(loaded.EntityHash);
+        w.Write(loaded.Globals[0]);
+        return hash.ComputeHash(data.ToArray());
+    }
+
+    ulong AuthorityStep(DXGame game, long tick, List<NetCommand> orders)
+    {
+        if (Lock.NextTick != tick || !LockstepRunning || !ReferenceEquals(game, DXGame.Current))
+            throw new InvalidOperationException("Authority engine stopped");
+        Lock.Preload(new Dictionary<long, List<NetCommand>> { [tick] = orders }, tick);
+        Driver.OnFrame(game);
+        Engine.WaitForGameLogic.Invoke(game, null);
+        if (Driver.TicksRun != tick + 1 || Lock.NextTick != tick + 1 || Lock.CanRun(tick + 1))
+            throw new InvalidOperationException($"Expected exactly one tick at {tick}");
+
+        // Deferred work and the checksum are delivered on the following frame.
+        // The next tick is still locked: it cannot start physics or take input.
+        Driver.OnFrame(game);
+        Engine.WaitForGameLogic.Invoke(game, null);
+        var state = Checksum.Get(tick);
+        if (state == null || Driver.TicksRun != tick + 1 || Driver.DeferredRanFor != tick + 1 ||
+            _compared != tick + 1 || EndGame.Active)
+            throw new InvalidOperationException($"Incomplete boundary at {tick}");
+        if (tick == 0)
+            File.WriteAllBytes(Path.Combine(_runDir, "probe-start.bin"), Checksum.Serialize(state));
+        return state.Hash;
+    }
+
+    static string TicketPath(string room, int slot) => Path.Combine(room, $"seat-{slot}.txt");
+
+    static void WaitFor(Func<bool> ready, int timeout)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (!ready())
+        {
+            if (elapsed.ElapsedMilliseconds >= timeout) throw new TimeoutException("Authority probe timeout");
+            Thread.Sleep(10);
+        }
+    }
+
+    static void Lobby(string room, AuthorityWire.Peer[] peers, byte[] initial, long limit)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        var tickets = new Guid[peers.Length];
+        listener.Start(PlayerRoom ? AuthorityWire.MaxPlayers * 4 : peers.Length);
+        try
+        {
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            for (int i = 0; i < peers.Length; i++)
+            {
+                tickets[i] = Guid.NewGuid();
+                string ticket = TicketPath(room, i + 1);
+                File.WriteAllLines(ticket + ".tmp", new[] { port.ToString(), tickets[i].ToString() });
+                File.Move(ticket + ".tmp", ticket);
+            }
+            int joined = 0;
+            void Admitted(int slot)
+            {
+                joined++;
+                File.Delete(TicketPath(room, slot));
+                Log.Info($"AUTH ADMITTED slot={slot} joined={joined}/{peers.Length}");
+            }
+            if (PlayerRoom)
+                AuthorityWire.AdmitRoom(listener, tickets, peers, SimContext.SessionSeed, initial, limit, Admitted);
+            else
+                AdmitLoopback(listener, tickets, peers, initial, limit, Admitted);
+        }
+        finally { listener.Stop(); }
+        foreach (var peer in peers) peer.Start();
+    }
+
+    static void AdmitLoopback(TcpListener listener, Guid[] tickets, AuthorityWire.Peer[] peers,
+                              byte[] initial, long limit, Action<int> admitted)
+    {
+        var clock = Stopwatch.StartNew();
+        int joined = 0;
+        while (joined < peers.Length)
+        {
+            if (clock.ElapsedMilliseconds >= AuthorityWire.LobbyMs) throw new TimeoutException("Room expired");
+            WaitFor(listener.Pending, AuthorityWire.LobbyMs - (int)clock.ElapsedMilliseconds);
+            var socket = listener.AcceptTcpClient();
+            int index;
+            try
+            {
+                AuthorityWire.Configure(socket);
+                WaitFor(() => socket.Available >= 68 ||
+                    (socket.Available == 0 && socket.Client.Poll(0, SelectMode.SelectRead)),
+                    Math.Min(4000, AuthorityWire.LobbyMs - (int)clock.ElapsedMilliseconds));
+                index = AuthorityWire.Identify(socket, tickets, SimContext.SessionSeed, initial, limit);
+                if (peers[index] != null) throw new InvalidDataException("Seat already occupied");
+            }
+            catch (Exception e) when (e is IOException || e is SocketException ||
+                                      e is InvalidDataException || e is TimeoutException)
+            {
+                socket.Close();
+                Log.Warn("AUTH REJECT " + e.GetType().Name);
+                continue;
+            }
+            peers[index] = new AuthorityWire.Peer(socket, (byte)(index + 1), limit);
+            joined++;
+            admitted(index + 1);
+        }
+    }
+
+    static void ReportElapsed(Stopwatch clock, long ticks)
+    {
+        Log.Info($"CLOCK PROBE tick={ticks} advanced={ticks} elapsedMs={clock.ElapsedMilliseconds}");
+    }
+
+    static void PaceAuthority(Stopwatch clock, ref double due, AuthorityPacing pacing, long tick, bool physics)
+    {
+        double wake = pacing?.WakeAt(tick, physics, due, clock.Elapsed.TotalMilliseconds) ?? due;
+        while (clock.Elapsed.TotalMilliseconds < wake) Thread.Sleep(1);
+        double now = clock.Elapsed.TotalMilliseconds;
+        if (now - due > 100) due = now;
+        due += 1000.0 / 30;
+    }
+
+    void Serve(DXGame game, string room, int players, byte[] initial, long limit)
+    {
+        var peers = new AuthorityWire.Peer[players];
+        try
+        {
+            Lobby(room, peers, initial, limit);
+            using var csv = new StreamWriter(Path.Combine(_runDir, "progress.csv"));
+            using var journal = new BinaryWriter(File.Create(Path.Combine(_runDir, "commands.bin")));
+            uint sequence = 0;
+            var clock = Stopwatch.StartNew();
+            double due = 0;
+            var pacing = AuthorityBenchmark.Smooth ? new AuthorityPacing() : null;
+            for (long tick = 0; tick < limit; tick++)
+            {
+                if (PlayerRoom && peers.All(p => p.Failure != null))
+                    throw new IOException("All room participants disconnected");
+                bool physics = pacing != null && Driver.AuthorityPhysicsDue(tick);
+                PaceAuthority(clock, ref due, pacing, tick, physics);
+                long begin = clock.ElapsedTicks;
+                var orders = new List<NetCommand>();
+                foreach (var peer in peers)
+                {
+                    var cmd = peer.Take();
+                    if (cmd == null) continue;
+                    uint request = cmd.Seq;
+                    cmd.IssueTime = cmd.Seq = ++sequence;
+                    orders.Add(cmd);
+                    Log.Info($"AUTH ACCEPT tick={tick} slot={cmd.Player} request={request} seq={sequence} kind={cmd.Kind}");
+                }
+                ulong hash = AuthorityStep(game, tick, orders);
+                var packet = AuthorityWire.Complete(tick, hash, orders);
+                pacing?.Observe(tick, physics, orders.Count != 0,
+                    (clock.ElapsedTicks - begin) * 1000.0 / Stopwatch.Frequency);
+                if (orders.Count != 0)
+                {
+                    journal.Write(tick);
+                    journal.Write((byte)0);
+                    NetCommand.WriteList(journal, orders);
+                }
+                foreach (var peer in peers) peer.Publish(tick, hash, packet);
+                csv.WriteLine($"{tick},{clock.ElapsedMilliseconds}," + string.Join(",", peers.Select(p => p.VerifiedTick)));
+                if (tick == 0)
+                {
+                    WaitFor(() => peers.Any(p => p.Failure != null) || peers.All(p => p.VerifiedTick == 0), 15000);
+                    if (peers.Any(p => p.Failure != null)) throw new InvalidDataException("Start verification failed");
+                    Log.Info($"AUTH START verified={players} tick=0 hash={hash:X16}");
+                    due = clock.Elapsed.TotalMilliseconds + 1000.0 / 30;
+                }
+            }
+            ReportElapsed(clock, limit);
+            if (pacing != null) Log.Info(pacing.Report);
+            // The final drain is outside the measured simulation. A lost seat
+            // invalidates this test, but does not interrupt any previous tick.
+            WaitFor(() => peers.All(p => p.VerifiedTick == limit - 1 || p.Failure != null), 15000);
+            for (int i = 0; i < players; i++)
+            {
+                var peer = peers[i];
+                Log.Info($"AUTH FINAL slot={i + 1} ack={peer.VerifiedTick} duplicates={peer.Duplicates} failure={peer.Failure ?? "none"}");
+                if (!PlayerRoom && peer.Failure != null) throw new IOException(peer.Failure);
+            }
+            if (PlayerRoom && !peers.Any(p => p.VerifiedTick == limit - 1))
+                throw new IOException("No participant verified the final tick");
+        }
+        finally
+        {
+            foreach (var peer in peers) peer?.Dispose();
+        }
+    }
+
+    void Follow(DXGame game, string room, int slot, int players, byte[] initial, long limit)
+    {
+        string path = TicketPath(room, slot);
+        WaitFor(() => File.Exists(path), AuthorityWire.LobbyMs);
+        string[] ticket = File.ReadAllLines(path);
+        using var socket = new TcpClient();
+        socket.Connect(IPAddress.Loopback, int.Parse(ticket[0]));
+        AuthorityWire.Configure(socket);
+        AuthorityWire.Join(socket, Guid.Parse(ticket[1]), SimContext.SessionSeed, initial, limit);
+        socket.ReceiveTimeout = AuthorityWire.LobbyMs;
+        var r = new BinaryReader(socket.GetStream());
+        var w = new BinaryWriter(socket.GetStream());
+        var clock = new Stopwatch();
+        uint sequence = 0, request = 0;
+        var sent = new Queue<long>();
+        long seen = -1;
+        ProbeSubmit = (kind, data) =>
+        {
+            request++;
+            Log.Info($"AUTH REQUEST slot={slot} request={request} seen={seen} kind={(ushort)kind}");
+            sent.Enqueue(clock.ElapsedMilliseconds);
+            AuthorityWire.Submit(w, request, kind, data);
+            if (request == 1) AuthorityWire.Submit(w, request, kind, data);
+        };
+        try
+        {
+            for (long tick = 0; tick < limit; tick++)
+            {
+                var orders = AuthorityWire.Receive(r, tick, players, ref sequence, out ulong expected);
+                if (tick == 0)
+                {
+                    if (orders.Count != 0) throw new InvalidDataException("Orders before start verification");
+                    socket.ReceiveTimeout = 30000;
+                    clock.Start();
+                }
+                if (tick == 1) socket.ReceiveTimeout = 10000;
+                ulong actual = AuthorityStep(game, tick, orders);
+                if (actual != expected)
+                    throw new InvalidDataException($"Authority mismatch at {tick}: {actual:X16} vs {expected:X16}");
+                foreach (var cmd in orders)
+                    if (cmd.Player == slot)
+                    {
+                        long latency = clock.ElapsedMilliseconds - sent.Dequeue();
+                        Log.Info($"AUTH RESPONSE seq={cmd.Seq} elapsedMs={latency}");
+                    }
+                AuthorityWire.Ack(w, tick, actual);
+                seen = tick;
+                if (slot == players && tick == limit / 3)
+                {
+                    long before = clock.ElapsedMilliseconds;
+                    Thread.Sleep(500);
+                    Log.Info($"AUTH STALL after={tick} elapsedMs={clock.ElapsedMilliseconds - before}");
+                }
+                if (slot == 1 && tick == limit / 3 + 3)
+                    Bot.ProbeOrder(this, 0);
+                else if (tick % 90 == 10 * slot && tick < limit - 60)
+                    Bot.ProbeOrder(this, (int)(tick / 90 % 3));
+            }
+        }
+        finally { ProbeSubmit = null; }
+        if (sent.Count > 0) throw new InvalidDataException("Unconfirmed input at end of run");
+        ReportElapsed(clock, limit);
+    }
+}
