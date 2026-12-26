@@ -6,3 +6,6 @@ refs/
 lib/
 # The maintainer's release script stays local.
 release.ps1
+# Per-installation cloud gateway identity and its public launcher profile.
+room-identity-v39/
+RoomServer.txt

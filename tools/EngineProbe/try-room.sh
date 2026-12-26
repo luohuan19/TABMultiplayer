@@ -7,9 +7,9 @@ export DOCKER_HOST=unix:///var/run/docker.sock
 n=${1:-1}
 ticks=${2:-1800}
 usage() {
-    echo '用法 bash tools/try-room-v38.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
+    echo '用法 bash tools/try-room-v39.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
     echo '不限时开房请用云端房主窗口。' >&2
-    echo "查看状态 bash tools/try-room-v38.sh --status" >&2
+    echo "查看状态 bash tools/try-room-v39.sh --status" >&2
     exit 2
 }
 public_port=25565
@@ -87,6 +87,17 @@ cloud_id=${TABMP_CLOUD_ID:-}
 workers=${TABMP_CLOUD_THREADS:-0}
 delay=${TABMP_CLOUD_DELAY:-0}
 quick=${TABMP_CLOUD_QUICK:-0}
+invite=${TABMP_CLOUD_INVITE:-0}
+invite_args=()
+invite_input=/dev/null
+[[ $invite =~ ^[01]$ ]] || usage
+if (( invite )); then
+    [[ -n $cloud_id && $public_mode == 1 && $n != 1 && ${TABMP_CLOUD_PRIVATE:-0} == 1 ]] || usage
+    identity=tools/room-identity-v39
+    [[ -d $identity && ! -L $identity && -O $identity && $(stat -c %a "$identity") == 700 ]] ||
+        { echo '房间号服务尚未配置。'; exit 2; }
+    invite_args=(--invite-identity "$identity")
+fi
 [[ $delay =~ ^[0369]$ && $workers =~ ^[023468]$ && $quick =~ ^[012]$ ]] || usage
 if (( workers == 0 )); then workers=3; elif (( workers > 4 )); then workers=4; fi
 route_args=()
@@ -116,7 +127,7 @@ while monotonic() < deadline:
 fi
 expected=${TABMP_ROOM_SHA256:-}
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || { echo '尚未配置房间包校验值。'; exit 2; }
-pkg=tools/TABMP-catchup.7-room-v38.zip
+pkg=tools/TABMP-catchup.7-room-v39.zip
 test "$(sha256sum "$pkg" | cut -d ' ' -f1)" = "$expected" || { echo '实验包校验失败，未创建房间。'; exit 1; }
 image=$(cat tools/runtime-10/image.id)
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -137,6 +148,13 @@ cleanup() {
     if [ -n "$gateway" ]; then kill -TERM "$gateway" 2>/dev/null; wait "$gateway" 2>/dev/null; fi
     if [ -n "$bridge" ]; then kill -TERM "$bridge" 2>/dev/null; wait "$bridge" 2>/dev/null; fi
     for i in $(seq "$n"); do unlink "$d/seat-$i.zip" 2>/dev/null; done
+    if (( invite )); then
+        unlink "$d/code" 2>/dev/null
+        if [[ -d $d/invited && ! -L $d/invited ]]; then
+            for i in $(seq 2 "$n"); do unlink "$d/invited/seat-$i.zip" 2>/dev/null; done
+            rmdir "$d/invited" 2>/dev/null
+        fi
+    fi
     if [[ $c =~ ^[0-9a-f]{64}$ && "$(cat "$d/container.id")" == "$c" && "$(docker inspect --format '{{index .Config.Labels "tabmp.room"}}' "$c" 2>/dev/null)" == "$d" ]]; then
         if [[ $room =~ ^/home/probe/active/room-[a-z0-9_-]+$ ]]; then
             probe sh -c 'grep -hE "AUTH (ADMIT|FINAL|REJECT|START|PROBE|ORDER|READY|MAYOR|OPTIONS|RECONNECT|COMPLETE)|CLOUD (SAVE|PAUSE|RESUME)|CLOCK PROBE stopped|SEAT stopped|Room expired|Loading failed|Applying the recorded start state failed" "$1"/world-0/logs/TABMP_replay*.log "$1"/tmp*/0/bin/logs/TABMP_replay*.log "$1"/world-0/replay-*/probe-replay.log 2>/dev/null | tail -80' sh "$room" </dev/null >"$d/authority.log"
@@ -153,7 +171,7 @@ cleanup() {
                     collected=
                     break
                 fi
-                if collected=$(bash tools/cloud-host-v38.sh collect "$cloud_id" </dev/null); then
+                if collected=$(bash tools/cloud-host-v39.sh collect "$cloud_id" </dev/null); then
                     keep=0
                     break
                 fi
@@ -198,7 +216,7 @@ if [[ -n $cloud_id ]]; then
     if [[ $private == 1 ]]; then
         [[ -f $base/password && -s $base/password && ! -L $base/password ]] || exit 1
         probe sh -ec 'umask 077; cat >cloud/password' <"$base/password"
-        unlink "$base/password"
+        if (( invite )); then invite_input=$base/password; else unlink "$base/password"; fi
     else
         [[ ! -e $base/password && ! -L $base/password ]] || exit 1
     fi
@@ -250,7 +268,7 @@ for _ in {1..60}; do grep -q '^BRIDGE ' "$d/bridge.log" && break; kill -0 "$brid
 grep -q '^BRIDGE ' "$d/bridge.log" || { cat "$d/bridge.log"; exit 1; }
 if (( public_mode )); then
     unzip -p "$pkg" public_room.py > "$d/public_room.py"
-    python3 -B "$d/public_room.py" --bind "$bind_ip" --public "$public_ip" --port "$public_port" --target "$port" --seats "$d" "${route_args[@]}" </dev/null >"$d/public.log" 2>&1 &
+    python3 -B "$d/public_room.py" --bind "$bind_ip" --public "$public_ip" --port "$public_port" --target "$port" --seats "$d" "${route_args[@]}" "${invite_args[@]}" <"$invite_input" >"$d/public.log" 2>&1 &
     gateway=$!
     for _ in {1..120}; do
         grep -qxF "PUBLIC $public_port" "$d/public.log" && break
@@ -258,23 +276,31 @@ if (( public_mode )); then
         sleep .2
     done
     grep -qxF "PUBLIC $public_port" "$d/public.log" && kill -0 "$gateway" || { echo "无法启动加密公网入口。"; exit 1; }
+    if (( invite )); then
+        unlink "$invite_input"
+        [[ -f $d/code && ! -L $d/code && $(stat -c %s "$d/code") == 8 ]]
+        code=$(<"$d/code")
+        [[ $code =~ ^[1-9][0-9]{7}$ ]]
+    fi
 fi
 ln -sT "$d" current
+if (( invite )); then echo "TABMP_CODE $code"; fi
 if [[ -n $cloud_id ]]; then echo TABMP_READY; fi
 echo "房间已就绪，用时 ${SECONDS} 秒。预计约 $(date -d "+10 minutes" "+%H:%M:%S %Z") 截止入场。请保持此窗口打开并预留载入时间。"
 echo '可在启动器设置画面帧率上限。开局后按 Ctrl+Shift+I 切换帧率和主机延迟显示。'
 if (( public_mode )); then
     echo "本次公网入口 $public_ip:$public_port 已在主机监听，仍需云防火墙允许 TCP $public_port。"
-    echo '房主用 v3.8 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
+    echo '房主用 v3.9 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
     echo '可先点「只检查连接」。公网失败时，同一窗口可改选「自动 SSH 转发」，无需重开房间。'
-    echo '队友用公网直连（TLS 加密）和各自的私有席位 ZIP。无需填写地址、端口或 SSH。'
+    if (( invite )); then echo '队友选择房间号加入，输入本局房间号和密码。'
+    else echo '队友用公网直连（TLS 加密）和各自的私有席位 ZIP。无需填写地址、端口或 SSH。'; fi
 elif (( ${#nb[@]} )); then
-    echo "房主打开 v3.8 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
+    echo "房主打开 v3.9 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
     echo "队友选择 NetBird 直连，填 $ip4，使用房主私发的对应席位 ZIP，无需运行 SSH。"
 else
-    echo '房主打开 v3.8 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
+    echo '房主打开 v3.9 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
 fi
-if (( n > 1 || ${#nb[@]} )); then
+if (( !invite && (n > 1 || ${#nb[@]}) )); then
     for i in $(seq "$n"); do echo "scp mc:tabmp-check/current/seat-$i.zip ."; done
 fi
 rc=0; wait "$pid" || rc=$?

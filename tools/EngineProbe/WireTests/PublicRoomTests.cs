@@ -37,6 +37,104 @@ static partial class Program
         Require(timeout is TimeoutException && timeout.Message.Contains("超时"));
     }
 
+    static void InviteChecks(X509Certificate2 certificate, string pin, PublicRoom gateway)
+    {
+        string spec = $"TABMP-SERVER-1\n{gateway.Address}\n{gateway.Port}\n{pin}\n";
+        PublicRoom Parse(string data) => PublicRoom.ParseServer(Encoding.ASCII.GetBytes(data));
+        var endpoint = Parse(spec);
+        Require(endpoint.SameEndpoint(gateway));
+        Require(!endpoint.SameEndpoint(Parse(spec.Replace("8212", "8213"))));
+        Require(!endpoint.SameEndpoint(Parse(spec.Replace(pin, new string('0', 64)))));
+        Require(!endpoint.SameEndpoint(Parse(spec.Replace("8.8.8.8", "1.1.1.1"))));
+        Reject(() => PublicRoom.Parse(Encoding.ASCII.GetBytes(spec)));
+        foreach (string bad in new[] { spec.TrimEnd(), spec + "token\n", spec.Replace("SERVER", "PUBLIC"),
+                 spec.Replace("8.8.8.8", "127.0.0.1"), spec.Replace(pin, new string('x', 64)) })
+            Reject(() => Parse(bad));
+
+        const string room = "12345678", password = "测试 朋友";
+        Guid client = Guid.NewGuid();
+        foreach (string bad in new[] { null, "", "1234567", "123456789", "01234567", "1234567\n", "1234567８" })
+            Reject(() => RoomInvite.Validate(bad, password));
+        Reject(() => RoomInvite.Validate(room, ""));
+        Reject(() => RoomInvite.Validate(room, new string('好', 86)));
+        string invitation = "房间号 " + room + "\n密码  " + password + " ";
+        foreach (string text in new[] { invitation, invitation.Replace("\n", "\r\n") })
+        {
+            RoomInvite.ParseInvitation(text, out string parsedRoom, out string parsedPassword);
+            Require(parsedRoom == room && parsedPassword == " " + password + " ");
+        }
+        foreach (string bad in new[] { "", " " + invitation, invitation + "\n", invitation + "\t",
+                 invitation.Replace(room, "01234567"), invitation.Replace("密码 ", "密码："),
+                 invitation.Replace("\n", "\n\n"), invitation + new string('好', 86) })
+            Reject(() => RoomInvite.ParseInvitation(bad, out _, out _));
+
+        // Only the TCP destination is local. Authenticate the peer, verify
+        // the pinned certificate and send the real invitation header.
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        Stream Connect(TcpClient socket, PublicRoom target, int timeout, Action<string> stage)
+        {
+            Require(target.SameEndpoint(gateway));
+            socket.Connect((IPEndPoint)listener.LocalEndpoint);
+            return target.Protect(socket.GetStream(), timeout, stage);
+        }
+        RoomInvite Invite() => new RoomInvite(room, password, client, endpoint, Connect);
+        byte[] content = new byte[65539];
+        content[65538] = 17;
+        var server = Task.Run(() =>
+        {
+            void Reply(byte op, byte status = 0, byte slot = 0)
+            {
+                using var socket = listener.AcceptTcpClient();
+                Configure(socket);
+                using var stream = new SslStream(socket.GetStream());
+                stream.AuthenticateAsServer(certificate, false, SslProtocols.Tls12, false);
+                using var reader = new BinaryReader(stream, Encoding.UTF8, true);
+                Require(Encoding.ASCII.GetString(reader.ReadBytes(32)) == "TABMP-INVITE-1".PadRight(32, '\0'));
+                Require(reader.ReadByte() == op && Encoding.ASCII.GetString(reader.ReadBytes(8)) == room);
+                Require(new Guid(reader.ReadBytes(16)) == client);
+                Require(Encoding.UTF8.GetString(reader.ReadBytes(reader.ReadUInt16())) == password);
+                using var writer = new BinaryWriter(stream, Encoding.UTF8, true);
+                writer.Write(status);
+                writer.Write(slot);
+                writer.Write(slot == 0 ? 0 : content.Length);
+                if (slot > 1) writer.Write(content);
+            }
+            Reply(1);
+            for (byte denied = 1; denied <= 5; denied++) Reply(2, denied);
+            Reply(2, 0, 1); // Host seat is forbidden.
+            Reply(3);
+            Reply(2, 0, 2); // Failed local preflight must release this seat.
+            Reply(3);
+            Reply(2, 0, 2);
+        });
+        using (var check = Invite()) check.Check();
+        for (int i = 0; i < 6; i++)
+        {
+            using var denied = Invite();
+            Reject(() => denied.Claim(_ => { }).Dispose());
+        }
+        string path;
+        using (var failed = Invite())
+        using (var file = failed.Claim(_ => { }))
+        {
+            path = file.Name;
+            Require(file.Position == 0 && file.Length == content.Length);
+            file.Position = 65538;
+            Require(file.ReadByte() == 17);
+            Reject(() => failed.Verify(3, gateway));
+            Reject(() => failed.Verify(2, Parse(spec.Replace(pin, new string('0', 64)))));
+        }
+        Require(!File.Exists(path));
+        using (var success = Invite())
+        using (success.Claim(_ => { }))
+        {
+            success.Verify(2, gateway);
+            success.Complete();
+        }
+        Require(server.Wait(5000) && !listener.Pending());
+    }
+
     static void PublicRoomChecks()
     {
         ConnectionDiagnostics();
@@ -56,6 +154,7 @@ static partial class Program
         PublicRoom Parse(string value) => PublicRoom.Parse(Encoding.ASCII.GetBytes(value));
         var gateway = Parse(text);
         Require(gateway.Address.ToString() == host && gateway.Port == 8212);
+        InviteChecks(certificate, pin, gateway);
         foreach (string bad in new[] {
             "0.0.0.0", "10.0.0.1", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.1.1",
             "172.31.255.255", "192.0.0.1", "192.0.2.1", "192.88.99.2", "192.168.1.2", "198.18.1.1",

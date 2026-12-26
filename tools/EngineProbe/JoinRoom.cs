@@ -36,7 +36,8 @@ internal static class JoinRoom
 
     sealed class Request
     {
-        public string Game, Zip, Ssh, Port;
+        public string Game, Zip, Ssh, Port, Room;
+        public Guid Client;
         public string Password = Environment.GetEnvironmentVariable("TABMP_CLOUD_PASSWORD");
         public IPAddress Address = IPAddress.Loopback;
         public Seat Preview;
@@ -54,7 +55,13 @@ internal static class JoinRoom
                 throw new ArgumentException("席位包未启用公网入口，请向房主获取本局公网席位包。");
             if (Headless && Classic) throw new ArgumentException("--classic 仅适用于桌面模式，不能与 --headless 同时使用。");
             if (Headless && Fps.HasValue) throw new ArgumentException("--fps 仅适用于桌面模式，不能与 --headless 同时使用。");
-            if (Ssh != null)
+            if (Room != null)
+            {
+                if (!Public || Ssh != null || !string.IsNullOrEmpty(Zip) || Client == Guid.Empty)
+                    throw new ArgumentException("房间号加入使用公网加密连接，自动分配席位。");
+                RoomInvite.Validate(Room, Password);
+            }
+            else if (Ssh != null)
             {
                 RoomTunnel.Alias(Ssh);
                 if (Tunnel && !string.IsNullOrEmpty(Port)) throw new ArgumentException("自动 SSH 模式会自行分配端口。");
@@ -202,7 +209,7 @@ internal static class JoinRoom
         using (var md5 = MD5.Create())
         using (var input = File.OpenRead(exe))
             if (BitConverter.ToString(md5.ComputeHash(input)).Replace("-", "") != "9DE0E110979177FB693F9A99D4EFF8BD")
-                throw new InvalidDataException("本实验只支持 64 位 GOG 1.1.4 版游戏。");
+                throw new InvalidDataException("云端房间只支持 64 位 GOG 1.1.4 版游戏。");
         return game.TrimEnd('\\', '/') + "\\.";
     }
 
@@ -225,9 +232,9 @@ internal static class JoinRoom
                     inspectedModule = assembly.ManifestModule.ModuleVersionId;
             }
             else if (!inspectedImage.SequenceEqual(image))
-                throw new InvalidDataException("实验包已更换，请关闭并重新打开加入程序。");
+                throw new InvalidDataException("云端联机组件已更换，请关闭并重新打开加入程序。");
             if (inspectedModule == Guid.Empty)
-                throw new InvalidDataException("请使用独立实验包内的程序，不能与普通 Mod 混用。");
+                throw new InvalidDataException("未找到匹配的云端联机组件，请重新解压完整安装包。");
             return inspectedModule;
         }
     }
@@ -235,21 +242,30 @@ internal static class JoinRoom
     static int Run(Request request, Action<string> progress, Action<string> report)
     {
         request.Validate();
-        progress(request.CheckOnly ? "正在检查实验包版本…" : "正在检查游戏和实验包版本…");
+        progress(request.CheckOnly ? "正在检查云端联机组件…" : "正在检查游戏和云端联机组件…");
         string game = request.CheckOnly ? null : GameFolder(request.Game);
         // Check the exact module that the game will load. Never load its dependencies into the GUI.
         byte[] modBytes = File.ReadAllBytes(Path.Combine(Source, Mod));
         Guid module = ModVersion(modBytes);
+        using var invite = request.Room == null ? null : new RoomInvite(request.Room, request.Password, request.Client);
+        if (invite != null && request.CheckOnly)
+        {
+            progress("正在核对房间号、密码和空闲席位…");
+            invite.Check();
+            progress("房间号和密码检查通过，本次检查未占用席位。加入时将自动核对游戏版本。");
+            return 0;
+        }
         string zip = request.Zip;
-        bool download = string.IsNullOrEmpty(zip);
+        bool download = invite == null && string.IsNullOrEmpty(zip);
         if (download) progress("正在通过 SSH 获取本次房间的席位 " + request.Slot + "…");
         // Preview is informational only. Hold the same read-only handle from validation
         // through preflight and extraction, with no writable sharing or second open.
         using (var fetched = download ? SeatDownload.Fetch(request.Ssh, request.Slot, out zip) : null)
-        using (var input = File.OpenRead(zip))
+        using (var input = invite != null ? invite.Claim(progress) : File.OpenRead(zip))
         using (var archive = OpenArchive(input))
         {
             var seat = ReadSeat(archive);
+            invite?.Verify(seat.Slot, seat.Gateway);
             if (request.Preview != null && (!seat.Ticket.SequenceEqual(request.Preview.Ticket) ||
                 !(seat.PublicTicket ?? Array.Empty<byte>()).SequenceEqual(request.Preview.PublicTicket ?? Array.Empty<byte>())))
                 throw new InvalidDataException("席位包在选择后已更改。请重新选择并确认席位信息。");
@@ -292,7 +308,9 @@ internal static class JoinRoom
                     return 0;
                 }
                 progress("预检通过，正在载入席位 " + seat.Slot + " / " + seat.Players + "。请等待游戏窗口。");
-                return Launch(request, game, archive, seat, modBytes, port, progress, report);
+                int result = Launch(request, game, archive, seat, modBytes, port, progress, report);
+                if (result == 0) invite?.Complete();
+                return result;
             }
         }
     }
@@ -471,7 +489,7 @@ internal static class JoinRoom
         // Keep automated runs free of GUI initialisation, including under Wine without DISPLAY.
         try
         {
-            const string usage = "JoinRoom.exe (--game-dir <GOG> | --check-only) (--seat <ZIP> [--ssh <alias> | --netbird <IP> | --public] | " +
+            const string usage = "JoinRoom.exe (--game-dir <GOG> | --check-only) (--room <12345678> | --seat <ZIP> [--ssh <alias> | --netbird <IP> | --public] | " +
                                  "--ssh <alias> [--slot <1..6>] [--netbird <IP> | --public]) [--port <1..65535>] [--compact] " +
                                  "[[--classic] [--fps <0|60|90|120>] | --headless [--test-orders]]";
             var options = new Dictionary<string, string>();
@@ -482,7 +500,7 @@ internal static class JoinRoom
                 if (key == "--headless" || key == "--test-orders" || key == "--compact" || key == "--classic" ||
                     key == "--public" || key == "--check-only") options.Add(key, "");
                 else if ((key == "--game-dir" || key == "--seat" || key == "--port" || key == "--ssh" ||
-                          key == "--netbird" || key == "--slot" || key == "--fps") && ++i < args.Length && args[i].Length > 0)
+                          key == "--netbird" || key == "--room" || key == "--slot" || key == "--fps") && ++i < args.Length && args[i].Length > 0)
                     options.Add(key, args[i]);
                 else throw new ArgumentException(usage);
             }
@@ -490,7 +508,9 @@ internal static class JoinRoom
             bool overInternet = options.ContainsKey("--public");
             bool file = options.ContainsKey("--seat");
             bool check = options.ContainsKey("--check-only");
-            if (check == options.ContainsKey("--game-dir") || (!file && !ssh) ||
+            bool invited = options.TryGetValue("--room", out var room);
+            if (check == options.ContainsKey("--game-dir") || (!file && !ssh && !invited) ||
+                (invited && (file || ssh || direct || overInternet || options.ContainsKey("--port") || options.ContainsKey("--slot"))) ||
                 (check && options.Keys.Any(k => k == "--classic" || k == "--compact" || k == "--headless" || k == "--fps")) ||
                 (overInternet && (direct || options.ContainsKey("--port") || (file && ssh))) ||
                 (options.ContainsKey("--slot") && file) || (ssh && (direct ? file : options.ContainsKey("--port"))) ||
@@ -499,7 +519,7 @@ internal static class JoinRoom
             var request = new Request {
                 Game = check ? null : options["--game-dir"], CheckOnly = check, Zip = file ? options["--seat"] : null,
                 Ssh = ssh ? RoomTunnel.Alias(options["--ssh"]) : null,
-                Public = overInternet,
+                Public = overInternet || invited, Room = room, Client = Guid.NewGuid(),
                 Address = direct ? NetBird(options["--netbird"]) : IPAddress.Loopback,
                 Slot = options.ContainsKey("--slot") ? Integer(options["--slot"], 1, 6, "席位号") : 1,
                 Fps = options.ContainsKey("--fps") ? FrameLimit(options["--fps"]) : (int?)null,
@@ -518,7 +538,13 @@ internal static class JoinRoom
 
     sealed class Window : Form
     {
+        // Keep the client ID stable if a reply is lost and the user retries.
+        readonly Guid client = Guid.NewGuid();
         readonly TextBox game = new TextBox(), zip = new TextBox { ReadOnly = true };
+        readonly TextBox room = new TextBox { MaxLength = 8 };
+        readonly Button pasteInvite = new Button { Text = "粘贴邀请", AutoSize = true };
+        readonly TextBox guestPassword = new TextBox { UseSystemPasswordChar = true, MaxLength = 256 };
+        readonly Button chooseZip = new Button { Text = "选择 ZIP", AutoSize = true };
         readonly TextBox alias = new TextBox { Text = "mc", MaxLength = 63 };
         readonly TextBox password = new TextBox { UseSystemPasswordChar = true, MaxLength = 256,
             Text = Environment.GetEnvironmentVariable("TABMP_CLOUD_PASSWORD") ?? "" };
@@ -533,14 +559,15 @@ internal static class JoinRoom
         readonly TextBox command = new TextBox { ReadOnly = true, Dock = DockStyle.Fill };
         readonly TextBox results = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, Visible = false };
         readonly Label hint = Paragraph(), status = Paragraph(), seatInfo = Paragraph();
-        readonly Button join = new Button { Text = "加入测试", AutoSize = true, Padding = new Padding(14, 3, 14, 3) };
+        readonly Button join = new Button { Text = "加入房间", AutoSize = true, Padding = new Padding(14, 3, 14, 3) };
         readonly Button check = new Button { Text = "只检查连接", AutoSize = true, Padding = new Padding(8, 3, 8, 3) };
         readonly TableLayoutPanel fields = new TableLayoutPanel { Dock = DockStyle.Top, ColumnCount = 3, AutoSize = true };
-        readonly Label aliasLabel, portLabel, addressLabel;
+        readonly Label aliasLabel, portLabel, addressLabel, roomLabel, guestPasswordLabel, passwordLabel, zipLabel;
         Seat preview;
         bool Automatic => route.SelectedIndex == 0;
         bool Manual => route.SelectedIndex == 1;
-        bool Public => route.SelectedIndex == 3;
+        bool ByRoom => route.SelectedIndex == 4;
+        bool Public => route.SelectedIndex == 3 || ByRoom;
 
         static Label Paragraph()
         {
@@ -550,7 +577,7 @@ internal static class JoinRoom
         internal Window(string gameDirectory)
         {
             game.Text = gameDirectory;
-            Text = "TABMP 云端联机测试";
+            Text = "TABMP 云端房间";
             Font = new Font("Microsoft YaHei UI", 10);
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
@@ -562,15 +589,18 @@ internal static class JoinRoom
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            Wide(new Label { Text = "请用独立测试账户，关闭其他游戏实例。仅使用可信房主提供的席位包。", AutoSize = true });
-            Row("游戏目录", game, "选择目录", PickGame);
+            Wide(new Label { Text = "加入前请关闭其他游戏实例。只加入可信房主的房间。", AutoSize = true });
+            Row("游戏目录", game, new Button { Text = "选择目录", AutoSize = true }, PickGame);
             route.Items.AddRange(new object[] { "自动 SSH 转发", "手动 SSH 隧道", "NetBird 直连", "公网直连（TLS 加密）" });
+            if (RoomInvite.Configured) route.Items.Add("房间号加入（TLS 加密）");
             Row("连接方式", route);
-            Row("房间密码（可选）", password);
+            roomLabel = Row("房间号", room, pasteInvite, PasteInvitation);
+            guestPasswordLabel = Row("房间密码", guestPassword);
+            passwordLabel = Row("房间密码（可选）", password);
             aliasLabel = Row("SSH 别名", alias);
             addressLabel = Row("NetBird 地址", address);
             portLabel = Row("本机端口", port);
-            Row("席位包", zip, "选择 ZIP", PickSeat);
+            zipLabel = Row("席位包", zip, chooseZip, PickSeat);
             seats.Controls.Add(new Label { Text = "自动获取席位", AutoSize = true, Anchor = AnchorStyles.Left });
             seats.Controls.Add(slot);
             seats.Controls.Add(clear);
@@ -603,7 +633,8 @@ internal static class JoinRoom
             Wide(actions);
             seatInfo.ForeColor = Color.FromArgb(32, 90, 126);
             clear.Click += delegate { zip.Clear(); preview = null; RefreshControls(); };
-            foreach (var box in new[] { game, port, alias, address }) box.TextChanged += delegate { RefreshControls(); };
+            foreach (var box in new[] { game, port, alias, address, room, guestPassword, password })
+                box.TextChanged += delegate { RefreshControls(); };
             route.SelectedIndexChanged += delegate { RefreshControls(); };
             slot.ValueChanged += delegate { RefreshControls(); };
             join.Click += Join;
@@ -616,7 +647,8 @@ internal static class JoinRoom
                     MessageBox.Show(this, "请等待连接检查结束或先退出游戏。启动器会关闭本次自动创建的隧道。");
                 }
             };
-            route.SelectedIndex = string.IsNullOrEmpty(hostAlias) && gameDirectory.Length == 0 ? 0 : 3;
+            route.SelectedIndex = !string.IsNullOrEmpty(hostAlias) ? 3 : RoomInvite.Configured ? 4 : gameDirectory.Length == 0 ? 0 : 3;
+            if (ByRoom && gameDirectory.Length > 0) ActiveControl = room;
         }
 
         void Wide(Control control)
@@ -626,16 +658,15 @@ internal static class JoinRoom
             fields.SetColumnSpan(control, 3);
         }
 
-        Label Row(string label, Control box, string action = null, EventHandler click = null)
+        Label Row(string label, Control box, Button button = null, EventHandler click = null)
         {
             int row = fields.RowCount++;
             var caption = new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left };
             fields.Controls.Add(caption, 0, row);
             box.Dock = DockStyle.Fill;
             fields.Controls.Add(box, 1, row);
-            if (action != null)
+            if (button != null)
             {
-                var button = new Button { Text = action, AutoSize = true };
                 button.Click += click;
                 fields.Controls.Add(button, 2, row);
             }
@@ -646,6 +677,21 @@ internal static class JoinRoom
         {
             using (var dialog = new FolderBrowserDialog { Description = "选择包含 TheyAreBillions.exe 的目录", ShowNewFolderButton = false })
                 if (dialog.ShowDialog(this) == DialogResult.OK) game.Text = dialog.SelectedPath;
+        }
+
+        void PasteInvitation(object sender, EventArgs e)
+        {
+            try
+            {
+                RoomInvite.ParseInvitation(Clipboard.GetText(), out var code, out var secret);
+                room.Text = code;
+                guestPassword.Text = secret;
+                RefreshControls();
+            }
+            catch (Exception)
+            {
+                status.Text = "无法读取邀请，请复制房主发来的完整两行邀请，或手动填写房间号和密码。";
+            }
         }
 
         void PickSeat(object sender, EventArgs e)
@@ -669,9 +715,10 @@ internal static class JoinRoom
         Request Selection()
         {
             return new Request {
-                Game = game.Text.Trim().Trim('"'), Zip = zip.Text, Preview = preview,
-                Password = password.Text,
-                Ssh = Automatic || (!Manual && zip.Text.Length == 0) ? RoomTunnel.Alias(alias.Text.Trim()) : null,
+                Game = game.Text.Trim().Trim('"'), Zip = ByRoom ? null : zip.Text, Preview = ByRoom ? null : preview,
+                Room = ByRoom ? room.Text.Trim() : null, Client = client,
+                Password = ByRoom ? guestPassword.Text : password.Text,
+                Ssh = !ByRoom && (Automatic || (!Manual && zip.Text.Length == 0)) ? RoomTunnel.Alias(alias.Text.Trim()) : null,
                 Public = this.Public,
                 Address = Automatic || Manual || Public ? IPAddress.Loopback : NetBird(address.Text.Trim()),
                 Port = Automatic || Public ? "" : port.Text.Trim(), Slot = (int)slot.Value,
@@ -682,29 +729,35 @@ internal static class JoinRoom
 
         void RefreshControls()
         {
-            bool useFile = zip.Text.Length != 0;
-            aliasLabel.Visible = alias.Visible = Automatic || Manual || !useFile;
+            bool useFile = !ByRoom && zip.Text.Length != 0;
+            roomLabel.Visible = room.Visible = pasteInvite.Visible = ByRoom;
+            guestPasswordLabel.Visible = guestPassword.Visible = ByRoom;
+            passwordLabel.Visible = password.Visible = !ByRoom;
+            zipLabel.Visible = zip.Visible = chooseZip.Visible = !ByRoom;
+            aliasLabel.Visible = alias.Visible = !ByRoom && (Automatic || Manual || !useFile);
             addressLabel.Visible = address.Visible = !Automatic && !Manual && !Public;
             portLabel.Visible = port.Visible = !Automatic && !Public;
             portLabel.Text = Manual ? "本机端口" : "服务端端口";
-            seats.Visible = !Manual;
+            seats.Visible = !Manual && !ByRoom;
             slot.Enabled = !useFile;
             clear.Enabled = useFile;
             command.Visible = Manual && preview != null;
             command.Clear();
-            hint.Text = Automatic
+            hint.Text = ByRoom
+                ? "点击「粘贴邀请」或输入 8 位房间号和密码。点击「加入房间」后，系统会分配队友席位并下载本局数据。"
+                : Automatic
                 ? "请使用已有登录密钥和转发权限的 SSH 别名，并事先核对主机指纹。留空 ZIP 会按号码获取当前房间的席位。"
                 : Manual
                 ? "端口留空时使用席位包中的端口。若尚未建隧道，请在 PowerShell 执行下方命令并保持终端打开。"
                 : Public
                 ? "只使用房主私发的本局席位 ZIP。地址、端口和证书指纹从包中读取。留空 ZIP 时仅用 SSH 取票，游戏经公网直连。"
                 : "输入游戏服务器的 NetBird IPv4，端口可留空。选择席位 ZIP 即可直连。留空 ZIP 时仅用 SSH 获取席位，游戏走 NetBird。";
-            seatInfo.Text = preview == null ? "" :
+            seatInfo.Text = ByRoom || preview == null ? "" :
                 "已选席位 " + preview.Slot + " / " + preview.Players + "，" + Duration(preview.Ticks) + "。";
             status.Text = "";
             results.Visible = false;
             join.Enabled = check.Enabled = false;
-            join.Text = "加入测试";
+            join.Text = "加入房间";
             try
             {
                 if (useFile && preview == null) throw new InvalidDataException("请选择有效的席位 ZIP。");
@@ -717,7 +770,7 @@ internal static class JoinRoom
                 if (request.Game.Length == 0) status.Text = "可先检查连接。加入游戏前请选择包含 TheyAreBillions.exe 的 GOG 游戏目录。";
                 else
                 {
-                    status.Text = "加入前会先检查房间和席位，预检不会占用席位。";
+                    status.Text = ByRoom ? "点击「只检查连接」可验证房间号和密码，不占用席位。" : "加入前会先检查房间和席位，预检不会占用席位。";
                     join.Enabled = true;
                 }
             }
@@ -737,7 +790,7 @@ internal static class JoinRoom
                 request.CheckOnly = checkOnly;
                 Action<string> progress = text => Invoke((Action)(() => status.Text = text));
                 int result = await Task.Run(() => Run(request, progress, path => root = path));
-                if (result == 0) join.Text = "加入测试";
+                if (result == 0) join.Text = "加入房间";
             }
             catch (Exception error) { status.Text = (checkOnly ? "检查失败。 " : "未能加入。 ") + error.Message; }
             finally

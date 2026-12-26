@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -17,7 +18,8 @@ internal sealed class CloudHost : Form
     const int MiB = 1024 * 1024;
     const int MaxArchive = 258 * MiB;
     static readonly string[] Extensions = { ".zxsav", ".zxcheck" };
-    readonly string game, password;
+    readonly string game;
+    readonly bool configured = RoomInvite.Configured;
     readonly int quick = Choice("QUICK", 0, 1, 2);
     readonly int delay = Choice("DELAY", 0, 3, 6, 9);
     readonly int threads = Choice("THREADS", 0, 2, 3, 4, 6, 8);
@@ -30,6 +32,14 @@ internal sealed class CloudHost : Form
     readonly TextBox alias = new TextBox { MaxLength = 63, Width = 150 };
     readonly TextBox room = new TextBox { Dock = DockStyle.Fill };
     readonly NumericUpDown players = new NumericUpDown { Minimum = 1, Maximum = 6, Value = 1, Width = 65 };
+    readonly CheckBox byNumber = new CheckBox { Text = "房间号邀请", AutoSize = true };
+    readonly TextBox code = new TextBox { ReadOnly = true, Width = 100 };
+    readonly Button copyInvite = new Button { Text = "复制邀请", AutoSize = true };
+    readonly Label inviteHint = Caption("");
+    readonly TextBox password = new TextBox { UseSystemPasswordChar = true, MaxLength = 256, Width = 195 };
+    readonly CheckBox showPassword = new CheckBox { Text = "显示密码", AutoSize = true };
+    readonly Button copyPassword = new Button { Text = "复制密码", AutoSize = true };
+    readonly Button generate = new Button { Text = "随机生成", AutoSize = true };
     readonly CheckBox timed = new CheckBox { Text = "限时（帧）", AutoSize = true };
     readonly NumericUpDown ticks = new NumericUpDown { Maximum = 100000, Minimum = 240, Value = 9000, Increment = 900, Width = 105 };
     readonly Label duration = Caption("");
@@ -57,6 +67,10 @@ internal sealed class CloudHost : Form
     enum Phase { Idle, Starting, Lobby, Playing, Paused, Ending, Final, Closed }
     Phase phase;
     bool saving, exporting, controlling;
+    bool preferNumber = true, attached;
+    // null for a host-supplied password, "" for a new automatic password,
+    // otherwise the save ID it belongs to (for a transient SSH reconnect).
+    string generatedFor;
     int commandVersion;
     int Limit => timed.Checked ? (int)ticks.Value : 0;
     bool Active => phase == Phase.Playing || phase == Phase.Paused;
@@ -64,17 +78,17 @@ internal sealed class CloudHost : Form
     internal CloudHost(string gameDirectory, string server, string roomPassword = null)
     {
         game = (gameDirectory ?? "").Trim().Trim('"');
-        password = roomPassword ?? Setting("PASSWORD");
+        password.Text = roomPassword ?? Setting("PASSWORD");
         alias.Text = string.IsNullOrWhiteSpace(server) ? "mc" : server.Trim();
         Text = "TABMP 云端开房";
         Font = new Font("Microsoft YaHei UI", 10);
         StartPosition = FormStartPosition.CenterParent;
         AutoScaleMode = AutoScaleMode.Font;
         AutoScroll = true;
-        ClientSize = new Size(740, 654);
+        ClientSize = new Size(760, 730);
         MinimumSize = new Size(620, 500);
         Padding = new Padding(16);
-        var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 13, AutoScroll = true };
+        var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 15, AutoScroll = true };
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         Controls.Add(fields);
@@ -93,24 +107,29 @@ internal sealed class CloudHost : Form
         settings.Controls.AddRange(new Control[] { Caption("SSH 别名"), alias, Caption("人数"), players,
             timed, ticks, duration });
         Wide(fields, 4, settings);
-        Wide(fields, 5, Caption("仅支持共享基地。暂不支持独立基地、自定 IP 和端口、UPnP 及局域网修复模式。" +
-            (password.Length > 0 ? "开房将使用启动器填写的房间密码。" : "当前未设房间密码。")));
+        Wide(fields, 5, Caption("仅支持共享基地。暂不支持独立基地、自定 IP 和端口、UPnP 及局域网修复模式。"));
         Wide(fields, 6, Caption("输入延迟 " + (delay == 0 ? "自动" : delay + " 帧") +
             " · 云端模拟 " + (threads == 0 ? "自动（3 线程）" : Math.Min(threads, 4) + " 线程") +
             "（最多 4 线程） · 所有队友都会收到开局副本。"));
-        fields.Controls.Add(Caption("存档 ID"), 0, 7);
-        fields.Controls.Add(room, 1, 7);
-        Wide(fields, 8, Caption("开房后请记下存档 ID。重新打开此窗口可用相同的 SSH 别名和 ID 接管房间或取回存档。"));
+        var invitation = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
+        invitation.Controls.AddRange(new Control[] { byNumber, code, copyInvite, inviteHint });
+        Wide(fields, 7, invitation);
+        var passwords = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
+        passwords.Controls.AddRange(new Control[] { Caption("房间密码"), password, showPassword, copyPassword, generate });
+        Wide(fields, 8, passwords);
+        fields.Controls.Add(Caption("存档 ID"), 0, 9);
+        fields.Controls.Add(room, 1, 9);
+        Wide(fields, 10, Caption("存档 ID 仅供房主接管房间或取回存档。请另行保管本局密码，重新接管时可能需要。"));
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
         actions.Controls.AddRange(new Control[] { start, join, export, copy, attach });
-        Wide(fields, 9, actions);
+        Wide(fields, 11, actions);
         var controls = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
         controls.Controls.AddRange(new Control[] { pause, save, fetch, finish });
-        Wide(fields, 10, controls);
-        Wide(fields, 11, stateText);
+        Wide(fields, 12, controls);
+        Wide(fields, 13, stateText);
         log.MinimumSize = new Size(0, 90);
-        Wide(fields, 12, log);
-        for (int i = 0; i < 12; ++i) fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        Wide(fields, 14, log);
+        for (int i = 0; i < fields.RowCount - 1; ++i) fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         fields.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         string documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
         string saveDir = Setting("SAVEDIR");
@@ -140,7 +159,14 @@ internal sealed class CloudHost : Form
         fresh.Checked = hasSettings && Setting("MODE") == "new" && source.TextLength == 0;
         load.Checked = !fresh.Checked;
         fresh.CheckedChanged += delegate { RefreshButtons(); };
-        players.ValueChanged += delegate { RefreshButtons(); };
+        players.ValueChanged += delegate { ConfigureInvitation(); };
+        byNumber.Click += delegate { preferNumber = byNumber.Checked; ConfigureInvitation(); };
+        password.TextChanged += delegate { generatedFor = null; RefreshButtons(); };
+        showPassword.CheckedChanged += delegate { password.UseSystemPasswordChar = !showPassword.Checked; };
+        copyPassword.Click += delegate { CopySecret(false); };
+        copyInvite.Click += delegate { CopySecret(true); };
+        generate.Click += delegate { GeneratePassword(); };
+        ConfigureInvitation();
         start.Click += StartRoom;
         attach.Click += StartRoom;
         join.Click += Join;
@@ -254,12 +280,55 @@ internal sealed class CloudHost : Form
         log.AppendText(text + Environment.NewLine);
     }
 
+    void GeneratePassword()
+    {
+        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        var random = new byte[12];
+        using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(random);
+        password.Text = new string(Array.ConvertAll(random, b => alphabet[b & 31]));
+        generatedFor = "";
+    }
+
+    void ConfigureInvitation()
+    {
+        if (phase != Phase.Idle) return;
+        byNumber.Checked = configured && preferNumber && players.Value > 1;
+        if (byNumber.Checked && password.TextLength == 0) GeneratePassword();
+        if (!byNumber.Checked && generatedFor != null) password.Clear();
+        RefreshButtons();
+    }
+
+    void CopySecret(bool includeCode)
+    {
+        if (password.TextLength == 0 || (includeCode && !copyInvite.Enabled)) return;
+        try
+        {
+            string prefix = includeCode ? "房间号 " + code.Text + Environment.NewLine + "密码 " : "";
+            Clipboard.SetText(prefix + password.Text);
+            Report((includeCode ? "房间号和密码" : "密码") + "已复制，请只私发给队友。");
+        }
+        catch (Exception) { Report("无法写入剪贴板，请稍后再试。"); }
+    }
+
     void RefreshButtons()
     {
         if (closing.IsCancellationRequested) return;
         bool idle = phase == Phase.Idle && !saving && !exporting && !controlling;
         bool available = !saving && !controlling && !exporting;
         bool hasId = ValidId(room.Text);
+        bool numbered = byNumber.Checked;
+        bool hasPassword = password.TextLength != 0;
+        byNumber.Enabled = idle && configured && players.Value > 1;
+        password.ReadOnly = !idle && !(attached && phase == Phase.Lobby);
+        generate.Enabled = idle && numbered;
+        copyPassword.Enabled = hasPassword;
+        code.Enabled = numbered;
+        copyInvite.Enabled = numbered && phase == Phase.Lobby && code.TextLength == 8 && hasPassword;
+        inviteHint.Text = players.Value == 1 ? "单人房无需邀请，密码可选。" :
+            !numbered ? (configured ? "使用席位 ZIP，密码可选。" : "未配置房间号服务，使用席位 ZIP。") :
+            phase == Phase.Lobby ? (attached ? "请确认原密码，再复制邀请。" : "将邀请私发给队友即可。") :
+            phase != Phase.Idle ? "仅在等待入场时可邀请。" :
+            hasPassword ? "开房后可复制房间号和密码。" : "请输入密码或随机生成。";
         alias.ReadOnly = room.ReadOnly = !idle;
         fresh.Enabled = idle && hasSettings;
         load.Enabled = idle;
@@ -287,11 +356,13 @@ internal sealed class CloudHost : Form
         };
         latest.Enabled = idle && downloaded != null;
         start.Text = fresh.Checked ? "新建并开房" : "上传并开房";
-        start.Enabled = idle && players.Value <= 6 && (fresh.Checked ? hasSettings && !independent : source.TextLength > 0);
+        start.Enabled = idle && players.Value <= 6 && (!numbered || hasPassword) &&
+            (fresh.Checked ? hasSettings && !independent : source.TextLength > 0);
         copy.Enabled = hasId;
         attach.Enabled = idle && hasId;
-        join.Enabled = phase == Phase.Lobby;
-        export.Enabled = join.Enabled && available && players.Value > 1;
+        join.Enabled = phase == Phase.Lobby && (!numbered || hasPassword);
+        export.Visible = !numbered;
+        export.Enabled = !numbered && join.Enabled && available && players.Value > 1;
         pause.Text = phase == Phase.Paused ? "全员继续" : "全员暂停";
         pause.Enabled = finish.Enabled = save.Enabled = Active && available;
         save.Text = phase == Phase.Paused ? "保存并拉回本地，保持暂停" : "保存并拉回本地，继续游戏";
@@ -329,6 +400,7 @@ internal sealed class CloudHost : Form
 
     void Join(object sender, EventArgs e)
     {
+        if (!join.Enabled) return;
         try
         {
             var info = new ProcessStartInfo { FileName = Application.ExecutablePath, UseShellExecute = false };
@@ -340,7 +412,7 @@ internal sealed class CloudHost : Form
                 info.Arguments = "--game-dir \"" + path + (path.EndsWith("\\") ? "\\" : "") + "\"";
             }
             info.EnvironmentVariables["TABMP_CLOUD_HOST_ALIAS"] = RoomTunnel.Alias(alias.Text.Trim());
-            info.EnvironmentVariables["TABMP_CLOUD_PASSWORD"] = password;
+            info.EnvironmentVariables["TABMP_CLOUD_PASSWORD"] = password.Text;
             using (Process.Start(info)) { }
         }
         catch (Exception error) { Report("打开加入窗口失败。" + error.Message); }
@@ -348,7 +420,7 @@ internal sealed class CloudHost : Form
 
     async void ExportSeats(object sender, EventArgs e)
     {
-        if (phase != Phase.Lobby || exporting || players.Value < 2) return;
+        if (phase != Phase.Lobby || byNumber.Checked || exporting || players.Value < 2) return;
         string id = room.Text;
         using (var picker = new FolderBrowserDialog {
             Description = "选择本机私人目录。将新建本局子目录，请将各自的席位 ZIP 单独发给对应队友。",
@@ -416,6 +488,7 @@ internal sealed class CloudHost : Form
     {
         internal Phase State;
         internal int Count, Ticks;
+        internal string Code;
         internal bool FinishFailed;
 
         internal void Read(string line)
@@ -430,6 +503,8 @@ internal sealed class CloudHost : Form
                 case "TABMP_CLOSED": State = Phase.Closed; return;
                 case "TABMP_FINISH_FAILED": FinishFailed = true; return;
             }
+            var invitation = Regex.Match(line, @"\ATABMP_CODE ([1-9][0-9]{7})\z");
+            if (invitation.Success) { Code = invitation.Groups[1].Value; return; }
             var options = Regex.Match(line, @"\ATABMP_OPTIONS ([1-6]) (0|[1-9][0-9]{2,5})\z");
             if (options.Success && int.TryParse(options.Groups[2].Value, out int n) && TABMP.MP.RoomProbe.ValidLimit(n))
             {
@@ -444,10 +519,24 @@ internal sealed class CloudHost : Form
         if (closing.IsCancellationRequested || phase == next) return;
         if (phase == Phase.Ending && (next == Phase.Playing || next == Phase.Paused))
             Report("最后一帧未保存，房间仍在运行。请检查进度后重试。");
+        bool ended = phase == Phase.Final || phase == Phase.Closed;
         phase = next;
+        if (next == Phase.Idle)
+        {
+            attached = false;
+            code.Clear();
+            showPassword.Checked = false;
+            if (ended && generatedFor != null) password.Clear();
+            ConfigureInvitation();
+            return;
+        }
         RefreshButtons();
         if (next == Phase.Lobby)
-            Report("房间已就绪。请用席位 1 加入并将其余席位包分别发给队友。");
+        {
+            if (attached) Report("接管不会取回密码。如有密码，请在上方填写或核对开房时的原密码。");
+            Report("房间已就绪。点击“加入房间”使用房主席位 1。" + (players.Value == 1 ? "" :
+                byNumber.Checked ? "点击“复制邀请”，队友凭房间号和密码加入。" : "请将其余席位包分别发给队友。"));
+        }
         if (next == Phase.Playing || next == Phase.Paused || next == Phase.Ending)
             Report(stateText.Text);
     }
@@ -515,6 +604,12 @@ internal sealed class CloudHost : Form
                         failures = 0;
                         if (phase == Phase.Starting)
                         {
+                            attached = true;
+                            byNumber.Checked = reply.Code != null;
+                            code.Text = reply.Code ?? "";
+                            // A fresh window may already have generated the
+                            // next room's password. Never offer it on attach.
+                            if (generatedFor != null && generatedFor != id) password.Clear();
                             if (reply.Count > 0)
                             {
                                 players.Value = reply.Count;
@@ -559,7 +654,10 @@ internal sealed class CloudHost : Form
             }
             else
             {
-                pass = TABMP.MP.RoomPassword.Encode(password);
+                bool numbered = byNumber.Checked;
+                pass = TABMP.MP.RoomPassword.Encode(password.Text);
+                if (numbered && (!configured || players.Value < 2 || pass.Length == 0))
+                    throw new ArgumentException("房间号邀请需要配置云服务器、至少两人和房间密码。");
                 string path = source.Text;
                 if (fresh.Checked && (!hasSettings || independent)) throw new ArgumentException("请在主启动器选择共享基地。");
                 byte[] map = fresh.Checked ? NewMap() : null;
@@ -586,14 +684,19 @@ internal sealed class CloudHost : Form
                 closing.Token.ThrowIfCancellationRequested();
                 RememberId(id);
                 Report(map == null ? "上传完成，正在云端载入存档。请保持窗口打开。" : "云端正在生成生存地图。请保持窗口打开。");
-                var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                launch = Task.Run(() => Remote(host, "start", id, null, ready, count, limit, pass, monitor.Token));
+                if (generatedFor != null) generatedFor = id;
+                var ready = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                launch = Task.Run(() => Remote(host, "start", id, null, ready, count, limit, pass, monitor.Token, numbered));
                 await Task.WhenAny(ready.Task, launch);
                 if (!ready.Task.IsCompleted)
                 {
                     await launch; // Keep preparation errors, e.g. locked map.
                     throw new IOException("未收到房间就绪通知。");
                 }
+                string assigned = await ready.Task;
+                if (numbered != (assigned != null))
+                    throw new IOException("服务器未确认所选邀请方式，请用存档 ID 接管并检查房间状态。");
+                code.Text = assigned ?? "";
                 ChangePhase(Phase.Lobby);
             }
             Phase last = await MonitorRoom(host, id, launch);
@@ -760,14 +863,17 @@ internal sealed class CloudHost : Form
         return folder;
     }
 
-    Reply Remote(string host, string action, string id, Stream zip, TaskCompletionSource<bool> ready = null,
-                 int count = 0, int limit = 0, byte[] pass = null, CancellationToken stop = default)
+    Reply Remote(string host, string action, string id, Stream zip, TaskCompletionSource<string> ready = null,
+                 int count = 0, int limit = 0, byte[] pass = null, CancellationToken stop = default, bool numbered = false)
     {
         if (!ValidId(id)) throw new ArgumentException("存档 ID 须为 32 位小写十六进制字符。");
-        string command = "bash tabmp-check/tools/cloud-host-v38.sh " + action + " " + id;
-        if (action == "start") command += string.Format(CultureInfo.InvariantCulture, " {0} {1} {2} {3}", count, limit, delay, threads);
-        if (action == "start") command += (pass != null && pass.Length > 0 ? " 1 " : " 0 ") +
-            quick.ToString(CultureInfo.InvariantCulture);
+        string command = "bash tabmp-check/tools/cloud-host-v39.sh " + action + " " + id;
+        if (action == "start")
+        {
+            command += string.Format(CultureInfo.InvariantCulture, " {0} {1} {2} {3}", count, limit, delay, threads);
+            command += (pass != null && pass.Length > 0 ? " 1 " : " 0 ") + quick.ToString(CultureInfo.InvariantCulture);
+            if (numbered) command += " 1";
+        }
         var info = new ProcessStartInfo {
             FileName = RoomTunnel.OpenSsh("ssh.exe"),
             Arguments = RoomTunnel.Options + " -T -o ClearAllForwardings=yes " + RoomTunnel.Alias(host) + " " + command,
@@ -801,7 +907,7 @@ internal sealed class CloudHost : Form
                         if (e.Data == "TABMP_READY" && ready != null)
                         {
                             timeout.CancelAfter(Timeout.Infinite);
-                            ready.TrySetResult(true);
+                            ready.TrySetResult(reply.Code);
                         }
                         else reply.Read(e.Data);
                     };
@@ -828,7 +934,7 @@ internal sealed class CloudHost : Form
                     CopyBounded(child.StandardOutput.BaseStream, zip, MaxArchive, false);
                 child.WaitForExit();
                 if (child.ExitCode == 127)
-                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v38.sh。");
+                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v39.sh。");
                 if (child.ExitCode == 255) throw new IOException(RoomTunnel.Error(errors.ToString()));
                 if (child.ExitCode != 0)
                 {

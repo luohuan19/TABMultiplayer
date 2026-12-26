@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installed as tools/cloud-host-v38.sh on the host. SSH stdout is either a
+# Installed as tools/cloud-host-v39.sh on the host. SSH stdout is either a
 # single archive or status markers, never Docker or room logs.
 set -euo pipefail
 umask 077
@@ -19,7 +19,8 @@ case $action in
     upload|new|verify|save|fetch|collect|status|pause|resume|finish) [[ $# == 2 ]] || fail '无效的请求。' ;;
     start)
         [[ ( $# == 4 || $# == 6 || ( $# == 7 && $7 == 1 ) ||
-             ( $# == 8 && $7 =~ ^[01]$ && $8 =~ ^[012]$ ) ) &&
+             ( $# == 8 && $7 =~ ^[01]$ && $8 =~ ^[012]$ ) ||
+             ( $# == 9 && $3 != 1 && $7 == 1 && $8 =~ ^[012]$ && $9 == 1 ) ) &&
             $3 =~ ^[1-6]$ && $4 =~ ^(0|[1-9][0-9]{2,5})$ ]] &&
             (( $4 == 0 || ($4 >= 240 && $4 <= 100000) )) || fail '无效的人数或帧数。'
         if (( $# >= 6 )); then
@@ -106,11 +107,11 @@ with open(sys.argv[1], "xb") as stream:
     # SSH command is only an observer: stdout closing must not end the game.
     command -v setsid >/dev/null || fail '服务器缺少开房工具。'
     TABMP_CLOUD_ID=$id TABMP_CLOUD_DELAY=${5:-0} TABMP_CLOUD_THREADS=${6:-0} \
-        TABMP_CLOUD_PRIVATE=${7:-0} TABMP_CLOUD_QUICK=${8:-0} \
+        TABMP_CLOUD_PRIVATE=${7:-0} TABMP_CLOUD_QUICK=${8:-0} TABMP_CLOUD_INVITE=${9:-0} \
         setsid --wait bash -c '
             cleanup() { rm -f -- "cloud/$TABMP_CLOUD_ID/password"; }
             trap cleanup EXIT
-            bash tools/try-room-v38.sh "$@"
+            bash tools/try-room-v39.sh "$@"
         ' cloud-room "$3" "$4" --public </dev/null >"$output" 2>&1 &
     worker=$!
     trap 'rm -f -- "$output"' EXIT
@@ -121,6 +122,10 @@ with open(sys.argv[1], "xb") as stream:
         while IFS= read -r line; do
             case $line in
                 TABMP_READY|TABMP_FINAL) printf '%s\n' "$line" ;;
+                TABMP_CODE\ *)
+                    if [[ ${9:-0} == 1 && $line =~ ^TABMP_CODE\ [1-9][0-9]{7}$ ]]; then
+                        printf '%s\n' "$line"
+                    fi ;;
                 TABMP_THEME_LOCKED) reason='云端未解锁该地图，请选择幽深森林或改用本地存档。' ;;
                 TABMP_MULTI_BASE) reason='云端暂不支持独立基地，请选择共享基地存档。' ;;
                 TABMP_PREPARE_FAILED) reason='云端生成地图或读取存档失败，请核对设置与存档。' ;;
@@ -206,7 +211,12 @@ if [[ $action == status ]]; then
     options=$(metadata "$base/options" '^[1-6] (0|[1-9][0-9]{2,5})$') &&
         (( ${options#* } == 0 || (${options#* } >= 240 && ${options#* } <= 100000) )) ||
         fail '无法读取房间参数。'
+    code=
+    if [[ -e $room/code || -L $room/code ]]; then
+        code=$(metadata "$room/code" '^[1-9][0-9]{7}$') || fail '房间号无效。'
+    fi
     printf '%s\nTABMP_OPTIONS %s\n' "${state%_FAILED}" "$options"
+    if [[ -n $code ]]; then printf 'TABMP_CODE %s\n' "$code"; fi
     if [[ $state == *_FAILED ]]; then echo TABMP_FINISH_FAILED; fi
     exit 0
 fi

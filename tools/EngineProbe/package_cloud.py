@@ -2,7 +2,10 @@
 
 import argparse
 import hashlib
+import ipaddress
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -75,7 +78,21 @@ def write_room(path, files):
             archive.writestr(entry, files[name], compress_type=ZIP_DEFLATED)
 
 
-def stage(output, room_zip=None):
+def read_profile(path):
+    with path.open('rb') as stream:
+        data = stream.read(161)
+    match = re.fullmatch(rb'TABMP-SERVER-1\n([0-9.]{7,15})\n([1-9][0-9]{0,4})\n[A-F0-9]{64}\n', data)
+    if not match or int(match[2]) > 65535:
+        raise ValueError('Invalid RoomServer.txt')
+    ip = ipaddress.IPv4Address(match[1].decode('ascii'))
+    if (str(ip).encode() != match[1] or not ip.is_global or ip.is_multicast or ip.is_reserved
+            or str(ip).startswith(('192.0.0.', '192.88.99.'))):
+        raise ValueError('Expected a public IPv4 address in RoomServer.txt')
+    return data
+
+
+def stage(output, room_zip=None, server_config=None):
+    profile = read_profile(server_config) if server_config else None
     if not all((output / name).is_file() for name in PROGRAM):
         raise ValueError('Build the normal Mod and launcher before adding CloudRoom')
     destination = output / 'CloudRoom'
@@ -99,6 +116,8 @@ def stage(output, room_zip=None):
             file.write_bytes(data)
             if name.endswith('.sh'):
                 file.chmod(0o755)
+        if profile:
+            (staging / 'RoomServer.txt').write_bytes(profile)
         staging.rename(destination)
     return room_zip
 
@@ -107,9 +126,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path, help='Freshly assembled normal Mod directory')
     parser.add_argument('--room-zip', type=Path, help='Reuse the trusted ZIP from a matching server build')
+    parser.add_argument('--server-config', type=Path, default=os.environ.get('TABMP_ROOM_SERVER_CONFIG') or None,
+                        help='Include a trusted RoomServer.txt in the client only')
     args = parser.parse_args()
     try:
-        room = stage(args.output, args.room_zip)
+        room = stage(args.output, args.room_zip, args.server_config)
         print(f'CloudRoom staged from {room}')
     except (OSError, ValueError, BadZipFile, subprocess.CalledProcessError) as error:
         parser.error(str(error))

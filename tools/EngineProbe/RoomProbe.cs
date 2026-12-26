@@ -15,8 +15,8 @@ using System.Threading.Tasks;
 // No game assemblies or launcher state are needed for a preflight.
 namespace TABMP.MP
 {
-    // A public endpoint and its trust anchor always come from the same
-    // explicitly selected, privately distributed seat archive.
+    // The launcher can use either a private seat or a pinned room server.
+    // The game itself accepts only a seat, never the public server config.
     internal sealed class PublicRoom
     {
         internal const int MaxBytes = 160;
@@ -47,21 +47,34 @@ namespace TABMP.MP
                 !(a == 203 && b == 0 && c == 113);
         }
 
-        internal static PublicRoom Parse(byte[] data)
+        internal static PublicRoom Parse(byte[] data) => Parse(data, false);
+        internal static PublicRoom ParseServer(byte[] data) => Parse(data, true);
+
+        internal bool SameEndpoint(PublicRoom other) => other != null && Address.Equals(other.Address) &&
+            Port == other.Port && fingerprint == other.fingerprint;
+
+        static PublicRoom Parse(byte[] data, bool server)
         {
-            const string invalid = "公网房间信息无效，请向房主重新获取席位包。";
+            string invalid = server ? "云端服务器配置无效，请重新获取完整安装包。" : "公网房间信息无效，请向房主重新获取席位包。";
             if (data == null || data.Length > MaxBytes) throw new InvalidDataException(invalid);
             foreach (byte b in data)
                 if (b != 10 && (b < 33 || b > 126)) throw new InvalidDataException(invalid);
             string[] lines = Encoding.ASCII.GetString(data).Split('\n');
-            if (lines.Length != 6 || lines[0] != "TABMP-PUBLIC-1" || lines[5] != "" ||
+            if (lines.Length != (server ? 5 : 6) || lines[0] != (server ? "TABMP-SERVER-1" : "TABMP-PUBLIC-1") ||
+                lines[lines.Length - 1] != "" ||
                 !IPAddress.TryParse(lines[1], out var address) || address.ToString() != lines[1] || !PublicIPv4(address) ||
                 !int.TryParse(lines[2], NumberStyles.None, CultureInfo.InvariantCulture, out int port) ||
                 port < 1 || port > 65535 || port.ToString(CultureInfo.InvariantCulture) != lines[2] ||
-                lines[3].Length != 64 || lines[4].Length != 44)
+                lines[3].Length != 64 || (!server && lines[4].Length != 44))
                 throw new InvalidDataException(invalid);
             foreach (char ch in lines[3])
                 if (!(ch >= '0' && ch <= '9') && !(ch >= 'A' && ch <= 'F')) throw new InvalidDataException(invalid);
+            if (server)
+            {
+                // Select the invitation protocol in the public gateway's fixed-size preamble.
+                var marker = Encoding.ASCII.GetBytes("TABMP-INVITE-1".PadRight(32, '\0'));
+                return new PublicRoom(address, port, lines[3], marker);
+            }
             byte[] pass;
             try { pass = Convert.FromBase64String(lines[4]); }
             catch (FormatException) { throw new InvalidDataException(invalid); }
@@ -249,7 +262,7 @@ namespace TABMP.MP
             }
         }
 
-        static byte[] Read(Stream stream, int count, Stopwatch watch, int timeoutMs)
+        internal static byte[] Read(Stream stream, int count, Stopwatch watch, int timeoutMs)
         {
             var result = new byte[count];
             int offset = 0;

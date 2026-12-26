@@ -36,7 +36,7 @@ class CloudHostTest(TestCase):
         self.cloud.mkdir(parents=True)
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tools) + ':' + os.environ['PATH'])
         shutil.copyfile(HERE / 'cloud_archive.py', self.tools / 'cloud_archive.py')
-        (self.tools / 'try-room-v38.sh').write_text('''
+        (self.tools / 'try-room-v39.sh').write_text('''
             if [[ -f cloud/$TABMP_CLOUD_ID/password ]]; then
                 stat -c "%a %s" "cloud/$TABMP_CLOUD_ID/password" > password-info
                 [[ $TABMP_CLOUD_PRIVATE == 1 && $# == 3 && ! -e cloud/$TABMP_CLOUD_ID/input/password ]] || exit 2
@@ -53,6 +53,11 @@ class CloudHostTest(TestCase):
             printf "%s" "$TABMP_CLOUD_QUICK" > quick
             echo private-ticket-value
             echo private-ticket-value >&2
+            if [[ $TABMP_CLOUD_INVITE == 1 ]]; then
+                echo 'TABMP_CODE invalid'
+                echo 'TABMP_CODE 12345678 private-ticket-value'
+                echo 'TABMP_CODE 12345678'
+            fi
             echo TABMP_READY
             if [[ -e finish-launch ]]; then cat finish-launch; fi
         ''')
@@ -201,7 +206,7 @@ class CloudHostTest(TestCase):
             self.call('start', '2', bad, success=False)
         # A stand-in room must stay alive and retain its launch lock while
         # the original SSH session and all its foreground processes exit.
-        (self.tools / 'try-room-v38.sh').write_text('''
+        (self.tools / 'try-room-v39.sh').write_text('''
             [[ $1 == 2 && $2 == 0 && $3 == --public ]] || exit 1
             echo TABMP_READY
             for i in {1..100}; do
@@ -232,6 +237,29 @@ class CloudHostTest(TestCase):
         while not (self.root / 'completed').is_file() and time.monotonic() < deadline:
             time.sleep(.02)
         self.assertEqual((self.root / 'completed').read_text(), 'last-tick\n')
+
+    def test_invitation_requires_private_multiplayer_lobby(self):
+        self.call('upload', data=self.upload)
+        for args in [('1', '1', '1'), ('2', '0', '1'), ('2', '1', '0'), ('2', '1', '2')]:
+            players, private, invite = args
+            self.call('start', players, '0', '3', '3', private, '0', invite, data=b'pw', success=False)
+        self.call('start', '2', '0', '3', '3', '1', '0', '1', success=False)
+        response = self.call('start', '6', '0', '3', '3', '1', '0', '1', data='房间密码'.encode())
+        self.assertEqual(response, b'TABMP_CODE 12345678\nTABMP_READY\n')
+        self.assertFalse((self.base / 'password').exists())
+
+    def test_invitation_status_strict_metadata(self):
+        self.active()
+        (self.cloud / 'started').unlink()
+        path = self.root / ROOM / 'code'
+        path.write_bytes(b'87654321')
+        self.assertEqual(self.call('status'), b'TABMP_LOBBY\nTABMP_OPTIONS 2 0\nTABMP_CODE 87654321\n')
+        for code in (b'01234567', b'12345678\nmore', b'123', b'12345678\0'):
+            path.write_bytes(code)
+            self.call('status', success=False)
+        path.unlink()
+        path.symlink_to(self.base / 'options')
+        self.call('status', success=False)
 
     def test_lobby_status_and_managed_control_guards(self):
         self.active()

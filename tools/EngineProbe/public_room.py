@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import base64
+from collections import deque
 from contextlib import suppress
 import hashlib
 import ipaddress
@@ -13,8 +14,12 @@ import shutil
 import signal
 import socket
 import ssl
+import stat
+import struct
 import subprocess
+import sys
 import tempfile
+import unicodedata
 import zipfile
 
 
@@ -25,6 +30,14 @@ LIFETIME_SECONDS = 4 * 60 * 60
 IDLE_SECONDS = 630
 HANDSHAKE_SECONDS = 5
 TOKEN_BYTES = 32
+INVITE = b'TABMP-INVITE-1'.ljust(TOKEN_BYTES, b'\0')
+REQUEST = struct.Struct('<B8s16sH')
+REPLY = struct.Struct('<BBI')
+CHECK, CLAIM, RELEASE = 1, 2, 3
+OK, DENIED, FULL, CLOSED, THROTTLED, RETRY = range(6)
+RESERVE_SECONDS = 180
+INVITE_SECONDS = 570  # The engine needs at least 30 seconds left for preflight.
+MAX_ZIP = 257 * 1024 * 1024
 
 
 def check_address(text, public=False):
@@ -34,11 +47,21 @@ def check_address(text, public=False):
         raise ValueError('Expected a single unicast IPv4 address')
 
 
-def identity(public, *, unlimited=False):
-    """The private key only exists in a private temporary directory during setup."""
+def identity(public, *, unlimited=False, directory=None):
+    """Invitation clients pin the installation certificate before sending a password."""
     check_address(public, public=True)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
+    if directory is not None:
+        cert, key = directory / 'cert.pem', directory / 'key.pem'
+        info = key.lstat()
+        if (directory.is_symlink() or not stat.S_ISREG(cert.lstat().st_mode)
+                or not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_uid != os.getuid() or info.st_nlink != 1):
+            raise ValueError('Expected a private room identity')
+        context.load_cert_chain(cert, key, password=b'')
+        der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding='ascii'))
+        return context, hashlib.sha256(der).hexdigest().upper()
     with tempfile.TemporaryDirectory(prefix='tabmp-tls-') as directory:
         key = Path(directory) / 'key.pem'
         cert = Path(directory) / 'cert.pem'
@@ -81,6 +104,158 @@ def publish(seats, target, public, port, fingerprint, token):
                 archive.writestr('public.txt', spec)
         for path in paths:
             os.replace(Path(staging) / path.name, path)
+    return len(paths)
+
+
+class Invitations:
+    """Allocate guest seats on this event loop. The engine alone admits players."""
+
+    def __init__(self, seats, count, password, now):
+        if not password or len(password) > 256 or any(
+                c == '\ufeff' or unicodedata.category(c) == 'Cc' for c in password.decode('utf-8')):
+            raise ValueError('Invalid room password')
+        self.seats = seats
+        self.directory = seats / 'invited'
+        self.slots = range(2, count + 1)
+        self.deadline = now + INVITE_SECONDS
+        with (seats / 'room.log').open('rb') as log:
+            for line in log.read(65536).splitlines():
+                if line.startswith(b'LOBBY  '):
+                    started = line[7:]
+                    if not started.isdigit() or len(started) > 16:
+                        raise ValueError('Invalid lobby timestamp')
+                    self.deadline = min(now, int(started)) + INVITE_SECONDS
+                    if self.deadline <= now:
+                        raise ValueError('Lobby expired before publication')
+                    break
+        self.password = password
+        self.code = str(secrets.randbelow(90000000) + 10000000).encode('ascii')
+        self.failures = deque()
+        self.reserved = {}  # slot -> (opaque client ID, expiry)
+        self.taken = set()
+        self.sending = set()
+
+    def publish(self):
+        # A lobby uses either manual guest ZIPs or automatic assignments.
+        # Seat 1 stays in its original location for the host's SSH download.
+        if not self.slots or not (self.seats / 'room.log').is_file() or (self.seats / 'code').exists():
+            raise ValueError('Invalid invitation lobby')
+        self.directory.mkdir(mode=0o700)
+        try:
+            for slot in self.slots:
+                name = f'seat-{slot}.zip'
+                os.replace(self.seats / name, self.directory / name)
+            tmp = self.directory / 'code'
+            with tmp.open('xb') as output:
+                os.fchmod(output.fileno(), 0o600)
+                output.write(self.code)
+            os.replace(tmp, self.seats / 'code')
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        (self.seats / 'code').unlink(missing_ok=True)
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def allocate(self, address, operation, code, owner, password, now):
+        # All admission decisions, including starting a download, run without
+        # yielding. Limit the size and lifetime of the failed-attempt list.
+        while self.failures and now - self.failures[0][0] >= 30:
+            self.failures.popleft()
+        if len(self.failures) >= 64 or sum(ip == address for _, ip in self.failures) >= 6:
+            return THROTTLED, 0
+        if not (secrets.compare_digest(code, self.code) & secrets.compare_digest(password, self.password)):
+            self.failures.append((now, address))
+            return DENIED, 0
+        if operation not in (CHECK, CLAIM, RELEASE) or not any(owner):
+            return DENIED, 0
+        if now >= self.deadline:
+            return CLOSED, 0
+        # room.py flushes TAKEN after each engine admission. Never recycle a
+        # confirmed seat, even if the downloader later exits or its lease lapses.
+        try:
+            with (self.seats / 'room.log').open('rb') as log:
+                data = log.read(65537)
+        except OSError:
+            return RETRY, 0
+        if len(data) > 65536 or not data.endswith(b'\n'):
+            return RETRY, 0
+        for line in data.splitlines():
+            if line.startswith(b'COMPLETE'):
+                return CLOSED, 0
+            if line.startswith(b'TAKEN'):
+                fields = line.split()
+                if len(fields) != 2 or fields[1] not in (b'1', b'2', b'3', b'4', b'5', b'6'):
+                    return RETRY, 0
+                self.taken.add(int(fields[1]))
+        existing = None
+        for slot, (client, expires) in list(self.reserved.items()):
+            if slot in self.taken:
+                if owner == client:
+                    return CLOSED, 0
+            elif expires <= now and slot not in self.sending:
+                del self.reserved[slot]
+            elif owner == client:
+                existing = slot
+        if existing in self.sending:
+            return RETRY, 0
+        if operation == RELEASE:
+            if existing:
+                del self.reserved[existing]
+            return OK, existing or 0
+        slot = existing or next((s for s in self.slots if s not in self.reserved and s not in self.taken), 0)
+        if not slot:
+            return FULL, 0
+        if operation == CLAIM:
+            self.reserved[slot] = (owner, now + RESERVE_SECONDS)
+        return OK, slot
+
+    async def respond(self, incoming, outgoing, address):
+        header = await asyncio.wait_for(incoming.readexactly(REQUEST.size), HANDSHAKE_SECONDS)
+        operation, code, owner, size = REQUEST.unpack(header)
+        if not 1 <= size <= 256:
+            outgoing.write(REPLY.pack(DENIED, 0, 0))
+            return
+        password = await asyncio.wait_for(incoming.readexactly(size), HANDSHAKE_SECONDS)
+        loop = asyncio.get_running_loop()
+        status, slot = self.allocate(address, operation, code, owner, password, loop.time())
+        if status != OK or operation != CLAIM:
+            outgoing.write(REPLY.pack(status, 0, 0))
+            return
+        try:
+            stream = (self.directory / f'seat-{slot}.zip').open('rb')
+        except OSError:
+            self.reserved.pop(slot)
+            outgoing.write(REPLY.pack(RETRY, 0, 0))
+            return
+        with stream:
+            size = os.fstat(stream.fileno()).st_size
+            if not 1 <= size <= MAX_ZIP:
+                self.reserved.pop(slot)
+                outgoing.write(REPLY.pack(RETRY, 0, 0))
+                return
+            self.sending.add(slot)
+            try:
+                outgoing.write(REPLY.pack(OK, slot, size))
+                # Avoid stalling active game traffic on disk I/O or a slow guest.
+                remaining = self.deadline - loop.time()
+                await asyncio.wait_for(self.download(stream, outgoing, size), min(180, remaining))
+            finally:
+                self.sending.discard(slot)
+                # The same client can retry a partial transfer; a crashed
+                # launcher cannot hold a slot for the rest of the lobby.
+                self.reserved[slot] = (owner, loop.time() + RESERVE_SECONDS)
+
+    @staticmethod
+    async def download(stream, outgoing, remaining):
+        while remaining:
+            chunk = await asyncio.to_thread(stream.read, min(65536, remaining))
+            if not chunk:
+                return
+            remaining -= len(chunk)
+            outgoing.write(chunk)
+            await asyncio.wait_for(outgoing.drain(), 15)
 
 
 async def copy_stream(source, destination):
@@ -100,7 +275,7 @@ async def close_stream(writer):
         writer.transport.abort()
 
 
-async def session(client, context, token, target):
+async def session(client, context, token, target, invites=None):
     loop = asyncio.get_running_loop()
     writers = []
     pumps = []
@@ -114,6 +289,10 @@ async def session(client, context, token, target):
         writers.append(outgoing)
         # Consume exactly the outer token. A coalesced room hello remains buffered.
         supplied = await asyncio.wait_for(incoming.readexactly(TOKEN_BYTES), HANDSHAKE_SECONDS)
+        if invites is not None and supplied == INVITE:
+            await invites.respond(incoming, outgoing, outgoing.get_extra_info('peername')[0])
+            await asyncio.wait_for(outgoing.drain(), 5)
+            return
         if not secrets.compare_digest(token, supplied):
             return
         reader, writer = await asyncio.wait_for(
@@ -134,18 +313,22 @@ async def session(client, context, token, target):
         await asyncio.gather(*(close_stream(w) for w in writers), return_exceptions=True)
 
 
-async def serve(bind, public, port, target, seats, ready, *, managed=False, unlimited=False):
+async def serve(bind, public, port, target, seats, ready, *, managed=False, unlimited=False,
+                invite_identity=None, password=None):
     """Bind a specific IPv4 address. A port of zero is for local tests only."""
     if unlimited and not managed:
         raise ValueError('--unlimited requires a managed room')
+    if invite_identity is not None and (not managed or not password):
+        raise ValueError('Invitations require a password and managed room')
     check_address(bind)
     if not 1 <= target <= 65535 or not 0 <= port <= 65535 or (not port and bind != LOOPBACK):
         raise ValueError('Invalid port')
-    context, fingerprint = identity(public, unlimited=unlimited)
+    context, fingerprint = identity(public, unlimited=unlimited, directory=invite_identity)
     token = secrets.token_bytes(TOKEN_BYTES)
     loop = asyncio.get_running_loop()
     active = set()
     slots = asyncio.Semaphore(MAX_CONNECTIONS)
+    invites = None
 
     def retired(task):
         active.discard(task)
@@ -158,7 +341,7 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
             # Bound TLS work too, before accepting any unauthenticated socket.
             await slots.acquire()
             client, _ = await loop.sock_accept(listener)
-            task = asyncio.create_task(session(client, context, token, target))
+            task = asyncio.create_task(session(client, context, token, target, invites))
             active.add(task)
             task.add_done_callback(retired)
 
@@ -167,7 +350,11 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind((bind, port))
             port = listener.getsockname()[1]
-            publish(seats, target, public, port, fingerprint, token)
+            count = publish(seats, target, public, port, fingerprint, token)
+            if invite_identity is not None:
+                desk = Invitations(seats, count, password, loop.time())
+                desk.publish()
+                invites = desk
             listener.listen(MAX_CONNECTIONS)
             listener.setblocking(False)
             started = loop.time()
@@ -187,6 +374,8 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
         for task in remaining:
             task.cancel()
         await asyncio.gather(*remaining, return_exceptions=True)
+        if invites is not None:
+            invites.close()
 
 
 async def run(args):
@@ -208,8 +397,11 @@ def main():
     parser.add_argument('--seats', type=Path, required=True)
     parser.add_argument('--managed', action='store_true', help='Accept reconnects for a managed room')
     parser.add_argument('--unlimited', action='store_true', help='Run until the managed room shuts down')
+    parser.add_argument('--invite-identity', type=Path, help='Enable managed guest invitations with a pinned certificate')
     args = parser.parse_args()
     try:
+        if args.invite_identity is not None:
+            args.password = sys.stdin.buffer.read(257)
         asyncio.run(run(args))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile):
         parser.exit(1, 'Unable to start the public room. Check addresses, ports and private packages.\n')

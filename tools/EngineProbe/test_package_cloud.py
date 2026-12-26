@@ -1,7 +1,10 @@
 """Check the distribution boundary without a game install, Go or .NET."""
 
 import hashlib
+import os
 from pathlib import Path
+import ssl
+import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -40,6 +43,32 @@ class CloudPackageTest(TestCase):
         with self.assertRaises(FileExistsError):
             package.stage(self.output, self.archive)
         self.assertPayload(self.files)
+
+    def test_issuer_and_public_profile_client_only(self):
+        tools = self.root / 'tabmp-check/tools'
+        tools.mkdir(parents=True)
+        issue = ['bash', package.HERE / 'init-room-identity.sh', '8.8.8.8', '25565']
+        env = dict(os.environ, HOME=str(self.root))
+        subprocess.run(issue, check=True, env=env, capture_output=True)
+        directory = tools / 'room-identity-v39'
+        profile = directory / 'RoomServer.txt'
+        cert = ssl.PEM_cert_to_DER_cert((directory / 'cert.pem').read_text())
+        pin = hashlib.sha256(cert).hexdigest().upper()
+        self.assertEqual((directory / 'key.pem').stat().st_mode & 0o777, 0o600)
+        self.assertNotEqual(subprocess.run(issue, env=env, capture_output=True).returncode, 0)
+        data = f'TABMP-SERVER-1\n8.8.8.8\n25565\n{pin}\n'.encode()
+        self.assertEqual(package.read_profile(profile), data)
+        package.write_room(self.archive, self.files)
+        for bad in (data + b'extra', data.replace(b'8.8.8.8', b'127.0.0.1'),
+                    data.replace(b'25565', b'65536'), data.lower(), b'x' * 2048):
+            profile.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                package.stage(self.output, self.archive, profile)
+            self.assertFalse(self.destination.exists())
+        profile.write_bytes(data)
+        package.stage(self.output, self.archive, profile)
+        self.assertPayload(dict(self.files, **{'RoomServer.txt': data}))
+        self.assertEqual(package.read_room(self.archive), self.files)
 
     def test_older_server_requires_neither_import_tool(self):
         files = {name: self.files[name] for name in package.LEGACY_FILES}

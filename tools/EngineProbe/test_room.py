@@ -29,6 +29,22 @@ class RoomTest(TestCase):
         for name in (*authority.START, 'commands.bin', 'hashes.bin', 'camera.bin'):
             (self.source / name).write_bytes(name.encode())
 
+    def test_only_retired_tickets_announce_admission_once(self):
+        self.ticket(1)
+        self.ticket(2)
+        output = StringIO()
+        pending = {1, 2}
+        with redirect_stdout(output):
+            room.report_admissions(self.root, pending)
+            (self.root / 'seat-2.txt').unlink()
+            room.report_admissions(self.root, pending)
+            room.report_admissions(self.root, pending)
+            self.assertEqual(pending, {1})
+            (self.root / 'seat-1.txt').unlink()
+            room.report_admissions(self.root, pending)
+        self.assertEqual(output.getvalue(), 'TAKEN  2\nTAKEN  1\n')
+        self.assertFalse(pending)
+
     def ticket(self, slot, port=34567, token=None):
         token = token or str(UUID(int=slot))
         path = self.root / f'seat-{slot}.txt'

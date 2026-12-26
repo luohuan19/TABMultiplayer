@@ -9,6 +9,7 @@
     <Compile Include="../ResumeStream.cs" />
     <Compile Include="../MayorBallot.cs" />
     <Compile Include="../RoomProbe.cs" />
+    <Compile Include="../RoomInvite.cs" />
     <Compile Include="../RoomPassword.cs" />
     <Compile Include="../RoomTunnel.cs" />
     <Compile Include="../SeatDownload.cs" />

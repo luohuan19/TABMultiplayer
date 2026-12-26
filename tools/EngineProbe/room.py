@@ -168,6 +168,15 @@ def runner_heartbeat(cloud):
             pass
 
 
+def report_admissions(room, pending):
+    # The engine retires the private ticket only after the player's handshake.
+    # Publish slot numbers only, never the ticket or the reconnect secret.
+    for slot in sorted(pending):
+        if not (room / f'seat-{slot}.txt').exists():
+            pending.remove(slot)
+            print(f'TAKEN  {slot}', flush=True)
+
+
 def run(game, source, room, ticks, players, server_workers=0, smooth=False, *, stopping=None):
     managed = bool(os.environ.get('TABMP_CLOUD_STORAGE'))
     if not ticks and not managed:
@@ -198,13 +207,20 @@ def run(game, source, room, ticks, players, server_workers=0, smooth=False, *, s
         deadline = None if managed else time.monotonic() + 990 + ticks // 10
         next_heartbeat = 0
         await_seats(process, room, players, stopping=stopping)
+        if managed:
+            # The room and its host gateway share the Linux monotonic clock.
+            # Time spent compressing/copying the map counts towards admission.
+            print(f'LOBBY  {int(time.monotonic())}', flush=True)
         port, target = publish_seats(room, world, players, ticks)
         print(f'PORT  {port}', flush=True)
         for slot in range(1, players + 1):
             print(f'SEAT  {slot} {target / f"seat-{slot}.zip"}', flush=True)
+        pending = set(range(1, players + 1)) if managed else set()
         while True:
             if stopping and stopping():
                 raise KeyboardInterrupt
+            if pending:
+                report_admissions(room, pending)
             now = time.monotonic()
             if watchdog and now >= next_heartbeat:
                 runner_heartbeat(Path('/home/probe/cloud'))
