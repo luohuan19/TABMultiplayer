@@ -110,7 +110,7 @@ internal sealed class CloudHost : Form
         Wide(fields, 4, settings);
         Wide(fields, 5, Caption("仅支持共享基地。暂不支持独立基地、自定 IP 和端口、UPnP 及局域网修复模式。"));
         Wide(fields, 6, Caption("输入延迟 " + (delay == 0 ? "自动" : delay + " 帧") +
-            " · 云端模拟 " + (threads == 0 ? "自动（3 线程）" : Math.Min(threads, 4) + " 线程") +
+            " · 云端模拟 " + (threads == 0 ? "自动，按服务器配额" : Math.Min(threads, 4) + " 线程") +
             "（最多 4 线程） · 所有队友都会收到开局副本。"));
         var invitation = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
         invitation.Controls.AddRange(new Control[] { byNumber, code, copyInvite, inviteHint });
@@ -914,7 +914,7 @@ internal sealed class CloudHost : Form
                  int count = 0, int limit = 0, byte[] pass = null, CancellationToken stop = default, bool numbered = false)
     {
         if (!ValidId(id)) throw new ArgumentException("存档 ID 须为 32 位小写十六进制字符。");
-        string command = "bash tabmp-check/tools/cloud-host-v393.sh " + action + " " + id;
+        string command = "bash tabmp-check/tools/cloud-host-v394.sh " + action + " " + id;
         if (action == "start")
         {
             command += string.Format(CultureInfo.InvariantCulture, " {0} {1} {2} {3}", count, limit, delay, threads);
@@ -981,7 +981,7 @@ internal sealed class CloudHost : Form
                     CopyBounded(child.StandardOutput.BaseStream, zip, MaxArchive, false);
                 child.WaitForExit();
                 if (child.ExitCode == 127)
-                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v393.sh。");
+                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v394.sh。");
                 if (child.ExitCode == 255) throw new IOException(RoomTunnel.Error(errors.ToString()));
                 if (child.ExitCode != 0)
                 {

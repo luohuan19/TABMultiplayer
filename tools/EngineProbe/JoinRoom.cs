@@ -622,6 +622,7 @@ internal static class JoinRoom
                 fps.Items.Add(value == 0 ? "不限（默认）" : Number(value) + " FPS");
             fps.SelectedIndex = 0;
             Row("画面帧率上限", fps);
+            Wide(new Label { Text = "默认平滑显示单位移动，随模拟速度调整。游戏中按 Ctrl+Shift+J 切换。", AutoSize = true });
             Wide(performance);
             Wide(compact);
             Wide(classic);

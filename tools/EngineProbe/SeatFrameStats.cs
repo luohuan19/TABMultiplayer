@@ -172,6 +172,9 @@ internal sealed class SeatFrameStats
 
     Interval frame, totals;
     LoopStats windowLoops, sessionLoops;
+    // Nearest 0.1 ms. Only the last interval of a two-second display window
+    // can exceed 2000 ms, so use the actual peak for that rank.
+    readonly int[] frameTimes = new int[20001];
     int samples, misses, totalMisses, unfocusedLong;
     double start = -1;
     internal Interval Peak { get; private set; }
@@ -216,6 +219,8 @@ internal sealed class SeatFrameStats
             frame.Gen2 = gen2 - frame.Gen2;
             Count++;
             samples++;
+            if (frame.Gap >= 0 && frame.Gap <= 2000)
+                frameTimes[(int)(frame.Gap * 10 + 0.5)]++;
             if (frame.Miss) { misses++; totalMisses++; }
             if (frame.Unfocused && frame.Gap > 50) unfocusedLong++;
             windowLoops.Add(in frame);
@@ -255,15 +260,25 @@ internal sealed class SeatFrameStats
     {
         Peak = default;
         Over50 = 0;
+        Array.Clear(frameTimes, 0, frameTimes.Length);
         samples = 0;
         misses = 0;
         totals = default;
         windowLoops = default;
     }
 
+    double FrameAtRank(int rank)
+    {
+        for (int i = 0; i < frameTimes.Length; i++)
+            if ((rank -= frameTimes[i]) <= 0) return i / 10.0;
+        return Peak.Gap;
+    }
+
     internal string ViewAverages()
     {
         int n = Math.Max(samples, 1);
+        double p95 = FrameAtRank(samples - samples / 20);
+        double p99 = FrameAtRank(samples - samples / 100);
         // Average over all completed intervals, including those without a
         // command or draw. Join, physics, deferred and orders are within driver.
         return FormattableString.Invariant(
@@ -272,7 +287,8 @@ internal sealed class SeatFrameStats
             $"driverAvgMs={totals.Driver / n:F2} joinAvgMs={totals.Join / n:F2} physicsAvgMs={totals.Physics / n:F2} deferredAvgMs={totals.Deferred / n:F2} ordersAvgMs={totals.Orders / n:F2} totalOrders={totals.Commands} overlayAvgMs={totals.Overlay / n:F2} ") +
             FormattableString.Invariant(
             $"preDrawAvgMs={totals.View.BeforeDraw / n:F2} finishAvgMs={totals.View.Finish / n:F2} betweenAvgMs={totals.View.Between / n:F2} startAvgMs={totals.View.Start / n:F2} cameraAvgMs={totals.View.Camera / n:F2} setupAvgMs={totals.View.Setup / n:F2} inputAvgMs={totals.View.Input / n:F2} ") +
-            windowLoops.Text(Peak.View.Windows);
+            windowLoops.Text(Peak.View.Windows) +
+            FormattableString.Invariant($" p95FrameMs={p95:F1} p99FrameMs={p99:F1}");
     }
 
     internal string Summary() => string.Format(CultureInfo.InvariantCulture,

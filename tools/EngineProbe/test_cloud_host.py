@@ -24,6 +24,21 @@ GAME = ('name=共享 基地\ntheme=6\nseed=-127\nduration=3\npopulation=5\nscale
 
 
 class CloudHostTest(TestCase):
+    def test_cpu_budget_is_separate_from_game_workers(self):
+        script = (HERE / 'try-room.sh').read_text()
+        options = script[script.index('cpu_limit='):script.index('route_args=()')]
+        self.assertIn('--cpus="$cpu_limit"', script)
+        command = options + 'printf "%s %s" "$cpu_limit" "$workers"'
+        for limit, threads, expected in [('', '0', '3.5 3'), ('4', '0', '4 4'),
+                                         ('4', '3', '4 3'),
+                                         ('4', '2', '4 2'), ('3.5', '4', '3.5 4'),
+                                         ('4', '8', '4 4'), ('4 --privileged', '3', None)]:
+            result = subprocess.run(['bash', '-eu', '-c', command], capture_output=True,
+                                    env={'TABMP_CLOUD_CPUS': limit, 'TABMP_CLOUD_THREADS': threads},
+                                    text=True)
+            self.assertEqual(result.returncode, 2 if expected is None else 0, result.stderr)
+            self.assertEqual(result.stdout, expected or '')
+
     def test_room_timing_retains_only_recent_numeric_samples(self):
         script = (HERE / 'try-room.sh').read_text()
         fn = script[script.index('room_timing() {'):script.index('cleanup() {')]
@@ -65,7 +80,7 @@ class CloudHostTest(TestCase):
         self.cloud.mkdir(parents=True)
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tools) + ':' + os.environ['PATH'])
         shutil.copyfile(HERE / 'cloud_archive.py', self.tools / 'cloud_archive.py')
-        (self.tools / 'try-room-v393.sh').write_text('''
+        (self.tools / 'try-room-v394.sh').write_text('''
             if [[ -f cloud/$TABMP_CLOUD_ID/password ]]; then
                 stat -c "%a %s" "cloud/$TABMP_CLOUD_ID/password" > password-info
                 [[ $TABMP_CLOUD_PRIVATE == 1 && $# == 3 && ! -e cloud/$TABMP_CLOUD_ID/input/password ]] || exit 2
@@ -235,7 +250,7 @@ class CloudHostTest(TestCase):
             self.call('start', '2', bad, success=False)
         # A stand-in room must stay alive and retain its launch lock while
         # the original SSH session and all its foreground processes exit.
-        (self.tools / 'try-room-v393.sh').write_text('''
+        (self.tools / 'try-room-v394.sh').write_text('''
             [[ $1 == 2 && $2 == 0 && $3 == --public ]] || exit 1
             echo TABMP_READY
             for i in {1..100}; do

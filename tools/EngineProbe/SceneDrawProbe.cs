@@ -51,7 +51,11 @@ internal static class SceneDrawProbe
         SeatFrameStats.Mark(SeatFrameStats.Phase.Start);
     }
 
-    static void Rendered() => SeatFrameStats.Mark(SeatFrameStats.Phase.Between);
+    static void Rendered()
+    {
+        SeatFrameStats.Mark(SeatFrameStats.Phase.Between);
+        if (ReplayClock.SmoothSeat && Session.LockstepRunning) Session.Instance?.SeatRenderFinished();
+    }
 
     // The game polls at both ends of the frame. DXForm also polls directly
     // on mouse and keyboard events between paints.

@@ -89,7 +89,14 @@ public sealed partial class Session
     // Network slots are 1..6. Only command feedback uses this number.
     // Lockstep itself remains a solo replay with its original internal slot.
     internal int DispatchPlayer => ticket?.Slot ?? Me;
-    internal double SeatVisualStart(double nowMs) => displayClock.VisualStart(nowMs);
+    internal double SeatVisualStart(double nowMs) =>
+        displayClock.StartPose(nowMs, checkedTick < 1 || seat.Buffered >= 2);
+    internal double SeatPoseElapsed(double elapsedMs) => displayClock.PoseElapsed(elapsedMs);
+
+    internal void SeatRenderFinished()
+    {
+        if (seatWindow != null) paintClock.RenderFinished(Driver.WallMs);
+    }
 
     internal void PaceSeat()
     {
@@ -193,7 +200,7 @@ public sealed partial class Session
             var peak = SeatStats.Peak;
             Log.Info($"SEAT DISPLAY fps={fps:F1} tps={tps:F1} smoothFrames={Smooth.Frames - sampleSmooth} " +
                 $"maxQueue={sampleQueue} maxFrameMs={peak.Gap:F1} over50ms={SeatStats.Over50} " +
-                $"maxReceiveGapMs={seat.TakeReceiveGap():F1} rttMs={rtt:F1} fpsLimit={fpsLimit} interpolation={Cfg.Smooth} " +
+                $"maxReceiveGapMs={seat.TakeReceiveGap():F1} rttMs={rtt:F1} fpsLimit={fpsLimit} interpolation={Cfg.Smooth} posePeriodMs={displayClock.PosePeriodMs:F1} " +
                 $"seatInputs={submitted} paintRequests={paintRequests} paintsServiced={paintsServiced} verified={checkedTick + 1}/{ticket.Ticks} " +
                 SeatStats.ViewAverages() + (peak.Gap > 33 ? " " + peak.Detail() : ""));
         }

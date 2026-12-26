@@ -4,6 +4,38 @@ using TABMP.MP;
 
 internal static class SeatFrameTests
 {
+    static void FramePercentiles()
+    {
+        var stats = new SeatFrameStats();
+        double now = 5000;
+        stats.Begin(now, 0, 0);
+        void Gap(double ms) => stats.Begin(now += ms, 0, 0);
+        void Expect(string pair)
+        {
+            if (!stats.ViewAverages().Contains(pair))
+                throw new Exception("Unexpected frame-time percentiles: " + stats.ViewAverages());
+        }
+
+        Expect("p95FrameMs=0.0 p99FrameMs=0.0");
+        Gap(120.12);
+        Gap(33.31);
+        for (int i = 0; i < 4; i++) Gap(16.67);
+        for (int i = 0; i < 94; i++) Gap(10);
+        // Nearest ranks 95 and 99, independent of insertion order.
+        Expect("p95FrameMs=16.7 p99FrameMs=33.3");
+        Gap(2150);
+        // With 101 intervals the ranks round up to 96 and 100.
+        Expect("p95FrameMs=16.7 p99FrameMs=120.1");
+        stats.ResetWindow();
+        Expect("p95FrameMs=0.0 p99FrameMs=0.0");
+        Gap(2000);
+        Expect("p95FrameMs=2000.0 p99FrameMs=2000.0");
+        stats.ResetWindow();
+        Gap(2834.5);
+        Expect("p95FrameMs=2834.5 p99FrameMs=2834.5");
+        stats.Stop();
+    }
+
     static void LongRenderGap()
     {
         var spans = new SeatFrameStats.Spans();
@@ -128,6 +160,7 @@ internal static class SeatFrameTests
 
     internal static void Run()
     {
+        FramePercentiles();
         LongRenderGap();
         InputBetweenRenders();
         var stats = new SeatFrameStats();

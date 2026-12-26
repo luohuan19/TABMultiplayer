@@ -7,9 +7,9 @@ export DOCKER_HOST=unix:///var/run/docker.sock
 n=${1:-1}
 ticks=${2:-1800}
 usage() {
-    echo '用法 bash tools/try-room-v393.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
+    echo '用法 bash tools/try-room-v394.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
     echo '不限时开房请用云端房主窗口。' >&2
-    echo "查看状态 bash tools/try-room-v393.sh --status" >&2
+    echo "查看状态 bash tools/try-room-v394.sh --status" >&2
     exit 2
 }
 public_port=25565
@@ -84,6 +84,13 @@ if [[ -e current || -L current ]]; then echo '上次席位目录未释放，请�
 if (( $(df -m . | tail -1 | awk '{print $4}') < 5500 )); then echo '磁盘可用空间不足，未启动容器。'; exit 2; fi
 if (( $(awk '/MemAvailable/{print $2}' /proc/meminfo) < 4250000 )); then echo '可用内存不足，未启动容器。'; exit 2; fi
 cloud_id=${TABMP_CLOUD_ID:-}
+# The operator sets a container budget independently of the host player's
+# tile worker count. A four-vCPU dedicated node can give the room all cores.
+cpu_limit=${TABMP_CLOUD_CPUS:-3.5}
+case "$cpu_limit" in
+    3.5|4) ;;
+    *) echo 'TABMP_CLOUD_CPUS 仅支持 3.5 或 4。' >&2; exit 2 ;;
+esac
 workers=${TABMP_CLOUD_THREADS:-0}
 delay=${TABMP_CLOUD_DELAY:-0}
 quick=${TABMP_CLOUD_QUICK:-0}
@@ -99,7 +106,12 @@ if (( invite )); then
     invite_args=(--invite-identity "$identity")
 fi
 [[ $delay =~ ^[0369]$ && $workers =~ ^[023468]$ && $quick =~ ^[012]$ ]] || usage
-if (( workers == 0 )); then workers=3; elif (( workers > 4 )); then workers=4; fi
+if (( workers == 0 )); then
+    # Use the dedicated node's fourth core without overriding manual choices.
+    workers=${cpu_limit%%.*}
+elif (( workers > 4 )); then
+    workers=4
+fi
 route_args=()
 container_cmd=(sleep 12500)
 if [[ -n $cloud_id ]]; then
@@ -127,7 +139,7 @@ while monotonic() < deadline:
 fi
 expected=${TABMP_ROOM_SHA256:-}
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || { echo '尚未配置房间包校验值。'; exit 2; }
-pkg=tools/TABMP-catchup.7-room-v393.zip
+pkg=tools/TABMP-catchup.7-room-v394.zip
 test "$(sha256sum "$pkg" | cut -d ' ' -f1)" = "$expected" || { echo '实验包校验失败，未创建房间。'; exit 1; }
 image=$(cat tools/runtime-10/image.id)
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -170,6 +182,12 @@ cleanup() {
         fi
     fi
     if [[ $c =~ ^[0-9a-f]{64}$ && "$(cat "$d/container.id")" == "$c" && "$(docker inspect --format '{{index .Config.Labels "tabmp.room"}}' "$c" 2>/dev/null)" == "$d" ]]; then
+        # One cgroup snapshot for the room lifetime, including load and saves.
+        # Keep this optional on hosts without cgroup v2.
+        {
+            printf 'cpu_limit %s\nworkers %s\n' "$cpu_limit" "$workers"
+            probe sh -c 'if [ -r /sys/fs/cgroup/cpu.stat ]; then grep -E "^(usage_usec|nr_periods|nr_throttled|throttled_usec) [0-9]+$" /sys/fs/cgroup/cpu.stat; fi' </dev/null
+        } >"$d/cpu-stats.log"
         if [[ $room =~ ^/home/probe/active/room-[a-z0-9_-]+$ ]]; then
             room_timing "$room" >"$d/engine-stats.log"
             probe sh -c 'grep -hE "AUTH (ADMIT|FINAL|REJECT|START|PROBE|ORDER|READY|MAYOR|OPTIONS|RECONNECT|COMPLETE)|CLOUD (SAVE|PAUSE|RESUME)|CLOCK PROBE stopped|SEAT stopped|Room expired|Loading failed|Applying the recorded start state failed" "$1"/world-0/logs/TABMP_replay*.log "$1"/tmp*/0/bin/logs/TABMP_replay*.log "$1"/world-0/replay-*/probe-replay.log 2>/dev/null | tail -80' sh "$room" </dev/null >"$d/authority.log"
@@ -186,7 +204,7 @@ cleanup() {
                     collected=
                     break
                 fi
-                if collected=$(bash tools/cloud-host-v393.sh collect "$cloud_id" </dev/null); then
+                if collected=$(bash tools/cloud-host-v394.sh collect "$cloud_id" </dev/null); then
                     keep=0
                     break
                 fi
@@ -212,7 +230,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 docker run --rm --init --network none -d --label tabmp.check=managed --label "tabmp.room=$d" --label "tabmp.cloud=$cloud_id" \
-    --memory=5g --memory-swap=5g --cpus=3.5 --pids-limit=512 --shm-size=256m \
+    --memory=5g --memory-swap=5g --cpus="$cpu_limit" --pids-limit=512 --shm-size=256m \
     --security-opt=no-new-privileges=true "$image" "${container_cmd[@]}" > "$d/container.id"
 c=$(cat "$d/container.id")
 test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{len .NetworkSettings.Networks}} {{len .Mounts}} {{.Image}}' "$c")" = "none 1 0 $image"
@@ -305,15 +323,15 @@ echo "房间已就绪，用时 ${SECONDS} 秒。预计约 $(date -d "+10 minutes
 echo '可在启动器设置画面帧率上限。开局后按 Ctrl+Shift+I 切换帧率和主机延迟显示。'
 if (( public_mode )); then
     echo "本次公网入口 $public_ip:$public_port 已在主机监听，仍需云防火墙允许 TCP $public_port。"
-    echo '房主用 v3.9.3 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
+    echo '房主用 v3.9.4 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
     echo '可先点「只检查连接」。公网失败时，同一窗口可改选「自动 SSH 转发」，无需重开房间。'
     if (( invite )); then echo '队友选择房间号加入，输入本局房间号和密码。'
     else echo '队友用公网直连（TLS 加密）和各自的私有席位 ZIP。无需填写地址、端口或 SSH。'; fi
 elif (( ${#nb[@]} )); then
-    echo "房主打开 v3.9.3 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
+    echo "房主打开 v3.9.4 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
     echo "队友选择 NetBird 直连，填 $ip4，使用房主私发的对应席位 ZIP，无需运行 SSH。"
 else
-    echo '房主打开 v3.9.3 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
+    echo '房主打开 v3.9.4 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
 fi
 if (( !invite && (n > 1 || ${#nb[@]}) )); then
     for i in $(seq "$n"); do echo "scp mc:tabmp-check/current/seat-$i.zip ."; done

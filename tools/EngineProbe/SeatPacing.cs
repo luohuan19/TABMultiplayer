@@ -13,6 +13,8 @@ internal sealed class SeatPaintPacing
     readonly double period;
     readonly bool highRefresh;
     double lastInput = double.NegativeInfinity;
+    double renderStart;
+    bool hadInput, bridge;
     double due = double.PositiveInfinity;
     int events;
     bool posted, stale;
@@ -25,9 +27,22 @@ internal sealed class SeatPaintPacing
 
     internal void RenderStarted(double now)
     {
+        // A mouse message cannot be delivered while the UI thread is drawing.
+        // Only bridge the one draw immediately following an actual input.
+        bridge = hadInput && now - lastInput <= BurstGap;
+        hadInput = false;
+        renderStart = now;
         due = now + period;
         events = 0;
         stale = posted;
+    }
+
+    internal void RenderFinished(double now)
+    {
+        double occupied = now - renderStart;
+        if (bridge && occupied > 0 && occupied <= 100)
+            lastInput += occupied;
+        bridge = false;
     }
 
     internal bool Input(double now)
@@ -35,7 +50,9 @@ internal sealed class SeatPaintPacing
         if (double.IsPositiveInfinity(due)) return false;
         // At 80+ FPS the draw itself may leave room for just one input
         // message per frame. Remember the burst across adjacent renders.
-        bool sustained = highRefresh ? now - lastInput <= BurstGap : ++events >= 2;
+        bool sustained = now - lastInput <= BurstGap;
+        if (!highRefresh && ++events >= 2) sustained = true;
+        hadInput = true;
         lastInput = now;
         if (!sustained || posted || now < due) return false;
         posted = true;
@@ -66,6 +83,49 @@ internal sealed class SeatPacing
     const double JoinBudgetMs = Period / 2;
     double due;
     double previousFrame = -1, averageFrameMs = Period / 2;
+    // Estimate the time between actual poses, including synchronous physics.
+    // This state is display-only. Never use it to decide when to take a tick.
+    readonly double[] poseIntervals = new double[6];
+    double lastPose = double.NaN;
+    int observed, writeAt;
+    internal double PosePeriodMs { get; private set; } = Period;
+
+    internal double StartPose(double nowMs, bool reset)
+    {
+        double interval = nowMs - lastPose;
+        lastPose = nowMs;
+        if (reset || !(interval > 0 && interval < 250))
+        {
+            observed = writeAt = 0;
+            PosePeriodMs = Period;
+        }
+        else
+        {
+            poseIntervals[writeAt] = interval;
+            writeAt = (writeAt + 1) % poseIntervals.Length;
+            if (observed < poseIntervals.Length) observed++;
+            if (observed == poseIntervals.Length)
+            {
+                // Trim one hitch and one short recovery interval. A single
+                // late packet should not slow the next several animations.
+                double sum = 0, shortest = double.MaxValue, longest = 0;
+                foreach (double dt in poseIntervals)
+                {
+                    sum += dt;
+                    shortest = Math.Min(shortest, dt);
+                    longest = Math.Max(longest, dt);
+                }
+                double mean = (sum - shortest - longest) / (observed - 2);
+                // Leave the original phase correction intact near 30 Hz.
+                PosePeriodMs = mean > (PosePeriodMs > Period ? 36 : 39)
+                    ? Math.Min(150, mean) : Period;
+            }
+        }
+        return PosePeriodMs > Period ? nowMs : VisualStart(nowMs);
+    }
+
+    internal double PoseElapsed(double elapsedMs) =>
+        PosePeriodMs > Period ? elapsedMs * (Period / PosePeriodMs) : elapsedMs;
 
     // Ready releases one tick on each draw while the queue is long. Above
     // 30 FPS this drains short bursts without waiting for a second logic task.

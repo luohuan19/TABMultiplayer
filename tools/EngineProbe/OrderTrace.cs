@@ -117,6 +117,15 @@ internal static class OrderWarmup
         Include(typeof(Hud), "MakeSelectionSet", "CommandFromId", "MakeTarget", "IsPlacement", "SlotOf");
         Include(typeof(Builds), "SiteHasPlayerStructure", "SiteCheck", "PlacePostfix", "SiteBlocker");
         Include(typeof(OrderMarkers), "OnCommand", "OnRightClick", "Add");
+        // Prepare drawing and input paths before the first real click. Compile
+        // only, without mutating the selection or issuing a synthetic command.
+        if (ReplayClock.SmoothSeat)
+        {
+            Include(typeof(HudSnapshot), "Capture", "Serialize");
+            Include(typeof(Hud), "SelectedEntities");
+            Include(typeof(Feedback), "OnCommand", "OnRightClick");
+            Include(typeof(OrderMarkers), "Frame", "DrawOrder", "DrawBuilding");
+        }
         Include(typeof(ProbeRecording), "Dispatched");
         Compile(Hud.RightClick);
         Compile(Hud.ExecuteCommand);

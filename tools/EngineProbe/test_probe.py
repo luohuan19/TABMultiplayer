@@ -178,6 +178,7 @@ class IsolatedBuild(TestCase):
             smooth = Path('TABMP.Sim/Smooth.cs')
             self.assertIn('!ReplayClock.SmoothSeat || Driver.TicksRun == 0', (mod / smooth).read_text())
             self.assertIn('ReplayClock.SmoothSeat ? Driver.TickMs : MaxOffset', (mod / smooth).read_text())
+            self.assertIn('ReplayClock.SmoothSeat ? instance.SeatPoseElapsed(Driver.WallMs - Driver.VisualWallMs)', (mod / smooth).read_text())
             self.assertNotIn('ReplayClock', (root / 'mod/TABMP.LS2' / smooth).read_text())
             self.assertNotIn('ReplayClock.Streaming', (root / 'mod/TABMP.LS2' / driver).read_text())
             deep = Path('TABMP.Sim/DeepState.cs')

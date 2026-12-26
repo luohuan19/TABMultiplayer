@@ -4,6 +4,7 @@ import shutil
 import tempfile
 from pathlib import Path
 import prepare_handlers
+import prepare_input
 import prepare_shared
 import prepare_snapshot
 import prepare_interpolation
@@ -227,6 +228,7 @@ def prepare(root):
     private static int RegisterTypeHash(Type t)''')
     prepare_workers.apply(lab)
     prepare_handlers.apply(lab)
+    prepare_input.apply(lab)
     prepare_shared.apply(lab)
     prepare_snapshot.apply(lab)
     # A large capture or room admission can legitimately have no game
@@ -254,6 +256,8 @@ def prepare(root):
                '(!ReplayClock.SmoothSeat || Driver.TicksRun == 0))')
     patch_once(smooth, 'Math.Min(MaxOffset,',
                'Math.Min(ReplayClock.SmoothSeat ? Driver.TickMs : MaxOffset,')
+    elapsed = '(Driver.WallMs - Driver.VisualWallMs)'
+    patch_once(smooth, elapsed, f'(ReplayClock.SmoothSeat ? instance.SeatPoseElapsed{elapsed} : {elapsed})')
     prepare_interpolation.apply(lab)
     for method, phase in [('Begin_Prefix', 'Capture'), ('End', 'Restore')]:
         entry = f'public static void {method}()\n\t{{'

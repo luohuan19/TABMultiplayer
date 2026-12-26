@@ -288,8 +288,141 @@ internal static class SeatPacingTests
         Check(pacing.FrameBudget(15, now + 40) == 3, "did not resume multi-step recovery when slow");
     }
 
+    static void ContinuousDrag(int fps)
+    {
+        var clock = new SeatPaintPacing(fps);
+        clock.RenderStarted(0);
+        clock.RenderFinished(32);
+        Check(!clock.Input(33), "isolated input started an extra render");
+        for (int i = 1; i <= 30; i++)
+        {
+            double start = i * 34;
+            clock.RenderStarted(start);
+            clock.RenderFinished(start + 32);
+            Check(clock.Input(start + 33), "lost one-poll drag over a slow render");
+            Check(clock.Take(start + 33), "failed to service one-poll drag");
+        }
+        clock.RenderStarted(1054);
+        clock.RenderFinished(1086);
+        Check(!clock.Input(1187), "bridged an idle input gap");
+        clock.RenderStarted(1188);
+        clock.RenderFinished(1450);
+        Check(!clock.Input(1451), "bridged a long stall");
+    }
+
+    // Replay an ordered stream at a fixed display cadence. Only the visual
+    // clock may change: the control must admit every packet on the same draw.
+    static void SlowPoses(int fps, int tps)
+    {
+        var control = Start(0);
+        var clock = Start(0);
+        int taken = 0, legacyHeld = 0, held = 0;
+        double anchor = clock.StartPose(0, true), previous = 0, previousLegacy = 0, legacyAnchor = 0;
+        for (int frame = 1; frame <= fps * 10; frame++)
+        {
+            double now = frame * 1000.0 / fps;
+            double delta = clock.PoseElapsed(now - anchor);
+            double pose = taken * Step + Math.Clamp(delta, 0, Step);
+            double old = taken * Step + Math.Clamp(now - legacyAnchor, 0, Step);
+            Check(pose >= previous - .0001 && pose <= (taken + 1) * Step + .0001,
+                "pose rewound or went beyond the next tick");
+            if (frame > fps * 2)
+            {
+                if (pose - previous < .01) held++;
+                if (old - previousLegacy < .01) legacyHeld++;
+            }
+            previous = pose;
+            previousLegacy = old;
+            int queued = frame * tps / fps - taken;
+            long next = taken + 2;
+            Check(clock.Ready(next, now, queued) == control.Ready(next, now, queued),
+                "visual clock changed gameplay timing");
+            if (queued == 0 || !clock.Ready(next, now, queued)) continue;
+            clock.Took(next, now);
+            control.Took(next, now);
+            anchor = clock.StartPose(now, queued >= 3);
+            legacyAnchor = control.VisualStart(now);
+            taken++;
+        }
+        Check(taken == 10 * tps, "delayed a packet");
+        if (tps == 30)
+            Check(held == legacyHeld && clock.PosePeriodMs == Step, "normal cadence changed");
+        else
+            Check(legacyHeld > 0 && held * 2 < legacyHeld, "slow presentation still stalls");
+        Console.WriteLine($"POSE fps={fps} tps={tps} samples={8 * fps} oldHeld={legacyHeld} held={held}");
+        clock.StartPose(11000, false);
+        Check(clock.PosePeriodMs == Step, "pause treated as a tick interval");
+        for (int i = 1; i <= 9; i++) clock.StartPose(11000 + 90 * i, false);
+        Check(Math.Abs(clock.PoseElapsed(45) - Step / 2) < .001, "wrong animation speed");
+        clock.StartPose(11820, true);
+        Check(clock.PosePeriodMs == Step, "kept slow pose during catch-up");
+    }
+
+    static void UnevenPoses()
+    {
+        var clock = Start(0);
+        double now = 0;
+        clock.StartPose(now, true);
+        foreach (double dt in new[] { Step, Step, 120, 9, Step, Step, Step, Step, Step, Step, Step, Step })
+        {
+            clock.StartPose(now += dt, false);
+            Check(clock.PosePeriodMs == Step, "isolated hitch slowed normal motion");
+        }
+        for (int i = 0; i < 24; ++i)
+        {
+            double start = clock.StartPose(now += i % 2 == 0 ? 75 : 105, false);
+            if (i < 5) continue;
+            Check(start == now && Math.Abs(clock.PosePeriodMs - 90) < .001,
+                "uneven slow arrival lost the measured pace");
+        }
+        for (int i = 0; i < 6; ++i) clock.StartPose(now += Step, false);
+        Check(clock.PosePeriodMs == Step, "kept slow pace after delivery recovered");
+    }
+
+    // Synthetic 32 FPS / 11 TPS. Draws can stall and packets can arrive
+    // together. Compare display times before admitting the next tick.
+    static void IrregularSlowPoses()
+    {
+        int[] draws = { 21, 26, 37, 19, 31, 43, 20, 20, 22, 19, 25, 28, 17, 29, 90, 53 };
+        int[] gaps = { 83, 65, 97, 125, 77, 85, 60, 150, 83, 93, 82 };
+        var clock = Start(0);
+        var control = Start(0);
+        int now = 0, arrival = gaps[0], delivered = 0, taken = 0, held = 0, oldHeld = 0;
+        double anchor = clock.StartPose(0, true), oldAnchor = 0, previous = 0, oldPrevious = 0;
+        for (int i = 0; i < 320; ++i)
+        {
+            now += draws[i % draws.Length];
+            double pose = taken * Step + Math.Clamp(clock.PoseElapsed(now - anchor), 0, Step);
+            double old = taken * Step + Math.Clamp(now - oldAnchor, 0, Step);
+            Check(pose >= previous - .0001, "irregular display went backwards");
+            if (now > 2000 && pose - previous < .01) held++;
+            if (now > 2000 && old - oldPrevious < .01) oldHeld++;
+            previous = pose;
+            oldPrevious = old;
+            while (arrival <= now) arrival += gaps[++delivered % gaps.Length];
+            int queued = delivered - taken;
+            int next = taken + 2;
+            bool ready = clock.Ready(next, now, queued);
+            Check(ready == control.Ready(next, now, queued), "irregular display changed tick admission");
+            if (!ready || queued == 0) continue;
+            clock.Took(next, now);
+            control.Took(next, now);
+            anchor = clock.StartPose(now, queued >= 3);
+            oldAnchor = control.VisualStart(now);
+            taken++;
+        }
+        Check(now == 10000 && taken == 110, "irregular stream lost a tick");
+        Check(oldHeld > 0 && held * 2 < oldHeld, "irregular slow presentation still stalls");
+        Console.WriteLine($"POSE synthetic irregular samples=256 oldHeld={oldHeld} held={held}");
+    }
+
     internal static void Run()
     {
+        IrregularSlowPoses();
+        UnevenPoses();
+        foreach (int fps in new[] { 0, 60, 90, 120 }) ContinuousDrag(fps);
+        foreach (int fps in new[] { 30, 60, 90 })
+            foreach (int tps in new[] { 11, 15, 22, 30 }) SlowPoses(fps, tps);
         PaintDuringInput();
         foreach (int fps in new[] { 0, 90, 120 }) FastInput(fps);
         foreach (int fps in new[] { 50, 80, 120 }) AfterHitch(fps);
