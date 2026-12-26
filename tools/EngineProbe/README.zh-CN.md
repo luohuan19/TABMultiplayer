@@ -33,11 +33,40 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 
 ## 从 Windows 加入临时权威房间
 
-此模式供受信任的小组在测试账户使用。每个客户端仍运行完整的 GOG 引擎。服务器分配操作顺序，执行每一帧并发布操作和校验值。客户端只执行收到的连续帧，本机绘制和网络收发分开。测试房间在指定帧数后关闭，**不会把进度保存为可继续游玩的存档**。不支持中途加入、掉线重连、个人读档修复、分基地、投票或全队暂停。原版启动器与中继入口不能加入此房间。
+房间供受信任的小组测试共享基地。服务器给操作排序，执行每一帧并发布操作和校验值。每名玩家仍需运行完整的 GOG 游戏，在本机模拟和绘制。请使用与服务端同一份实验包。普通 Mod 的房主、直连和中继入口都不能加入这个房间。
+
+**全员有 10 分钟入场。** 从服务器生成本局票据并开始等人时计时，取票、预检、游戏启动和地图载入都占用这段时间。请先装好实验包、准备好网络，再通知管理员开房。满员且全员确认第 0 帧后就开始游戏。实际游玩时长取决于房间设定的帧数。
+
+### 玩家操作
+
+1. 在独立的 Windows 测试账户下关闭其他游戏实例，解压实验包。保留同目录的 `JoinRoom.exe`、游戏启动器 EXE、`TABMP.Multiplayer.dll`、`0Harmony.dll` 和 `Mono.Cecil.dll`。双击 `JoinRoom.exe`，选择含 `TheyAreBillions.exe` 的 GOG 64 位 1.1.4 游戏目录。可勾选 800×600 小窗口。
+2. 确认管理员分给你的席位号，按下表选择连接方式。每人只使用自己的席位。重新开房后必须取新票，即使席位号和地图相同。
+3. 点击「加入测试」。程序先检查本机游戏和实验包，再通过短连接核对本次房间、票据、Mod 构建、人数和总帧数。**预检通过不占用或预留席位**，游戏载入后会重新连接并正式入场。请保持加入窗口打开，等待所有人完成开局校验后再下令。
+
+| 连接方式 | 使用条件和填写方法 |
+| --- | --- |
+| 自动 SSH 转发（推荐） | 需要 Windows OpenSSH 客户端、已核对并信任的主机指纹、可免交互登录且获准转发的账户。填自己的 SSH 别名，例如 `mc`。留空「席位包」，在「自动获取席位」选择号码，即可从当前会话取票。已有本局 ZIP 时也可直接选择文件。程序自动分配本机端口、建立隧道，结束时关闭本次创建的隧道。 |
+| 手动 SSH 隧道 | 选择管理员单独发给你的席位 ZIP，无需解压。填 SSH 别名和本机端口，端口留空时沿用票内端口。在 PowerShell 执行窗口生成的命令，保持该终端打开。 |
+| NetBird 直连 | 需管理员先启用 NetBird 入口并允许你的设备。连接 NetBird 后，选择本局 ZIP，填**游戏节点的 NetBird IPv4**。服务端端口通常留空，默认取票内端口。已有 ZIP 时无需 SSH 账户。也可留空 ZIP 并指定 SSH 别名和席位号，仅用 SSH 取票，游戏数据仍经 NetBird 传输。 |
+
+自动取票使用系统的 `scp.exe` 下载登录账户主目录中的 `~/tabmp-check/current/seat-N.zip`，其中 `N` 是席位号。仅「自动 SSH 转发」会在下载成功后用 `ssh.exe` 建立隧道。若别名指向公网主机，游戏流量就经该 SSH 连接传送，无需开放公网游戏端口。已选 ZIP 时，先点「清除已选 ZIP」才能恢复按号码取票。
+
+- **找不到席位或下载超时**　确认管理员已发布本局票，席位号正确且账户有读取权限。下载最多等待 60 秒，超时后可改选管理员私下发来的 ZIP。
+- **主机身份未确认或变化**　先向管理员核对指纹，再通过自己的 SSH 客户端确认。
+- **剩余时间不足 30 秒**　预检会停止，请管理员重新开房。已经正式入场的席位无法用同一张票重连。
+
+命令行与窗口共用预检流程。以下两条命令任选一条，第一条自动获取当前房间的 1 号席位并建立隧道，第二条使用已有席位包和自行建立的本机隧道。
+
+```powershell
+.\JoinRoom.exe --game-dir 'D:\GOG Games\They Are Billions' --ssh mc --slot 1 --compact
+.\JoinRoom.exe --game-dir 'D:\GOG Games\They Are Billions' --seat '.\seat-1.zip' --port 42001 --compact
+```
+
+NetBird 模式用 `--netbird` 指定游戏节点的地址，再用 `--seat` 选择 ZIP 或用 `--ssh mc --slot 1` 自动取票。仅通过 SSH 转发游戏时，程序自动选择端口，不能再传 `--port`。省略 `--headless` 保留实际绘制，`--headless --test-orders` 专用于无人值守的指令测试，默认没有机器人。
 
 ### 创建房间
 
-使用相同诊断包中的服务端 DLL 与客户端 DLL。在独立的 64 位 Wine 前缀中准备好游戏配置、.NET Framework 4.8 和下文的测试副本。程序会检查前缀的文档目录是否独立，并为服务端创建临时副本。开局目录使用同一次共享基地开局的 `session.zxsav`、`session.zxcheck`、`header.txt`、`start.bin`、`grid.bin`。控制台里的目录、帧数和人数需按需设置。
+管理员在独立的 64 位 Wine 前缀中准备好游戏配置、.NET Framework 4.8 和下文的测试副本。程序检查前缀的文档目录是否独立，并为服务端创建临时副本。开局目录使用同一次共享基地开局的 `session.zxsav`、`session.zxcheck`、`header.txt`、`start.bin`、`grid.bin`。请按实际位置、人数和时长调整参数。
 
 ```bash
 export WINEPREFIX=/home/probe/prefix
@@ -48,45 +77,49 @@ python3 -B room.py /home/probe/gog-lq/game /home/probe/start /home/probe/results
     --players 1 --ticks 1800 --server-workers 3
 ```
 
-- `--players` 为 1～6，单人可先验证路径。默认 2 人、600 帧。按每秒 30 帧计算，1,800 帧约一分钟。帧数可设为 240～100,000。`--smooth` 仍需手动开启。
-- 等待输出 `PORT` 和每个 `SEAT` 路径。服务器仅监听本机 IPv4 回环。自发票起约 300 秒内需要全部玩家载入并连接。满员后关闭监听，所有人通过第 0 帧校验才继续。坏票和重复票不占用剩余名额。
-- 通过自己的可信通道将每个 ZIP 单独交给对应玩家，**每人一份**。里面有存档、开局元数据和一次性票据。不要上传到公开仓库、群文件或问题报告。房间退出会清理本次输出目录内的席位包，另行复制的副本需自行保管和清理。
+- `--players` 为 1～6，默认 2 人。第一次可用单席验证路径。`--ticks` 范围为 240～100,000，默认 600。按每秒 30 帧计算，1,800 帧约一分钟。`--smooth` 需手动开启。
+- 引擎启动等待上限为 300 秒。看到 `PORT` 和各席位的 `SEAT` 路径时，10 分钟入场计时已经开始。引擎只监听本机 IPv4 回环。坏票、预检和重复连接均不会消耗其他玩家的名额。正式入场时日志记录 `AUTH ADMITTED`，房间满员后停止接收新连接。
+- 每份 ZIP 都包含开局存档和一张私有票据。请为每人单独提供自己的文件，不要发布到公开仓库、群文件或问题报告，也不要分发服务器登录密钥或 Docker 权限。
 
 ### 从隔离容器取票和转发
 
-如果 Wine 与 SSH 服务在同一网络命名空间，直接使用房间端口，跳过此步。如果引擎在无网络、无挂载的测试容器中，在宿主机另开终端执行以下命令。示例变量替换为本次输出。桥接程序仅接受带 `tabmp.check=managed` 标签、使用 UID 1000、带 Python 3 的隔离测试容器。不会发布 Docker 端口。
+如果 Wine 与 SSH 服务共享宿主机网络，SSH 隧道可直接访问房间端口。如果引擎位于无挂载、已断网的 Docker 容器中，在宿主机另开终端运行桥接程序。容器须有 `tabmp.check=managed` 标签和 Python 3。桥接程序用容器内的用户和组编号 `1000:1000` 运行，不发布 Docker 端口。
+
+下面以有权获取 1 号席位的账户为例。把变量替换为本局完整容器 ID、`PORT` 数字和 `SEAT` 路径。先确认上一局已结束，`current` 没有指向旧房间。示例在主机上新建私有会话目录并创建 `current` 链接，已有同名路径时不会覆盖。已有会话管理工具的主机只需确认 `current` 指向本局。
 
 ```bash
 umask 077
-container=完整容器ID
-port=本次PORT数字
-seat=/home/probe/results/room-本次目录/seats/seat-1.zip
-private=$(mktemp -d)
-docker cp "$container:$seat" "$private/seat-1.zip"
-echo "$private/seat-1.zip"
+container=本局完整容器ID
+port=本局端口
+seat=/home/probe/results/room-本局目录/seats/seat-1.zip
+base="$HOME/tabmp-check"
+mkdir -p "$base" &&
+session=$(mktemp -d "$base/room.XXXXXXXX") &&
+docker cp "$container:$seat" "$session/seat-1.zip" &&
+ln -sT "$session" "$base/current"
+```
+
+桥接命令二选一。默认只接收宿主机回环连接，看到 `BRIDGE` 后可用 SSH 转发。
+
+```bash
 python3 -B room_bridge.py "$container" "$port"
 ```
 
-看到 `BRIDGE` 后即可转发。桥关闭监听后会继续服务已接入的玩家。结束后检查宿主机副本。不要给其他玩家分发服务器登录密钥或 Docker 权限。每人需要已经获准使用的转发通道。
+若要允许 NetBird 玩家直连，先将下列变量设为宿主机 `wt0` 和两名玩家各自的 NetBird IPv4。每名玩家各填一次 `--allow`。此方式保留回环入口，并额外打印 `NETBIRD`。宿主机需要 `ip` 命令及绑定 `wt0` 的权限。
 
-### 加入与验收
-
-1. 在独立 Windows 测试账户解压实验程序，保留同目录的 `JoinRoom.exe`、普通启动器 EXE、`TABMP.Multiplayer.dll`、`0Harmony.dll`、`Mono.Cecil.dll`。只接受可信房间提供的席位 ZIP。选择安装了 GOG 64 位 1.1.4 的游戏目录，席位包无需解压。
-2. 双击 `JoinRoom.exe`，选择游戏目录和席位包。可选择 800×600 小窗口。程序显示一条 PowerShell 隧道命令。将示例 SSH 别名 `mc` 换为自己的授权连接名，执行并保持终端打开。例如云端房间使用端口 41234，本机端口填 42001，应执行以下命令。
-
-```powershell
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:42001:127.0.0.1:41234 mc
+```bash
+python3 -B room_bridge.py "$container" "$port" \
+    --netbird "$server_wt0" --allow "$player1_wt0" --allow "$player2_wt0"
 ```
 
-3. 点击「加入测试」。等待开局校验通过后再下令。可提交 HUD 常规指令和右键操作，一次选择最多 128 个单位，未回显指令最多 16 条。取消生产队列、一键维修和市长选择暂不支持。到达帧数上限时尚未被服务器采纳的操作可能来不及执行。
-4. 结束后以服务器的 `COMPLETE`、每个席位的 `AUTH FINAL` 和客户端的 `SEAT COMPLETE` 交叉核对。客户端只证明本机校验和末帧确认已发出。服务器统计真正收到末帧确认的人数。中途失联或超出 180 帧未确认窗口的席位会停止接收，其余人可继续到结束。全员离开则服务端终止测试。
-5. 客户端在 `%LOCALAPPDATA%\TABMP\probe\` 下为每次运行建立独立目录。游戏读档槽重定向到这次的 `mod\saves-*`，游戏本身仍会使用当前 Windows 账户的文档目录读取设置。查看 `mod\logs`、`start\replay-*\hashes.bin` 和服务器 `world-0\replay-*\` 的对应文件。诊断目录含开局存档，完成核对后可以移除自己的测试副本。
+桥接只接受当前 `wt0` 上的 NetBird IPv4，并按来源地址逐一匹配白名单。玩家仍需有权访问游戏节点，且持有本局席位包。请勿把游戏端口映射到公网。房间满员后桥接停止接入，已有连接可继续到对局结束。
 
-自动验收也可用命令行。省略 `--headless` 保留实际绘制。`--compact` 选择小窗口。`--headless --test-orders` 专门用于无人值守的指令测试，默认没有机器人。每个测试进程使用单独前缀和一张票。
+### 对局限制、验收与清理
 
-```powershell
-.\JoinRoom.exe --game-dir 'D:\GOG Games\They Are Billions' --seat '.\seat-1.zip' --port 42001 --compact
-```
+- 可提交 HUD 常规指令和右键操作，一次选择最多 128 个单位，未回显指令最多 16 条。暂不支持取消生产队列、一键维修、市长选择、分基地、投票或全队暂停。到达帧数上限时尚未被服务器采纳的操作可能来不及执行。**限时房间不会生成可继续游玩的存档**，也不支持中途加入、断线重连或个人读档修复。
+- 结束后核对服务器的 `COMPLETE`、各席的 `AUTH FINAL` 和客户端的 `SEAT COMPLETE`。服务器统计实际收到末帧确认的人数。首帧通过后，如果有人失联或积压超过 180 帧，其他人仍可继续。全员离开时终止测试。
+- 客户端结束时会尝试删除自动下载的临时 ZIP，手动选择的文件由玩家保管。每次运行在 `%LOCALAPPDATA%\TABMP\probe\` 下建立独立目录。读档槽重定向到本次的 `mod\saves-*`，游戏仍从当前 Windows 账户的文档目录读取设置。查看 `mod\logs` 和 `start\replay-*\hashes.bin`。诊断目录含开局存档，完成核对后再清理。
+- 服务端正常结束或收到停止信号时，`room.py` 清理本局生成的票据、席位包和临时前缀。Wine 退出超时会针对本局克隆重试停止，并保留原始报错及 `world-0/logs`，便于与 `world-0/console.log`、`world-0/replay-*` 对照。宿主机另行复制的 ZIP 和 `current` 链接由管理员或会话管理工具清理。
 
 ## 在断网容器中验证双客户端追帧
 

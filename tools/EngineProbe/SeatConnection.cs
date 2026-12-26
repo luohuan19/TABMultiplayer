@@ -16,6 +16,7 @@ internal sealed class SeatTicket
     internal readonly int Slot, Players, Port;
     internal readonly long Ticks;
     internal readonly Guid Token;
+    internal readonly IPAddress Address;
 
     static int Number(string text, int min, int max)
     {
@@ -37,6 +38,14 @@ internal sealed class SeatTicket
         Port = Number(lines[4], 1, 65535);
         string local = Environment.GetEnvironmentVariable("TABMP_SEAT_PORT");
         if (!string.IsNullOrEmpty(local)) Port = Number(local, 1, 65535);
+        string host = Environment.GetEnvironmentVariable("TABMP_SEAT_ADDRESS");
+        Address = IPAddress.Loopback;
+        if (!string.IsNullOrEmpty(host))
+        {
+            if (!IPAddress.TryParse(host, out var address) || address.ToString() != host || !RoomProbe.Allowed(address))
+                throw new InvalidDataException("Invalid seat address");
+            Address = address;
+        }
     }
 
     internal static SeatTicket Read(string directory)
@@ -92,16 +101,16 @@ internal sealed class SeatConnection : IDisposable
 
     void Read(ulong seed, byte[] digest)
     {
-        socket.Connect(IPAddress.Loopback, ticket.Port);
+        socket.Connect(ticket.Address, ticket.Port);
         AuthorityWire.Configure(socket);
-        AuthorityWire.Join(socket, ticket.Token, seed, digest, ticket.Ticks);
+        AuthorityWire.JoinSeat(socket, ticket.Token, seed, digest, ticket.Ticks, ticket.Slot, ticket.Players);
         var stream = socket.GetStream();
         Start(() => Write(stream));
         var reader = new BinaryReader(stream);
         uint sequence = 0;
         for (long tick = 0; tick < ticket.Ticks && !Closed; tick++)
         {
-            if (tick <= 2) socket.ReceiveTimeout = tick == 0 ? 315000 : tick == 1 ? 30000 : 10000;
+            if (tick <= 2) socket.ReceiveTimeout = tick == 0 ? 615000 : tick == 1 ? 30000 : 10000;
             var orders = AuthorityWire.Receive(reader, tick, ticket.Players, ref sequence, out ulong hash);
             if (tick == 0 && orders.Count != 0) throw new InvalidDataException("Orders before start verification");
             if (!frames.TryAdd((tick, hash, orders))) throw new InvalidDataException("Seat frame queue full");

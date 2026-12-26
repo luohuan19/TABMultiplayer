@@ -16,6 +16,7 @@ static partial class Program
         var listener = new TcpListener(IPAddress.Loopback, 0);
         var directory = Directory.CreateTempSubdirectory();
         var previous = Environment.GetEnvironmentVariable("TABMP_SEAT_PORT");
+        var previousAddress = Environment.GetEnvironmentVariable("TABMP_SEAT_ADDRESS");
         var token = Guid.NewGuid();
         const int ticks = 240;
         SeatTicket Ticket(string fields)
@@ -27,8 +28,22 @@ static partial class Program
         try
         {
             Environment.SetEnvironmentVariable("TABMP_SEAT_PORT", null);
+            Environment.SetEnvironmentVariable("TABMP_SEAT_ADDRESS", null);
             var solo = Ticket("1\n1\n240\n65535");
             Require(solo.Slot == 1 && solo.Players == 1 && solo.Ticks == 240 && solo.Port == 65535);
+            Require(solo.Address.Equals(IPAddress.Loopback));
+            foreach (string address in new[] { "100.64.0.0", "100.88.23.17", "100.127.255.255", "127.0.0.1" })
+            {
+                Environment.SetEnvironmentVariable("TABMP_SEAT_ADDRESS", address);
+                Require(Ticket("1\n1\n240\n1").Address.ToString() == address);
+            }
+            foreach (string address in new[] { "127.1", "localhost", "127.0.0.2", "100.63.255.255",
+                     "100.128.0.0", "100.64.0.1:1234", "::ffff:100.64.0.1", "100.64.00.1", "10.0.0.1" })
+            {
+                Environment.SetEnvironmentVariable("TABMP_SEAT_ADDRESS", address);
+                Reject(() => Ticket("1\n1\n240\n1"));
+            }
+            Environment.SetEnvironmentVariable("TABMP_SEAT_ADDRESS", "127.0.0.1");
             foreach (string fields in new[] { "0\n2\n240\n1", "2\n1\n240\n1", "1\n7\n240\n1", "1\n1\n239\n1",
                      "1\n1\n100001\n1", "1\n1\n240\n65536", "1\n1\n240\n0", "1\n1\n240\n1\nextra",
                      "01\n1\n240\n1", "1\n1\n240\n1\0", new string('1', 129) })
@@ -48,8 +63,9 @@ static partial class Program
                 digest[0] = 255;
                 Require(SpinWait.SpinUntil(listener.Pending, 3000));
                 using var host = listener.AcceptTcpClient();
-                Configure(host);
-                Require(Identify(host, new[] { Guid.NewGuid(), token }, 111, new byte[32], ticks) == 1);
+                var admission = new Greeting(host, 0);
+                admission.Challenge(new[] { Guid.NewGuid(), token }, 111, new byte[32]);
+                Require(admission.Confirm(new Peer[2], ticks, RoomMs) && admission.Index == 1);
                 test(client, host);
             }
 
@@ -134,6 +150,7 @@ static partial class Program
         {
             listener.Stop();
             Environment.SetEnvironmentVariable("TABMP_SEAT_PORT", previous);
+            Environment.SetEnvironmentVariable("TABMP_SEAT_ADDRESS", previousAddress);
             directory.Delete(true);
         }
     }

@@ -1,10 +1,12 @@
-"""Forward an SSH tunnel's local endpoint to a room in an isolated Docker container."""
+"""Forward loopback and optional allowlisted NetBird clients to an isolated Docker room."""
 
 import argparse
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import inspect
+import ipaddress
 import json
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -13,8 +15,49 @@ import time
 
 
 LOOPBACK = '127.0.0.1'
-MAX_SECONDS = 3 * 60 * 60
-MAX_SEATS = 6
+MAX_SECONDS = 4 * 60 * 60
+MAX_CONNECTIONS = 6 * 3  # Six seats, their preflight checks and retiring connections.
+NETBIRD_RANGE = ipaddress.IPv4Network('100.64.0.0/10')
+
+
+def netbird_sources(address, allow):
+    if address is None and not allow:
+        return None
+    if not address or not allow:
+        raise ValueError('Use --netbird and at least one --allow together')
+    for item in [address, *allow]:
+        ip = ipaddress.IPv4Address(item)
+        if str(ip) != item or ip not in NETBIRD_RANGE:
+            raise ValueError('NetBird addresses must be individual IPv4 addresses in 100.64.0.0/10')
+    command = ['ip', '-j', '-4', 'addr', 'show', 'dev', 'wt0']
+    interfaces = json.loads(subprocess.check_output(command, timeout=5))
+    if not any(interface['ifname'] == 'wt0' and addr['family'] == 'inet' and addr['local'] == address
+               for interface in interfaces for addr in interface['addr_info']):
+        raise ValueError('NetBird address is not assigned to wt0')
+    return frozenset(allow)
+
+
+def open_listener(stack, address, port):
+    listener = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+    if address != LOOPBACK:
+        # Linux can accept traffic to a local address on another interface.
+        # Require the NetBird interface as well as the exact destination IP.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'wt0\0')
+    listener.bind((address, port))
+    listener.listen(MAX_CONNECTIONS)
+    listener.setblocking(False)
+    return listener
+
+
+def accept_client(listener, sources):
+    try:
+        client, peer = listener.accept()
+    except (BlockingIOError, ConnectionAbortedError):
+        return None
+    if sources is not None and peer[0] not in sources:
+        client.close()
+        return None
+    return client
 
 
 def validate(container, port):
@@ -52,7 +95,7 @@ def relay(connection, incoming, outgoing):
     from contextlib import suppress
 
     connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    connection.settimeout(330)  # A connected player can wait 300 seconds in the lobby.
+    connection.settimeout(630)  # A connected player can wait 600 seconds in the lobby.
 
     def read_exact(size):
         block = bytearray()
@@ -102,7 +145,7 @@ def command(container, port):
     # No shell, file transfer, bind mount, published Docker port or TTY.
     code = inspect.getsource(relay) + """
 import signal, socket, sys
-signal.alarm(10800)
+signal.alarm(14400)
 with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=5) as connection:
     relay(connection, sys.stdin.buffer, sys.stdout.buffer)
 """
@@ -123,8 +166,9 @@ def forward(client, process):
                 process.kill()
 
 
-def serve(container, port):
+def serve(container, port, netbird=None, allow=()):
     validate(container, port)
+    sources = netbird_sources(netbird, allow)
     if not listening(container, port):
         raise ValueError('Room is not listening on container loopback')
     args = command(container, port)
@@ -132,12 +176,14 @@ def serve(container, port):
     check_at = started + 2
     sessions = []
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            listener.bind((LOOPBACK, port))
-            listener.listen(MAX_SEATS)
-            listener.settimeout(0.5)
+        with ExitStack() as stack:
+            listeners = {open_listener(stack, LOOPBACK, port): None}
+            if netbird:
+                listeners[open_listener(stack, netbird, port)] = sources
             print(f'BRIDGE  {LOOPBACK}:{port}', flush=True)
-            while time.monotonic() - started < 305:
+            if netbird:
+                print(f'NETBIRD  wt0 {netbird}:{port}', flush=True)
+            while time.monotonic() - started < 605:
                 if time.monotonic() >= check_at:
                     try:
                         if not listening(container, port):
@@ -147,23 +193,24 @@ def serve(container, port):
                         # check fails. Leave the players' existing pipes alone.
                         break
                     check_at = time.monotonic() + 2
-                try:
-                    client, _ = listener.accept()
-                except socket.timeout:
-                    continue
-                sessions = [session for session in sessions if session[0].is_alive()]
-                if len(sessions) >= MAX_SEATS:
-                    client.close()
-                    continue
-                try:
-                    process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                               stderr=subprocess.DEVNULL)
-                except BaseException:
-                    client.close()
-                    raise
-                worker = threading.Thread(target=forward, args=(client, process), daemon=True)
-                worker.start()
-                sessions.append((worker, client, process))
+                readable, _, _ = select.select(list(listeners), [], [], 0.5)
+                for listener in readable:
+                    client = accept_client(listener, listeners[listener])
+                    if client is None:
+                        continue
+                    sessions = [session for session in sessions if session[0].is_alive()]
+                    if len(sessions) >= MAX_CONNECTIONS:
+                        client.close()
+                        continue
+                    try:
+                        process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                   stderr=subprocess.DEVNULL)
+                    except BaseException:
+                        client.close()
+                        raise
+                    worker = threading.Thread(target=forward, args=(client, process), daemon=True)
+                    worker.start()
+                    sessions.append((worker, client, process))
         # The game closes its listener on admission, before it simulates tick zero.
         for worker, _, _ in sessions:
             worker.join(max(0, started + MAX_SECONDS - time.monotonic()))
@@ -181,6 +228,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('container')
     parser.add_argument('port', type=int)
+    parser.add_argument('--netbird', metavar='IP', help='Also listen on this local wt0 IPv4 address')
+    parser.add_argument('--allow', action='append', metavar='IP', help='Allow this exact NetBird client IPv4')
     args = parser.parse_args()
 
     def interrupt(signum, frame):
@@ -189,7 +238,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
     try:
-        serve(args.container, args.port)
+        serve(args.container, args.port, args.netbird, args.allow)
     except KeyboardInterrupt:
         parser.exit(130, 'Room bridge interrupted\n')
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:

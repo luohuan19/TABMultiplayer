@@ -110,7 +110,7 @@ public sealed partial class Session
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         var tickets = new Guid[peers.Length];
-        listener.Start(peers.Length);
+        listener.Start(PlayerRoom ? AuthorityWire.MaxPlayers * 4 : peers.Length);
         try
         {
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -121,41 +121,53 @@ public sealed partial class Session
                 File.WriteAllLines(ticket + ".tmp", new[] { port.ToString(), tickets[i].ToString() });
                 File.Move(ticket + ".tmp", ticket);
             }
-            var clock = Stopwatch.StartNew();
-            int deadline = PlayerRoom ? 300000 : AuthorityWire.LobbyMs;
             int joined = 0;
-            while (joined < peers.Length)
+            void Admitted(int slot)
             {
-                if (clock.ElapsedMilliseconds >= deadline) throw new TimeoutException("Room expired");
-                WaitFor(listener.Pending, deadline - (int)clock.ElapsedMilliseconds);
-                var socket = listener.AcceptTcpClient();
-                int index;
-                try
-                {
-                    AuthorityWire.Configure(socket);
-                    // The complete greeting is fixed-size. A partial greeting
-                    // cannot indefinitely occupy a slot by trickling bytes.
-                    WaitFor(() => socket.Available >= 4 + 16 + 8 + 32 + 8 ||
-                        (socket.Available == 0 && socket.Client.Poll(0, SelectMode.SelectRead)),
-                        Math.Min(4000, deadline - (int)clock.ElapsedMilliseconds));
-                    index = AuthorityWire.Identify(socket, tickets, SimContext.SessionSeed, initial, limit);
-                    if (peers[index] != null) throw new InvalidDataException("Seat already occupied");
-                }
-                catch (Exception e) when (e is IOException || e is SocketException ||
-                                          e is InvalidDataException || e is TimeoutException)
-                {
-                    socket.Close();
-                    Log.Warn("AUTH REJECT " + e.GetType().Name);
-                    continue;
-                }
-                peers[index] = new AuthorityWire.Peer(socket, (byte)(index + 1), limit);
                 joined++;
-                File.Delete(TicketPath(room, index + 1));
-                Log.Info($"AUTH ADMITTED slot={index + 1} joined={joined}/{peers.Length}");
+                File.Delete(TicketPath(room, slot));
+                Log.Info($"AUTH ADMITTED slot={slot} joined={joined}/{peers.Length}");
             }
+            if (PlayerRoom)
+                AuthorityWire.AdmitRoom(listener, tickets, peers, SimContext.SessionSeed, initial, limit, Admitted);
+            else
+                AdmitLoopback(listener, tickets, peers, initial, limit, Admitted);
         }
         finally { listener.Stop(); }
         foreach (var peer in peers) peer.Start();
+    }
+
+    static void AdmitLoopback(TcpListener listener, Guid[] tickets, AuthorityWire.Peer[] peers,
+                              byte[] initial, long limit, Action<int> admitted)
+    {
+        var clock = Stopwatch.StartNew();
+        int joined = 0;
+        while (joined < peers.Length)
+        {
+            if (clock.ElapsedMilliseconds >= AuthorityWire.LobbyMs) throw new TimeoutException("Room expired");
+            WaitFor(listener.Pending, AuthorityWire.LobbyMs - (int)clock.ElapsedMilliseconds);
+            var socket = listener.AcceptTcpClient();
+            int index;
+            try
+            {
+                AuthorityWire.Configure(socket);
+                WaitFor(() => socket.Available >= 68 ||
+                    (socket.Available == 0 && socket.Client.Poll(0, SelectMode.SelectRead)),
+                    Math.Min(4000, AuthorityWire.LobbyMs - (int)clock.ElapsedMilliseconds));
+                index = AuthorityWire.Identify(socket, tickets, SimContext.SessionSeed, initial, limit);
+                if (peers[index] != null) throw new InvalidDataException("Seat already occupied");
+            }
+            catch (Exception e) when (e is IOException || e is SocketException ||
+                                      e is InvalidDataException || e is TimeoutException)
+            {
+                socket.Close();
+                Log.Warn("AUTH REJECT " + e.GetType().Name);
+                continue;
+            }
+            peers[index] = new AuthorityWire.Peer(socket, (byte)(index + 1), limit);
+            joined++;
+            admitted(index + 1);
+        }
     }
 
     static void ReportElapsed(Stopwatch clock, long ticks)

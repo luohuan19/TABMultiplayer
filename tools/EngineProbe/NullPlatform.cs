@@ -52,7 +52,7 @@ internal sealed class NullPlatform : DXPlatform, IDXRenderer, IDXNativeCursorMan
             show.Invoke(game, null);
             Log.Info("HEADLESS game shown");
             int frames = 0;
-            long timeout = ReplayClock.TestSeat ? 660 + Config.Current.MaxTicks / 10 : 150;
+            long timeout = ReplayClock.TestSeat ? 960 + Config.Current.MaxTicks / 10 : 150;
             while (sw.Elapsed.TotalSeconds < timeout)
             {
                 update();

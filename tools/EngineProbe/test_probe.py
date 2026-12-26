@@ -89,6 +89,7 @@ class IsolatedBuild(TestCase):
                         'mod/TABMP.LS2/TABMP.MP/Session.cs', 'tools/EngineProbe/AuthorityProbe.cs',
                         'mod/TABMP.LS2/TABMP.Sim/Driver.cs',
                         'tools/EngineProbe/AuthorityWire.cs', 'tools/EngineProbe/SeatConnection.cs',
+                        'tools/EngineProbe/RoomProbe.cs',
                         'mod/TABMP.LS2/TABMP.Net/SaveFilter.cs',
                         'tools/EngineProbe/DesktopSeat.cs', 'mod/TABMP.LS2/TABMP.MP/Queue.cs',
                         'mod/TABMP.LS2/TABMP/Patches.cs', 'mod/TABMP.LS2/TABMP/Overlay.cs',
@@ -114,6 +115,9 @@ class IsolatedBuild(TestCase):
             self.assertTrue((mod / 'Extension.cs').exists())
             self.assertTrue((mod / 'DesktopSeat.cs').exists())
             self.assertTrue((mod / 'SeatConnection.cs').exists())
+            self.assertTrue((mod / 'RoomProbe.cs').exists())
+            self.assertFalse((mod / 'SeatDownload.cs').exists())
+            self.assertFalse((mod / 'RoomTunnel.cs').exists())
             seat = (mod / 'TABMP.MP/Session.cs').read_text()
             self.assertIn('if (ReplayClock.Seat) Lock.Preload(new Dictionary<long, List<NetCommand>>(), -1L)', seat)
             self.assertIn('SaveFilter.Enforce = ReplayClock.Seat ||', seat)

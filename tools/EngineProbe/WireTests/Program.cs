@@ -147,6 +147,7 @@ static partial class Program
     {
         Pacing();
         EntityTests.Run();
+        RoomChecks();
         DesktopSeats();
         var cmd = new NetCommand { Player = 1, Kind = 2, IssueTime = 1, Seq = 1, Data = new byte[69] };
         var orders = new List<NetCommand> { cmd };
@@ -202,6 +203,6 @@ static partial class Program
         });
 
         SixSeats();
-        Console.WriteLine("PASS  pacing, entity checks, authority protocol, desktop seats, malformed input, duplicate and six-seat backlog checks");
+        Console.WriteLine("PASS  pacing, entity checks, authority protocol, room preflight and admission, desktop seats, malformed input, duplicate and six-seat backlog checks");
     }
 }

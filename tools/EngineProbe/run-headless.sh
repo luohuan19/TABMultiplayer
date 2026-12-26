@@ -48,7 +48,7 @@ elif [[ ${4:-} == --sample ]]; then
 elif [[ ${4:-} == --authority ]]; then
     timeout_base=480
     if [[ ${TABMP_AUTHORITY_ROOM:-} == 1 && ${TABMP_PROBE_SLOT:-} == 0 ]]; then
-        timeout_base=660
+        timeout_base=960
     elif [[ ! ${TABMP_PROBE_PLAYERS:-} =~ ^[2-6]$ ]]; then
         echo 'Single-seat sessions require room.py' >&2
         exit 2

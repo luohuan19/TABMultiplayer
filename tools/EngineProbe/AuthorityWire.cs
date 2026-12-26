@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Sockets;
@@ -9,7 +10,7 @@ using TABMP.Net;
 
 namespace TABMP.MP;
 
-// Private, loopback-only test protocol. One process owns the clock. A client
+// Private test protocol. One process owns the clock. A client
 // supplies neither a player id nor a target tick, global sequence or world.
 internal static class AuthorityWire
 {
@@ -17,6 +18,7 @@ internal static class AuthorityWire
     internal const int Window = 180;
     internal const int PendingLimit = 16;
     internal const int LobbyMs = 180000;
+    internal const int RoomMs = 600000;
     const int Magic = 0x02424154; // TAB, experiment 2
     const byte Input = 1, Verified = 2;
 
@@ -26,6 +28,7 @@ internal static class AuthorityWire
         socket.ReceiveTimeout = socket.SendTimeout = 10000;
     }
 
+    // The original protocol is reserved for the isolated loopback trials.
     internal static void Join(TcpClient socket, Guid ticket, ulong seed, byte[] start, long ticks)
     {
         if (start.Length != 32) throw new InvalidDataException("Invalid starting world digest");
@@ -52,6 +55,148 @@ internal static class AuthorityWire
         var bytes = r.ReadBytes(count);
         if (bytes.Length != count) throw new EndOfStreamException();
         return bytes;
+    }
+
+    internal static void JoinSeat(TcpClient socket, Guid ticket, ulong seed, byte[] start, long ticks,
+                                  int slot, int players)
+    {
+        if (start == null) throw new InvalidDataException("Missing starting world");
+        RoomProbe.Authenticate(socket, ticket, slot, players, ticks,
+            typeof(AuthorityWire).Module.ModuleVersionId, seed, start, 10000);
+        Configure(socket);
+    }
+
+    // A preflight and a game join each use a fresh socket. Neither a partial
+    // greeting nor a preflight reserves a seat while a slower player loads.
+    internal sealed class Greeting
+    {
+        internal readonly TcpClient Socket;
+        internal readonly long Accepted;
+        internal int Index;
+        internal bool Joining;
+        byte[] hello, nonce, world;
+        ulong seed;
+        Guid ticket, module;
+        int players;
+        long ticks;
+
+        internal Greeting(TcpClient socket, long accepted)
+        {
+            Socket = socket;
+            Accepted = accepted;
+            Configure(socket);
+        }
+
+        internal bool AwaitingHello => hello == null;
+        internal bool Ready()
+        {
+            int available = Socket.Available;
+            // A new packet can arrive between Available and Poll.
+            if (available == 0 && Socket.Client.Poll(0, SelectMode.SelectRead))
+            {
+                available = Socket.Available;
+                if (available == 0) throw new EndOfStreamException();
+            }
+            return available >= (AwaitingHello ? RoomProbe.HelloSize : RoomProbe.MacSize);
+        }
+
+        internal void Challenge(Guid[] tickets, ulong roomSeed, byte[] initial)
+        {
+            var stream = Socket.GetStream();
+            hello = Exact(new BinaryReader(stream), RoomProbe.HelloSize);
+            using var r = new BinaryReader(new MemoryStream(hello));
+            int magic = r.ReadInt32();
+            Joining = magic == RoomProbe.JoinMagic;
+            if (!Joining && magic != RoomProbe.CheckMagic)
+                throw new InvalidDataException("Unsupported room protocol");
+            int slot = r.ReadInt32();
+            if (slot < 1 || slot > tickets.Length) throw new InvalidDataException("Invalid seat");
+            Index = slot - 1;
+            ticket = tickets[Index];
+            players = r.ReadInt32();
+            ticks = r.ReadInt64();
+            module = new Guid(Exact(r, 16));
+            if (Joining) { seed = roomSeed; world = initial; }
+            nonce = RoomProbe.Nonce();
+            byte[] mac = RoomProbe.Mac(ticket, RoomProbe.Step.Challenge, hello, nonce, seed, world);
+            stream.Write(nonce, 0, nonce.Length);
+            stream.Write(mac, 0, mac.Length);
+        }
+
+        internal bool Confirm(Peer[] peers, long limit, long remainingMs)
+        {
+            var stream = Socket.GetStream();
+            byte[] proof = Exact(new BinaryReader(stream), RoomProbe.MacSize);
+            if (!RoomProbe.Matches(proof, RoomProbe.Mac(ticket, RoomProbe.Step.Client, hello, nonce, seed, world)))
+                throw new InvalidDataException("Room authentication failed");
+            // Check the slot again at the time the proof arrives. Two valid
+            // greetings can have been in flight for the same seat.
+            RoomProbe.Status status = RoomProbe.Status.Ready;
+            if (remainingMs <= 0) status = RoomProbe.Status.Expired;
+            else if (module != typeof(AuthorityWire).Module.ModuleVersionId) status = RoomProbe.Status.Version;
+            else if (players != peers.Length || ticks != limit) status = RoomProbe.Status.Parameters;
+            else if (peers[Index] != null) status = RoomProbe.Status.Occupied;
+            else if (!Joining && remainingMs < RoomProbe.MinLoadMs) status = RoomProbe.Status.TooLate;
+            var w = new BinaryWriter(stream);
+            w.Write((int)status);
+            w.Write(RoomProbe.Mac(ticket, RoomProbe.Step.Result, hello, nonce, seed, world, status));
+            return Joining && status == RoomProbe.Status.Ready;
+        }
+    }
+
+    internal static void AdmitRoom(TcpListener listener, Guid[] tickets, Peer[] peers, ulong seed, byte[] initial,
+                                   long limit, Action<int> admitted, int timeoutMs = RoomMs)
+    {
+        const int maxPending = MaxPlayers * 4;
+        var pending = new List<Greeting>(maxPending);
+        var clock = Stopwatch.StartNew();
+        int count = 0;
+        try
+        {
+            while (count < peers.Length)
+            {
+                if (clock.ElapsedMilliseconds >= timeoutMs) throw new TimeoutException("Room expired");
+                while (pending.Count < maxPending && listener.Pending())
+                {
+                    var socket = listener.AcceptTcpClient();
+                    try { pending.Add(new Greeting(socket, clock.ElapsedMilliseconds)); }
+                    catch (SocketException) { socket.Close(); }
+                }
+                for (int i = pending.Count - 1; i >= 0; i--)
+                {
+                    var entry = pending[i];
+                    bool accepted = false;
+                    try
+                    {
+                        if (clock.ElapsedMilliseconds - entry.Accepted < 10000)
+                        {
+                            if (!entry.Ready()) continue;
+                            if (entry.AwaitingHello)
+                            {
+                                entry.Challenge(tickets, seed, initial);
+                                continue;
+                            }
+                            accepted = entry.Confirm(peers, limit, timeoutMs - clock.ElapsedMilliseconds);
+                        }
+                    }
+                    catch (Exception e) when (e is IOException || e is InvalidDataException || e is SocketException)
+                    {
+                        // Invalid, obsolete and disconnected clients only lose their own connection.
+                    }
+                    pending.RemoveAt(i);
+                    if (!accepted) { entry.Socket.Close(); continue; }
+                    int index = entry.Index;
+                    peers[index] = new Peer(entry.Socket, (byte)(index + 1), limit);
+                    admitted(index + 1);
+                    if (++count == peers.Length) break;
+                }
+                if (count < peers.Length) Thread.Sleep(5);
+            }
+        }
+        finally
+        {
+            foreach (var entry in pending) entry.Socket.Close();
+        }
     }
 
     // The desktop client checks the same limits before it assigns a request ID.

@@ -6,11 +6,15 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using TABMP.MP;
 
 internal static class JoinRoom
 {
@@ -23,6 +27,29 @@ internal static class JoinRoom
     sealed class Seat
     {
         public int Slot, Players, Ticks, Port;
+        public Guid Token;
+        public byte[] Ticket;
+    }
+
+    sealed class Request
+    {
+        public string Game, Zip, Ssh, Port;
+        public IPAddress Address = IPAddress.Loopback;
+        public Seat Preview;
+        public bool Tunnel => Ssh != null && IPAddress.IsLoopback(Address);
+        public int Slot = 1;
+        public bool Headless, TestOrders, Compact;
+
+        public void Validate()
+        {
+            if (Ssh != null)
+            {
+                RoomTunnel.Alias(Ssh);
+                if (Tunnel && !string.IsNullOrEmpty(Port)) throw new ArgumentException("自动 SSH 模式会自行分配端口。");
+            }
+            else if (string.IsNullOrEmpty(Zip)) throw new ArgumentException("请选择房主提供的席位 ZIP。");
+            if (!string.IsNullOrEmpty(Port)) Integer(Port, 1, 65535, "连接端口");
+        }
     }
 
     static string Number(int n) { return n.ToString(CultureInfo.InvariantCulture); }
@@ -47,6 +74,7 @@ internal static class JoinRoom
             throw new InvalidDataException("无法识别席位文件，请重新获取席位包。");
         int players = Integer(v[2], 1, 6, "玩家数");
         return new Seat {
+            Token = token, Ticket = bytes,
             Slot = Integer(v[1], 1, players, "席位号"), Players = players,
             Ticks = Integer(v[3], 240, 100000, "模拟帧数"), Port = Integer(v[4], 1, 65535, "服务端端口")
         };
@@ -70,47 +98,54 @@ internal static class JoinRoom
         }
     }
 
-    // A null destination only previews the ticket and tunnel command.
-    static Seat ReadSeat(string zip, string destination)
+    static Seat ReadSeat(ZipArchive archive)
     {
-        using (var input = File.OpenRead(zip))
+        var missing = new HashSet<string>(Files, StringComparer.Ordinal) { "seat.txt" };
+        long total = 0;
+        foreach (var entry in archive.Entries)
         {
-            if (input.Length > 257L * MiB) throw new InvalidDataException("席位包过大。");
-            using (var archive = new ZipArchive(input, ZipArchiveMode.Read))
-            {
-                var missing = new HashSet<string>(Files, StringComparer.Ordinal) { "seat.txt" };
-                long total = 0;
-                foreach (var entry in archive.Entries)
-                {
-                    int max = entry.FullName == "seat.txt" ? 128 : entry.FullName == "header.txt" ? MiB : 128 * MiB;
-                    if (!missing.Remove(entry.FullName) || entry.Length <= 0 || entry.Length > max ||
-                        (total += entry.Length) > 256L * MiB)
-                        throw new InvalidDataException("席位包包含重复、多余或大小异常的文件。");
-                }
-                if (missing.Count != 0) throw new InvalidDataException("席位包缺少文件，请使用完整的 ZIP。");
-                using (var ticket = new MemoryStream())
-                {
-                    Copy(archive.GetEntry("seat.txt"), ticket);
-                    var seat = Parse(ticket.ToArray());
-                    if (destination != null)
-                    {
-                        foreach (string name in Files)
-                            using (var output = new FileStream(Path.Combine(destination, name), FileMode.CreateNew))
-                                Copy(archive.GetEntry(name), output);
-                        foreach (string name in new[] { "hashes.bin", "commands.bin" })
-                            new FileStream(Path.Combine(destination, name), FileMode.CreateNew).Dispose();
-                        using (var output = new FileStream(Path.Combine(destination, "seat.txt"), FileMode.CreateNew))
-                            ticket.WriteTo(output);
-                    }
-                    return seat;
-                }
-            }
+            int max = entry.FullName == "seat.txt" ? 128 : entry.FullName == "header.txt" ? MiB : 128 * MiB;
+            if (!missing.Remove(entry.FullName) || entry.Length <= 0 || entry.Length > max ||
+                (total += entry.Length) > 256L * MiB)
+                throw new InvalidDataException("席位包包含重复、多余或大小异常的文件。");
         }
+        if (missing.Count != 0) throw new InvalidDataException("席位包缺少文件，请使用完整的 ZIP。");
+        using (var ticket = new MemoryStream())
+        {
+            Copy(archive.GetEntry("seat.txt"), ticket);
+            return Parse(ticket.ToArray());
+        }
+    }
+
+    static ZipArchive OpenArchive(Stream input)
+    {
+        if (input.Length > 257L * MiB) throw new InvalidDataException("席位包过大。");
+        return new ZipArchive(input, ZipArchiveMode.Read);
+    }
+
+    static void Extract(ZipArchive archive, Seat seat, string destination)
+    {
+        foreach (string name in Files)
+            using (var output = new FileStream(Path.Combine(destination, name), FileMode.CreateNew))
+                Copy(archive.GetEntry(name), output);
+        foreach (string name in new[] { "hashes.bin", "commands.bin" })
+            new FileStream(Path.Combine(destination, name), FileMode.CreateNew).Dispose();
+        using (var output = new FileStream(Path.Combine(destination, "seat.txt"), FileMode.CreateNew))
+            output.Write(seat.Ticket, 0, seat.Ticket.Length);
+    }
+
+    static IPAddress NetBird(string text)
+    {
+        IPAddress address;
+        if (!IPAddress.TryParse(text, out address) || address.ToString() != text ||
+            IPAddress.IsLoopback(address) || !RoomProbe.Allowed(address))
+            throw new ArgumentException("请输入服务器的 NetBird IPv4 地址，范围为 100.64.0.0 到 100.127.255.255。");
+        return address;
     }
 
     static int LocalPort(string port, Seat seat)
     {
-        return port.Length == 0 ? seat.Port : Integer(port, 1, 65535, "本机端口");
+        return string.IsNullOrEmpty(port) ? seat.Port : Integer(port, 1, 65535, "连接端口");
     }
 
     static string GameFolder(string path)
@@ -127,28 +162,73 @@ internal static class JoinRoom
         return game.TrimEnd('\\', '/') + "\\.";
     }
 
-    static int Run(string game, string zip, string port, bool headless, bool testOrders, bool compact, Action<string> report)
+    static int Run(Request request, Action<string> progress, Action<string> report)
     {
-        game = GameFolder(game);
+        request.Validate();
+        progress("正在检查游戏和实验包版本…");
+        string game = GameFolder(request.Game);
+        // Check the exact module that the game will load. Never load its dependencies into the GUI.
+        byte[] modBytes = File.ReadAllBytes(Path.Combine(Source, Mod));
+        var assembly = Assembly.ReflectionOnlyLoad(modBytes);
+        if (assembly.GetType("TABMP.MP.SeatTicket") == null)
+            throw new InvalidDataException("请使用独立实验包内的程序，不能与普通 Mod 混用。");
+        Guid module = assembly.ManifestModule.ModuleVersionId;
+        string zip = request.Zip;
+        bool download = string.IsNullOrEmpty(zip);
+        if (download) progress("正在通过 SSH 获取本次房间的席位 " + request.Slot + "…");
+        // Preview is informational only. Hold the same read-only handle from validation
+        // through preflight and extraction, with no writable sharing or second open.
+        using (var fetched = download ? SeatDownload.Fetch(request.Ssh, request.Slot, out zip) : null)
+        using (var input = File.OpenRead(zip))
+        using (var archive = OpenArchive(input))
+        {
+            var seat = ReadSeat(archive);
+            if (request.Preview != null && !seat.Ticket.SequenceEqual(request.Preview.Ticket))
+                throw new InvalidDataException("席位包在选择后已更改。请重新选择并确认席位信息。");
+            if (download && seat.Slot != request.Slot)
+                throw new InvalidDataException("下载的席位与所选号码不符，请联系房主。");
+            if (request.Tunnel) progress("正在建立 SSH 隧道…");
+            using (var tunnel = request.Tunnel ? RoomTunnel.Start(request.Ssh, seat.Port) : null)
+            {
+                int port = tunnel == null ? LocalPort(request.Port, seat) : tunnel.Port;
+                progress("正在核对房间、席位 " + seat.Slot + " 和游戏版本…");
+                try
+                {
+                    RoomProbe.Check(request.Address, port, seat.Token, seat.Slot, seat.Players, seat.Ticks, module, 6000);
+                }
+                catch (Exception error)
+                {
+                    string reason = tunnel?.Failure();
+                    if (reason != null) throw new IOException(reason, error);
+                    throw;
+                }
+                progress("预检通过，正在载入席位 " + seat.Slot + " / " + seat.Players + "。请等待游戏窗口。");
+                return Launch(request, game, archive, seat, modBytes, port, progress, report);
+            }
+        }
+    }
+
+    static int Launch(Request request, string game, ZipArchive archive, Seat seat, byte[] modBytes, int port,
+                      Action<string> progress, Action<string> report)
+    {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrEmpty(local)) throw new IOException("找不到本地应用数据目录。");
         string root = Path.Combine(local, "TABMP", "probe", Guid.NewGuid().ToString("N"));
         if (Directory.Exists(root)) throw new IOException("无法创建独立的运行目录。");
         string mod = Directory.CreateDirectory(Path.Combine(root, "mod")).FullName;
         string start = Directory.CreateDirectory(Path.Combine(root, "start")).FullName;
-        // The launcher reads configuration next to its own executable, regardless of WorkingDirectory.
-        foreach (var name in new[] { Launcher, Mod, "0Harmony.dll", "Mono.Cecil.dll" })
-            File.Copy(Path.Combine(Source, name), Path.Combine(mod, name), false);
-        var assembly = Assembly.ReflectionOnlyLoad(File.ReadAllBytes(Path.Combine(mod, Mod)));
-        if (assembly.GetType("TABMP.MP.SeatTicket") == null)
-            throw new InvalidDataException("请使用独立实验包内的程序，不能与普通 Mod 混用。");
         try
         {
-            Seat seat = ReadSeat(zip, start);
+            // The launcher reads configuration from its own folder, regardless of WorkingDirectory.
+            foreach (var name in new[] { Launcher, "0Harmony.dll", "Mono.Cecil.dll" })
+                File.Copy(Path.Combine(Source, name), Path.Combine(mod, name), false);
+            using (var output = new FileStream(Path.Combine(mod, Mod), FileMode.CreateNew))
+                output.Write(modBytes, 0, modBytes.Length);
+            Extract(archive, seat, start);
             var info = new ProcessStartInfo {
                 FileName = Path.Combine(mod, Launcher), WorkingDirectory = mod, UseShellExecute = false,
                 Arguments = "--auto --unattended --woven --game-dir \"" + game + "\" --window " +
-                    (headless || compact ? "800x600" : "1280x720") + " --instance seat" + Number(seat.Slot) +
+                    (request.Headless || request.Compact ? "800x600" : "1280x720") + " --instance seat" + Number(seat.Slot) +
                     " --bot-seed " + Number(450 + seat.Slot) + " --replay \"" + start +
                     "\" --max-ticks " + Number(seat.Ticks) + " --ticks-per-frame 1 --no-draw-trace"
             };
@@ -156,15 +236,23 @@ internal static class JoinRoom
             foreach (string key in info.EnvironmentVariables.Keys)
                 if (key.StartsWith("TABMP_", StringComparison.OrdinalIgnoreCase)) inherited.Add(key);
             foreach (string key in inherited) info.EnvironmentVariables.Remove(key);
-            info.EnvironmentVariables["TABMP_ENGINE_PROBE"] = headless ? "headless-seat" : "desktop-authority";
-            info.EnvironmentVariables["TABMP_SEAT_PORT"] = Number(LocalPort(port, seat));
-            if (testOrders) info.EnvironmentVariables["TABMP_SEAT_ORDERS"] = "1";
+            info.EnvironmentVariables["TABMP_ENGINE_PROBE"] = request.Headless ? "headless-seat" : "desktop-authority";
+            info.EnvironmentVariables["TABMP_SEAT_ADDRESS"] = request.Address.ToString();
+            info.EnvironmentVariables["TABMP_SEAT_PORT"] = Number(port);
+            if (request.TestOrders) info.EnvironmentVariables["TABMP_SEAT_ORDERS"] = "1";
             using (var child = Process.Start(info))
             {
+                progress("游戏已启动，席位 " + seat.Slot + "，本次共 " + seat.Ticks + " 帧。请保持此窗口打开。");
                 child.WaitForExit();
-                if (child.ExitCode != 0) return child.ExitCode;
                 string result = Path.Combine(start, "verified.txt");
-                return File.Exists(result) && File.ReadAllText(result) == Number(seat.Ticks) ? 0 : 3;
+                if (child.ExitCode == 0 && File.Exists(result) && File.ReadAllText(result) == Number(seat.Ticks))
+                {
+                    progress("本机已通过全部 " + seat.Ticks + " 帧校验。下方为诊断目录。");
+                    return 0;
+                }
+                int code = child.ExitCode == 0 ? 3 : child.ExitCode;
+                progress(Failure(mod, code));
+                return code;
             }
         }
         finally
@@ -172,6 +260,32 @@ internal static class JoinRoom
             report(root);
             File.Delete(Path.Combine(start, "seat.txt"));
         }
+    }
+
+    // Translate known causes only. Game logs can include local paths or account names.
+    static string Failure(string mod, int code)
+    {
+        try
+        {
+            foreach (string path in Directory.EnumerateFiles(Path.Combine(mod, "logs"), "TABMP_replay*.log"))
+            foreach (string line in File.ReadLines(path))
+            {
+                if (!line.Contains("SEAT stopped")) continue;
+                var mismatch = Regex.Match(line, @"(?:Authority mismatch|Invalid seat verification) at tick ([0-9]+)");
+                if (mismatch.Success) return "第 " + mismatch.Groups[1].Value + " 帧本机状态与服务器不一致。请保留诊断目录供排查。";
+                if (line.Contains("queue full")) return "本机未能及时处理服务器帧或确认消息。请尝试小窗口并检查网络。";
+                if (line.Contains("boundary") || line.Contains("Unexpected seat frame"))
+                    return "本机模拟帧顺序异常，已停止运行。请保留诊断目录供排查。";
+                if (line.Contains("timed out") || line.Contains("超时") || line.Contains("Timeout"))
+                    return "连接超时。请确认房间仍在等待玩家，且网络连接正常。";
+                if (line.Contains("InvalidDataException") || line.Contains("protocol"))
+                    return "席位或房间数据不一致，请检查版本及席位包。";
+                return "与房间的连接已中断。请确认房间仍可加入，已用过的席位无法重连。";
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return "游戏提前退出，退出码 " + code + "。请查看下方诊断目录中的 mod\\logs。";
     }
 
     [STAThread]
@@ -187,24 +301,35 @@ internal static class JoinRoom
         // Keep automated runs free of GUI initialisation, including under Wine without DISPLAY.
         try
         {
-            const string usage = "JoinRoom.exe --game-dir <GOG> --seat <ZIP> [--port <1..65535>] [--compact] [--headless [--test-orders]]";
+            const string usage = "JoinRoom.exe --game-dir <GOG> (--seat <ZIP> [--ssh <alias> | --netbird <IP>] | " +
+                                 "--ssh <alias> [--slot <1..6>] [--netbird <IP>]) [--port <1..65535>] [--compact] [--headless [--test-orders]]";
             var options = new Dictionary<string, string>();
             for (int i = 0; i < args.Length; i++)
             {
                 string key = args[i];
                 if (options.ContainsKey(key)) throw new ArgumentException(usage);
                 if (key == "--headless" || key == "--test-orders" || key == "--compact") options.Add(key, "");
-                else if ((key == "--game-dir" || key == "--seat" || key == "--port") &&
-                         ++i < args.Length && args[i].Length > 0) options.Add(key, args[i]);
+                else if ((key == "--game-dir" || key == "--seat" || key == "--port" || key == "--ssh" ||
+                          key == "--netbird" || key == "--slot") && ++i < args.Length && args[i].Length > 0)
+                    options.Add(key, args[i]);
                 else throw new ArgumentException(usage);
             }
-            if (!options.ContainsKey("--game-dir") || !options.ContainsKey("--seat"))
+            bool ssh = options.ContainsKey("--ssh"), direct = options.ContainsKey("--netbird");
+            bool file = options.ContainsKey("--seat");
+            if (!options.ContainsKey("--game-dir") || (!file && !ssh) ||
+                (options.ContainsKey("--slot") && file) || (ssh && (direct ? file : options.ContainsKey("--port"))) ||
+                (options.ContainsKey("--test-orders") && !options.ContainsKey("--headless")))
                 throw new ArgumentException(usage);
-            if (options.ContainsKey("--test-orders") && !options.ContainsKey("--headless"))
-                throw new ArgumentException(usage);
-            return Run(options["--game-dir"], options["--seat"], options.ContainsKey("--port") ? options["--port"] : "",
-                options.ContainsKey("--headless"), options.ContainsKey("--test-orders"), options.ContainsKey("--compact"),
-                path => Console.Error.WriteLine("TABMP run " + path));
+            var request = new Request {
+                Game = options["--game-dir"], Zip = file ? options["--seat"] : null,
+                Ssh = ssh ? RoomTunnel.Alias(options["--ssh"]) : null,
+                Address = direct ? NetBird(options["--netbird"]) : IPAddress.Loopback,
+                Slot = options.ContainsKey("--slot") ? Integer(options["--slot"], 1, 6, "席位号") : 1,
+                Port = options.ContainsKey("--port") ? options["--port"] : "",
+                Headless = options.ContainsKey("--headless"), TestOrders = options.ContainsKey("--test-orders"),
+                Compact = options.ContainsKey("--compact")
+            };
+            return Run(request, Console.Error.WriteLine, path => Console.Error.WriteLine("TABMP run " + path));
         }
         catch (Exception e)
         {
@@ -215,68 +340,100 @@ internal static class JoinRoom
 
     sealed class Window : Form
     {
-        readonly TextBox game = new TextBox(), zip = new TextBox { ReadOnly = true }, port = new TextBox();
+        readonly TextBox game = new TextBox(), zip = new TextBox { ReadOnly = true };
+        readonly TextBox alias = new TextBox { Text = "mc", MaxLength = 63 };
+        readonly TextBox port = new TextBox { MaxLength = 5 }, address = new TextBox { MaxLength = 15 };
+        readonly ComboBox route = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        readonly NumericUpDown slot = new NumericUpDown { Minimum = 1, Maximum = 6, Value = 1, Width = 56 };
+        readonly FlowLayoutPanel seats = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+        readonly Button clear = new Button { AutoSize = true, Text = "清除已选 ZIP" };
         readonly CheckBox compact = new CheckBox { AutoSize = true, Text = "使用 800 × 600 小窗口（默认 1280 × 720）" };
-        readonly TextBox tunnel = new TextBox { ReadOnly = true };
+        readonly TextBox command = new TextBox { ReadOnly = true, Dock = DockStyle.Fill };
         readonly TextBox results = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, Visible = false };
-        readonly Label status = new Label { AutoSize = true };
-        readonly Button join = new Button { Text = "加入测试", AutoSize = true, Enabled = false };
-        readonly TableLayoutPanel fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, AutoSize = true };
+        readonly Label hint = Paragraph(), status = Paragraph(), seatInfo = Paragraph();
+        readonly Button join = new Button { Text = "加入测试", AutoSize = true, Padding = new Padding(14, 3, 14, 3) };
+        readonly TableLayoutPanel fields = new TableLayoutPanel { Dock = DockStyle.Top, ColumnCount = 3, AutoSize = true };
+        readonly Label aliasLabel, portLabel, addressLabel;
         Seat preview;
+        bool Automatic => route.SelectedIndex == 0;
+        bool Manual => route.SelectedIndex == 1;
+
+        static Label Paragraph()
+        {
+            return new Label { AutoSize = true, MaximumSize = new Size(635, 0), Anchor = AnchorStyles.Left };
+        }
 
         internal Window()
         {
             Text = "TABMP 云端联机测试";
             Font = new Font("Microsoft YaHei UI", 10);
             StartPosition = FormStartPosition.CenterScreen;
-            AutoSize = true;
-            AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            MaximizeBox = false;
+            AutoScaleMode = AutoScaleMode.Font;
+            AutoScroll = true;
+            ClientSize = new Size(696, 520);
+            MinimumSize = new Size(535, 390);
             Padding = new Padding(16);
             Controls.Add(fields);
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 425));
+            fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            Wide(new Label { Text = "请使用独立测试账户，关闭其他游戏实例，只打开房主发给你的席位包。", AutoSize = true });
+            Wide(new Label { Text = "请用独立测试账户，关闭其他游戏实例。仅使用可信房主提供的席位包。", AutoSize = true });
             Row("游戏目录", game, "选择目录", PickGame);
+            route.Items.AddRange(new object[] { "自动 SSH 转发（推荐）", "手动 SSH 隧道", "NetBird 直连" });
+            Row("连接方式", route);
+            aliasLabel = Row("SSH 别名", alias);
+            addressLabel = Row("NetBird 地址", address);
+            portLabel = Row("本机端口", port);
             Row("席位包", zip, "选择 ZIP", PickSeat);
-            Row("本机端口", port, null, null);
-            Wide(new Label { Text = "端口留空时沿用席位包中的端口。如果需要 SSH 隧道，请在 PowerShell 执行下方命令，\r\n将 mc 换成你的 SSH 主机别名，并保持终端打开。程序不会自动连接 SSH。", AutoSize = true });
-            tunnel.Dock = DockStyle.Fill;
-            Wide(tunnel);
+            seats.Controls.Add(new Label { Text = "自动获取席位", AutoSize = true, Anchor = AnchorStyles.Left });
+            seats.Controls.Add(slot);
+            seats.Controls.Add(clear);
+            Wide(seats);
+            Wide(hint);
+            Wide(command);
             Wide(compact);
+            Wide(seatInfo);
             Wide(status);
             Wide(results);
             Wide(join);
-            port.TextChanged += delegate { UpdateTunnel(); };
+            seatInfo.ForeColor = Color.FromArgb(32, 90, 126);
+            clear.Click += delegate { zip.Clear(); preview = null; RefreshControls(); };
+            foreach (var box in new[] { game, port, alias, address }) box.TextChanged += delegate { RefreshControls(); };
+            route.SelectedIndexChanged += delegate { RefreshControls(); };
+            slot.ValueChanged += delegate { RefreshControls(); };
             join.Click += Join;
+            AcceptButton = join;
             FormClosing += delegate(object sender, FormClosingEventArgs e) {
                 if (!fields.Enabled && e.CloseReason == CloseReason.UserClosing)
                 {
                     e.Cancel = true;
-                    MessageBox.Show(this, "请先退出游戏，程序会在游戏退出后清理临时席位文件。");
+                    MessageBox.Show(this, "请等待连接检查结束或先退出游戏。启动器会关闭本次自动创建的隧道。");
                 }
             };
-            UpdateTunnel();
+            route.SelectedIndex = 0;
         }
 
         void Wide(Control control)
         {
-            control.Margin = new Padding(3, 7, 3, 7);
+            control.Margin = new Padding(3, 5, 3, 5);
             fields.Controls.Add(control, 0, fields.RowCount++);
             fields.SetColumnSpan(control, 3);
         }
 
-        void Row(string label, TextBox box, string action, EventHandler click)
+        Label Row(string label, Control box, string action = null, EventHandler click = null)
         {
             int row = fields.RowCount++;
-            fields.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row);
+            var caption = new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left };
+            fields.Controls.Add(caption, 0, row);
             box.Dock = DockStyle.Fill;
             fields.Controls.Add(box, 1, row);
-            if (action == null) return;
-            var button = new Button { Text = action, AutoSize = true };
-            button.Click += click;
-            fields.Controls.Add(button, 2, row);
+            if (action != null)
+            {
+                var button = new Button { Text = action, AutoSize = true };
+                button.Click += click;
+                fields.Controls.Add(button, 2, row);
+            }
+            return caption;
         }
 
         void PickGame(object sender, EventArgs e)
@@ -292,47 +449,82 @@ internal static class JoinRoom
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
                 preview = null;
                 zip.Text = dialog.FileName;
-                try { preview = ReadSeat(zip.Text, null); }
+                try
+                {
+                    using (var input = File.OpenRead(zip.Text))
+                    using (var archive = OpenArchive(input))
+                        preview = ReadSeat(archive);
+                }
                 catch (Exception error) { MessageBox.Show(this, error.Message, "无法读取席位包"); }
-                UpdateTunnel();
+                RefreshControls();
             }
         }
 
-        void UpdateTunnel()
+        Request Selection()
         {
+            return new Request {
+                Game = game.Text.Trim().Trim('"'), Zip = zip.Text, Preview = preview,
+                Ssh = Automatic || (!Manual && zip.Text.Length == 0) ? RoomTunnel.Alias(alias.Text.Trim()) : null,
+                Address = Automatic || Manual ? IPAddress.Loopback : NetBird(address.Text.Trim()),
+                Port = Automatic ? "" : port.Text.Trim(), Slot = (int)slot.Value, Compact = compact.Checked
+            };
+        }
+
+        void RefreshControls()
+        {
+            bool useFile = zip.Text.Length != 0;
+            aliasLabel.Visible = alias.Visible = Automatic || Manual || !useFile;
+            addressLabel.Visible = address.Visible = !Automatic && !Manual;
+            portLabel.Visible = port.Visible = !Automatic;
+            portLabel.Text = Manual ? "本机端口" : "服务端端口";
+            seats.Visible = !Manual;
+            slot.Enabled = !useFile;
+            clear.Enabled = useFile;
+            command.Visible = Manual && preview != null;
+            command.Clear();
+            hint.Text = Automatic
+                ? "请使用已有登录密钥和转发权限的 SSH 别名，并事先核对主机指纹。留空 ZIP 会按号码获取当前房间的席位。"
+                : Manual
+                ? "端口留空时使用席位包中的端口。若尚未建隧道，请在 PowerShell 执行下方命令并保持终端打开。"
+                : "输入游戏服务器的 NetBird IPv4，端口可留空。选择席位 ZIP 即可直连。留空 ZIP 时仅用 SSH 获取席位，游戏走 NetBird。";
+            seatInfo.Text = preview == null ? "" :
+                "已选席位 " + preview.Slot + " / " + preview.Players + "，共 " + preview.Ticks + " 帧。";
+            status.Text = "";
+            results.Visible = false;
             join.Enabled = false;
-            tunnel.Clear();
-            status.Text = "请选择游戏目录和席位包。";
-            if (preview == null) return;
+            join.Text = "加入测试";
             try
             {
-                int local = LocalPort(port.Text.Trim(), preview);
-                tunnel.Text = "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:" + Number(local) +
-                              ":127.0.0.1:" + Number(preview.Port) + " mc";
-                status.Text = "席位 " + preview.Slot + " / " + preview.Players + "，共 " + preview.Ticks + " 帧。";
-                join.Enabled = true;
+                if (useFile && preview == null) throw new InvalidDataException("请选择有效的席位 ZIP。");
+                var request = Selection();
+                request.Validate();
+                if (Manual)
+                    command.Text = "ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:" + Number(LocalPort(request.Port, preview))
+                        + ":127.0.0.1:" + Number(preview.Port) + " " + RoomTunnel.Alias(alias.Text.Trim());
+                if (request.Game.Length == 0) status.Text = "请选择包含 TheyAreBillions.exe 的 GOG 游戏目录。";
+                else
+                {
+                    status.Text = "加入前会先检查房间和席位，预检不会占用席位。";
+                    join.Enabled = true;
+                }
             }
-            catch (InvalidDataException error) { status.Text = error.Message; }
+            catch (Exception error) { status.Text = error.Message; }
         }
 
         async void Join(object sender, EventArgs e)
         {
-            string folder = game.Text.Trim().Trim('"'), archive = zip.Text, local = port.Text.Trim(), root = null;
-            bool small = compact.Checked;
+            string root = null;
             fields.Enabled = false;
             results.Visible = false;
-            status.Text = "等待游戏退出…";
+            join.Text = "重试";
             try
             {
-                int result = await Task.Run(() => Run(folder, archive, local, false, false, small, path => root = path));
-                status.Text = result == 0 ? "本机逐帧校验通过。下方为诊断目录。" :
-                    "联机未完成，退出码 " + result + "。请查看下方目录中的 mod\\logs。";
+                var request = Selection();
+                Action<string> progress = text => Invoke((Action)(() => status.Text = text));
+                int result = await Task.Run(() => Run(request, progress, path => root = path));
+                if (result == 0) join.Text = "加入测试";
             }
-            catch (Exception error)
-            {
-                status.Text = "启动失败。";
-                MessageBox.Show(this, error.Message, Text);
-            }
+            catch (Exception error) { status.Text = "未能加入。 " + error.Message; }
             finally
             {
                 fields.Enabled = true;

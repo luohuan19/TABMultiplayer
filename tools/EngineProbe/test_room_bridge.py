@@ -19,6 +19,48 @@ CONTAINER = 'a' * 64
 
 class RoomBridgeTest(TestCase):
     @patch('room_bridge.subprocess.check_output')
+    def test_netbird_requires_explicit_wt0_address_and_exact_sources(self, query):
+        address = '100.84.1.90'
+        players = ['100.84.1.91', '100.84.1.92']
+        self.assertIsNone(bridge.netbird_sources(None, []))
+        for local, allow in [(None, players), (address, []), ('0.0.0.0', players),
+                             ('192.0.2.20', players), ('100.128.0.1', players),
+                             (address, ['100.84.1.0/24']), (address, ['100.63.255.255']),
+                             (address, [*players, '127.0.0.1']), (address, ['localhost']),
+                             (address, ['::1'])]:
+            with self.subTest(local=local, allow=allow), self.assertRaises(ValueError):
+                bridge.netbird_sources(local, allow)
+        query.assert_not_called()
+        for interface, local in [('eth0', address), ('wt0', '100.84.1.93'), ('wt0', address)]:
+            query.return_value = json.dumps([{'ifname': interface,
+                                              'addr_info': [{'family': 'inet', 'local': local}]}])
+            if interface != 'wt0' or local != address:
+                with self.assertRaises(ValueError):
+                    bridge.netbird_sources(address, players)
+            else:
+                self.assertEqual(bridge.netbird_sources(address, players), set(players))
+        self.assertEqual(query.call_args.args[0], ['ip', '-j', '-4', 'addr', 'show', 'dev', 'wt0'])
+
+    def test_loopback_and_netbird_have_separate_listener_and_peer_checks(self):
+        with patch.object(bridge.socket, 'socket') as factory, ExitStack() as stack:
+            private = bridge.open_listener(stack, '100.84.1.90', 12345)
+            private.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'wt0\0')
+            private.bind.assert_called_once_with(('100.84.1.90', 12345))
+            factory.reset_mock()
+            loopback = bridge.open_listener(stack, '127.0.0.1', 12345)
+            loopback.bind.assert_called_once_with(('127.0.0.1', 12345))
+            loopback.setsockopt.assert_not_called()
+        for peer, sources, allowed in [('100.84.1.91', {'100.84.1.91'}, True),
+                                      ('100.84.1.910', {'100.84.1.91'}, False),
+                                      ('100.84.1.92', {'100.84.1.91'}, False),
+                                      ('127.0.0.1', {'100.84.1.91'}, False),
+                                      ('127.0.0.1', None, True)]:
+            listener, client = Mock(), Mock()
+            listener.accept.return_value = client, (peer, 12345)
+            self.assertIs(bridge.accept_client(listener, sources), client if allowed else None)
+            self.assertEqual(client.close.called, not allowed)
+
+    @patch('room_bridge.subprocess.check_output')
     def test_only_a_full_id_and_an_isolated_managed_room(self, inspect):
         for invalid, port in [('short', 1234), ('x' * 64, 1234), (CONTAINER, 0), (CONTAINER, 65536)]:
             with self.assertRaises(ValueError):
@@ -70,6 +112,7 @@ class RoomBridgeTest(TestCase):
             connection.recv.side_effect = [b'ACK', b'']
             with TemporaryFile() as outgoing:
                 bridge.relay(connection, Fragmented(data), outgoing)
+                connection.settimeout.assert_called_once_with(630)
                 connection.sendall.assert_called_once_with(b'hello')
                 outgoing.seek(0)
                 self.assertEqual(outgoing.read(), b'\0\x03ACK\0\0')
@@ -91,7 +134,7 @@ class RoomBridgeTest(TestCase):
         # Use a distinct port as a stand-in for the container's network namespace.
         with listener:
             listener.bind(('127.0.0.1', 0))
-            listener.listen(6)
+            listener.listen(12)
             listener.settimeout(5)
             inner_port = listener.getsockname()[1]
             with socket.socket() as free:
@@ -110,12 +153,26 @@ class RoomBridgeTest(TestCase):
                 sockets.callback(listener.close)
                 worker = pool.submit(bridge.serve, CONTAINER, outer_port)
                 self.assertTrue(ready.wait(3))
+                # Keep all six preflights open until the real players have joined.
+                probes = []
+                for _ in range(6):
+                    probe = sockets.enter_context(socket.create_connection(('127.0.0.1', outer_port), 5))
+                    answer = sockets.enter_context(listener.accept()[0])
+                    answer.settimeout(5)
+                    probe.sendall(b'?')
+                    self.assertEqual(answer.recv(1), b'?')
+                    answer.sendall(b'!')
+                    self.assertEqual(probe.recv(1), b'!')
+                    probes.append((probe, answer))
                 pairs = []
                 for _ in range(6):
                     player = sockets.enter_context(socket.create_connection(('127.0.0.1', outer_port), 5))
                     server = sockets.enter_context(listener.accept()[0])
                     server.settimeout(5)
                     pairs.append((player, server))
+                for probe, answer in probes:
+                    probe.close()
+                    answer.close()
                 listener.close()
                 self.assertTrue(finished_lobby.wait(5))
                 self.assertFalse(worker.done(), 'Closing the lobby must not stop active players')

@@ -27,7 +27,7 @@ def prepare(root):
     (lab / 'TABMP' / 'Boot.cs').write_text(prefix + anchor + body, encoding='utf-8')
     for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe',
                  'AuthorityWire', 'AuthorityBenchmark', 'EntityChecks', 'OrderTrace', 'Extension',
-                 'AuthorityPacing', 'DesktopSeat', 'SeatConnection'):
+                 'AuthorityPacing', 'DesktopSeat', 'SeatConnection', 'RoomProbe'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
