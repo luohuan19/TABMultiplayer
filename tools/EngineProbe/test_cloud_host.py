@@ -24,6 +24,35 @@ GAME = ('name=共享 基地\ntheme=6\nseed=-127\nduration=3\npopulation=5\nscale
 
 
 class CloudHostTest(TestCase):
+    def test_room_timing_retains_only_recent_numeric_samples(self):
+        script = (HERE / 'try-room.sh').read_text()
+        fn = script[script.index('room_timing() {'):script.index('cleanup() {')]
+        export, = (line for line in script.splitlines() if line.strip().startswith('room_timing '))
+        summary = self.root / 'timing.log'
+        summary.write_text('finite room summary')
+
+        def read():
+            # Run the actual export locally, with sh standing in for docker exec.
+            subprocess.run(['bash', '-ec', 'probe() { "$@"; }\n' + fn +
+                            'd=$1; room=$1\n' + export, 'test', str(self.root)], check=True)
+            self.assertEqual(summary.read_text(), 'finite room summary')
+            return (self.root / 'engine-stats.log').read_text()
+
+        self.assertEqual(read(), '')
+        scratch = self.root / 'tmp123/0/bin/logs/TABMP_replay_woven_example.log'
+        scratch.parent.mkdir(parents=True)
+        stamp = '12:40:53.237 [INF] [T6] '
+        speed = (stamp + 'stats: logic 29.9 ticks/s, 0.0 fps, game time x1.00 of wall, '
+                 'tick 300, entities 53000, tick 10.9 ms avg, paused=False')
+        cost = (stamp + 'stats+: tick 10.9 ms avg / 56 ms max over 301 ticks '
+                "(of it: waiting for the frame's scene update 0.0 ms, checksum 2.03 ms)")
+        scratch.write_text(f'{stamp}AUTH READY slot=0\n{speed}, private\r\n{cost}; private\r\n')
+        self.assertEqual(read(), f'{speed}\n{cost}\n')
+        moved = self.root / 'world-0/logs' / scratch.name
+        moved.parent.mkdir(parents=True)
+        moved.write_text(f'{speed}\n' + f'{cost}\n' * 240)
+        self.assertEqual(read(), f'{cost}\n' * 240)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

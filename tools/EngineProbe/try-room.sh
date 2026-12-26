@@ -141,6 +141,20 @@ probe() {
     docker exec -i -u 1000:1000 -w /home/probe -e HOME=/home/probe -e LC_ALL=C.UTF-8 -e WINEARCH=win64 \
         -e WINEPREFIX=/home/probe/prefix -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mshtml= "$c" "$@"
 }
+room_timing() {
+    # Diag already samples every ten seconds. Export bounded numeric prefixes
+    # only, after the game exits. Prefer the moved log, never its replay copy.
+    probe sh -s -- "$1" <<'TIMING'
+prefix='^[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} \[INF\] \[T[0-9]+\] '
+logic='stats: logic [0-9.]+ ticks/s, [0-9.]+ fps, game time x[0-9.]+ of wall, tick [0-9]+, entities [0-9]+, tick [0-9.]+ ms avg, paused=(True|False)'
+cost='stats\+: tick [0-9.]+ ms avg / [0-9]+ ms max over [0-9]+ ticks \(of it: waiting for the frame.s scene update [0-9.]+ ms, checksum [0-9.]+ ms\)'
+for log in "$1"/world-0/logs/TABMP_replay_woven_*.log "$1"/tmp*/0/bin/logs/TABMP_replay_woven_*.log; do
+    [ -s "$log" ] || continue
+    LC_ALL=C grep -oE "$prefix($logic|$cost)" "$log" | tail -240
+    break
+done
+TIMING
+}
 cleanup() {
     status=$?; trap - EXIT HUP INT TERM; set +e
     if [[ -n $cloud_id && -s $base/room ]]; then touch "$base/closing"; fi
@@ -157,6 +171,7 @@ cleanup() {
     fi
     if [[ $c =~ ^[0-9a-f]{64}$ && "$(cat "$d/container.id")" == "$c" && "$(docker inspect --format '{{index .Config.Labels "tabmp.room"}}' "$c" 2>/dev/null)" == "$d" ]]; then
         if [[ $room =~ ^/home/probe/active/room-[a-z0-9_-]+$ ]]; then
+            room_timing "$room" >"$d/engine-stats.log"
             probe sh -c 'grep -hE "AUTH (ADMIT|FINAL|REJECT|START|PROBE|ORDER|READY|MAYOR|OPTIONS|RECONNECT|COMPLETE)|CLOUD (SAVE|PAUSE|RESUME)|CLOCK PROBE stopped|SEAT stopped|Room expired|Loading failed|Applying the recorded start state failed" "$1"/world-0/logs/TABMP_replay*.log "$1"/tmp*/0/bin/logs/TABMP_replay*.log "$1"/world-0/replay-*/probe-replay.log 2>/dev/null | tail -80' sh "$room" </dev/null >"$d/authority.log"
             if grep -q 'Room expired' "$d/authority.log"; then echo '十分钟内席位未到齐，房间已过期。请重新开房。'; fi
         fi
