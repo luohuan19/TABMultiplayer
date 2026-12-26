@@ -30,6 +30,8 @@ internal static class JoinRoom
         public int Slot, Players, Ticks, Port;
         public Guid Token;
         public byte[] Ticket;
+        public byte[] PublicTicket;
+        public PublicRoom Gateway;
     }
 
     sealed class Request
@@ -37,13 +39,18 @@ internal static class JoinRoom
         public string Game, Zip, Ssh, Port;
         public IPAddress Address = IPAddress.Loopback;
         public Seat Preview;
-        public bool Tunnel => Ssh != null && IPAddress.IsLoopback(Address);
+        public bool Public;
+        public bool Tunnel => !Public && Ssh != null && IPAddress.IsLoopback(Address);
         public int Slot = 1;
         public int? Fps;
         public bool Headless, TestOrders, Compact, Classic;
 
         public void Validate()
         {
+            if (Public && (!string.IsNullOrEmpty(Port) || !Address.Equals(IPAddress.Loopback)))
+                throw new ArgumentException("公网地址和端口由席位包指定。");
+            if (Public && Preview != null && Preview.Gateway == null)
+                throw new ArgumentException("席位包未启用公网入口，请向房主获取本局公网席位包。");
             if (Headless && Classic) throw new ArgumentException("--classic 仅适用于桌面模式，不能与 --headless 同时使用。");
             if (Headless && Fps.HasValue) throw new ArgumentException("--fps 仅适用于桌面模式，不能与 --headless 同时使用。");
             if (Ssh != null)
@@ -112,10 +119,13 @@ internal static class JoinRoom
     static Seat ReadSeat(ZipArchive archive)
     {
         var missing = new HashSet<string>(Files, StringComparer.Ordinal) { "seat.txt" };
+        var gateway = archive.GetEntry("public.txt");
+        if (gateway != null) missing.Add("public.txt");
         long total = 0;
         foreach (var entry in archive.Entries)
         {
-            int max = entry.FullName == "seat.txt" ? 128 : entry.FullName == "header.txt" ? MiB : 128 * MiB;
+            int max = entry.FullName == "public.txt" ? PublicRoom.MaxBytes : entry.FullName == "seat.txt" ? 128 :
+                entry.FullName == "header.txt" ? MiB : 128 * MiB;
             if (!missing.Remove(entry.FullName) || entry.Length <= 0 || entry.Length > max ||
                 (total += entry.Length) > 256L * MiB)
                 throw new InvalidDataException("席位包包含重复、多余或大小异常的文件。");
@@ -124,7 +134,17 @@ internal static class JoinRoom
         using (var ticket = new MemoryStream())
         {
             Copy(archive.GetEntry("seat.txt"), ticket);
-            return Parse(ticket.ToArray());
+            var seat = Parse(ticket.ToArray());
+            if (gateway != null)
+            {
+                using (var data = new MemoryStream())
+                {
+                    Copy(gateway, data);
+                    seat.PublicTicket = data.ToArray();
+                    seat.Gateway = PublicRoom.Parse(seat.PublicTicket);
+                }
+            }
+            return seat;
         }
     }
 
@@ -194,18 +214,26 @@ internal static class JoinRoom
         using (var archive = OpenArchive(input))
         {
             var seat = ReadSeat(archive);
-            if (request.Preview != null && !seat.Ticket.SequenceEqual(request.Preview.Ticket))
+            if (request.Preview != null && (!seat.Ticket.SequenceEqual(request.Preview.Ticket) ||
+                !(seat.PublicTicket ?? Array.Empty<byte>()).SequenceEqual(request.Preview.PublicTicket ?? Array.Empty<byte>())))
                 throw new InvalidDataException("席位包在选择后已更改。请重新选择并确认席位信息。");
+            if (request.Public)
+            {
+                if (seat.Gateway == null)
+                    throw new InvalidDataException("此房间未启用公网入口，请检查开房模式和本局席位包。");
+                request.Address = seat.Gateway.Address;
+            }
             if (download && seat.Slot != request.Slot)
                 throw new InvalidDataException("下载的席位与所选号码不符，请联系房主。");
             if (request.Tunnel) progress("正在建立 SSH 隧道…");
             using (var tunnel = request.Tunnel ? RoomTunnel.Start(request.Ssh, seat.Port) : null)
             {
-                int port = tunnel == null ? LocalPort(request.Port, seat) : tunnel.Port;
+                int port = request.Public ? seat.Gateway.Port : tunnel == null ? LocalPort(request.Port, seat) : tunnel.Port;
                 progress("正在核对房间、席位 " + seat.Slot + " 和游戏版本…");
                 try
                 {
-                    RoomProbe.Check(request.Address, port, seat.Token, seat.Slot, seat.Players, seat.Ticks, module, 6000);
+                    RoomProbe.Check(request.Address, port, seat.Token, seat.Slot, seat.Players, seat.Ticks, module,
+                        request.Public ? 12000 : 6000, request.Public ? seat.Gateway : null);
                 }
                 catch (Exception error)
                 {
@@ -236,6 +264,9 @@ internal static class JoinRoom
             using (var output = new FileStream(Path.Combine(mod, Mod), FileMode.CreateNew))
                 output.Write(modBytes, 0, modBytes.Length);
             Extract(archive, seat, start);
+            if (request.Public)
+                using (var output = new FileStream(Path.Combine(start, "public.txt"), FileMode.CreateNew))
+                    output.Write(seat.PublicTicket, 0, seat.PublicTicket.Length);
             var info = new ProcessStartInfo {
                 FileName = Path.Combine(mod, Launcher), WorkingDirectory = mod, UseShellExecute = false,
                 Arguments = "--auto --unattended --woven --game-dir \"" + game + "\" --window " +
@@ -250,6 +281,7 @@ internal static class JoinRoom
             info.EnvironmentVariables["TABMP_ENGINE_PROBE"] = request.Headless ? "headless-seat" : "desktop-authority";
             info.EnvironmentVariables["TABMP_SEAT_ADDRESS"] = request.Address.ToString();
             info.EnvironmentVariables["TABMP_SEAT_PORT"] = Number(port);
+            if (request.Public) info.EnvironmentVariables["TABMP_SEAT_PUBLIC"] = "1";
             if (!request.Headless) info.EnvironmentVariables["TABMP_SEAT_FPS"] = Number(request.Fps ?? 0);
             if (request.Classic) info.EnvironmentVariables["TABMP_SEAT_CLASSIC"] = "1";
             if (request.TestOrders) info.EnvironmentVariables["TABMP_SEAT_ORDERS"] = "1";
@@ -271,7 +303,8 @@ internal static class JoinRoom
         finally
         {
             report(root);
-            File.Delete(Path.Combine(start, "seat.txt"));
+            try { File.Delete(Path.Combine(start, "seat.txt")); }
+            finally { if (request.Public) File.Delete(Path.Combine(start, "public.txt")); }
         }
     }
 
@@ -280,18 +313,60 @@ internal static class JoinRoom
     {
         try
         {
+            var latencies = new List<double>();
             foreach (string path in Directory.EnumerateFiles(Path.Combine(mod, "logs"), "TABMP_replay*.log"))
-            foreach (string line in File.ReadLines(path))
             {
-                if (!line.Contains("SEAT SUMMARY")) continue;
-                var match = Regex.Match(line, @"SEAT SUMMARY frames=[0-9]+ maxFrameMs=([0-9]+\.[0-9]+) over50ms=([0-9]+) over100ms=([0-9]+) over250ms=([0-9]+) ");
-                if (match.Success)
-                    return $"画面更新最长间隔 {match.Groups[1].Value} 毫秒，超过 50 毫秒 {match.Groups[2].Value} 次，其中超过 100 毫秒 {match.Groups[3].Value} 次。";
+                latencies.Clear();
+                foreach (string line in File.ReadLines(path))
+                {
+                    if (line.Contains("SEAT DISPLAY"))
+                    {
+                        var rtt = Regex.Match(line, @"\brttMs=([0-9]{1,7}[.,][0-9]) ");
+                        if (rtt.Success)
+                            latencies.Add(double.Parse(rtt.Groups[1].Value.Replace(',', '.'), CultureInfo.InvariantCulture));
+                    }
+                    if (!line.Contains("SEAT SUMMARY")) continue;
+                    var match = Regex.Match(line, @"SEAT SUMMARY frames=[0-9]+ maxFrameMs=([0-9]+\.[0-9]+) over50ms=([0-9]+) over100ms=([0-9]+) over250ms=([0-9]+) ");
+                    if (match.Success)
+                    {
+                        string report = $"画面更新最长间隔 {match.Groups[1].Value} 毫秒，超过 50 毫秒 {match.Groups[2].Value} 次，其中超过 100 毫秒 {match.Groups[3].Value} 次。";
+                        if (double.TryParse(match.Groups[1].Value, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var gap) && gap > 50)
+                            report += LongFrame(line, gap);
+                        if (latencies.Count >= 5)
+                        {
+                            latencies.Sort();
+                            int middle = latencies.Count / 2;
+                            double median = (latencies[middle] + latencies[(latencies.Count - 1) / 2]) / 2;
+                            double high = latencies[(int)Math.Ceiling(latencies.Count * 0.95) - 1];
+                            report += $" 主机延迟采样中位数 {median:F0} ms，P95 为 {high:F0} ms。";
+                        }
+                        return report;
+                    }
+                }
             }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
         return "下方为诊断目录。";
+    }
+
+    // Only name a phase that accounted for a majority of the same longest
+    // frame. The stage is observable, the underlying cause is not.
+    static string LongFrame(string line, double gap)
+    {
+        string focus = line.Contains(" focus=off ") ? "最长间隔内游戏曾失去焦点。" : "";
+        var names = new Dictionary<string, string> {
+            ["driverMs"] = "逻辑驱动", ["overlayMs"] = "信息条", ["drawMs"] = "绘制",
+            ["logicWaitMs"] = "等待逻辑", ["smoothMs"] = "插值", ["sceneMs"] = "场景更新",
+            ["limitMs"] = "主动限帧", ["preDrawMs"] = "绘制前处理", ["finishMs"] = "画面收尾",
+            ["betweenMs"] = "两次渲染调用之间", ["startMs"] = "画面准备", ["cameraMs"] = "场景准备",
+            ["setupMs"] = "逻辑准备", ["inputMs"] = "输入处理"
+        };
+        foreach (Match m in Regex.Matches(line, @"\b([a-zA-Z]+Ms)=([0-9]{1,9}\.[0-9])\b"))
+            if (names.TryGetValue(m.Groups[1].Value, out var name) &&
+                double.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture) > gap / 2)
+                return focus + $"最长间隔中「{name}」占 {m.Groups[2].Value} 毫秒。";
+        return focus;
     }
 
     // Translate known causes only. Game logs can include local paths or account names.
@@ -333,29 +408,32 @@ internal static class JoinRoom
         // Keep automated runs free of GUI initialisation, including under Wine without DISPLAY.
         try
         {
-            const string usage = "JoinRoom.exe --game-dir <GOG> (--seat <ZIP> [--ssh <alias> | --netbird <IP>] | " +
-                                 "--ssh <alias> [--slot <1..6>] [--netbird <IP>]) [--port <1..65535>] [--compact] " +
+            const string usage = "JoinRoom.exe --game-dir <GOG> (--seat <ZIP> [--ssh <alias> | --netbird <IP> | --public] | " +
+                                 "--ssh <alias> [--slot <1..6>] [--netbird <IP> | --public]) [--port <1..65535>] [--compact] " +
                                  "[[--classic] [--fps <0|60|90|120>] | --headless [--test-orders]]";
             var options = new Dictionary<string, string>();
             for (int i = 0; i < args.Length; i++)
             {
                 string key = args[i];
                 if (options.ContainsKey(key)) throw new ArgumentException(usage);
-                if (key == "--headless" || key == "--test-orders" || key == "--compact" || key == "--classic") options.Add(key, "");
+                if (key == "--headless" || key == "--test-orders" || key == "--compact" || key == "--classic" || key == "--public") options.Add(key, "");
                 else if ((key == "--game-dir" || key == "--seat" || key == "--port" || key == "--ssh" ||
                           key == "--netbird" || key == "--slot" || key == "--fps") && ++i < args.Length && args[i].Length > 0)
                     options.Add(key, args[i]);
                 else throw new ArgumentException(usage);
             }
             bool ssh = options.ContainsKey("--ssh"), direct = options.ContainsKey("--netbird");
+            bool overInternet = options.ContainsKey("--public");
             bool file = options.ContainsKey("--seat");
             if (!options.ContainsKey("--game-dir") || (!file && !ssh) ||
+                (overInternet && (direct || options.ContainsKey("--port") || (file && ssh))) ||
                 (options.ContainsKey("--slot") && file) || (ssh && (direct ? file : options.ContainsKey("--port"))) ||
                 (options.ContainsKey("--test-orders") && !options.ContainsKey("--headless")))
                 throw new ArgumentException(usage);
             var request = new Request {
                 Game = options["--game-dir"], Zip = file ? options["--seat"] : null,
                 Ssh = ssh ? RoomTunnel.Alias(options["--ssh"]) : null,
+                Public = overInternet,
                 Address = direct ? NetBird(options["--netbird"]) : IPAddress.Loopback,
                 Slot = options.ContainsKey("--slot") ? Integer(options["--slot"], 1, 6, "席位号") : 1,
                 Fps = options.ContainsKey("--fps") ? FrameLimit(options["--fps"]) : (int?)null,
@@ -393,6 +471,7 @@ internal static class JoinRoom
         Seat preview;
         bool Automatic => route.SelectedIndex == 0;
         bool Manual => route.SelectedIndex == 1;
+        bool Public => route.SelectedIndex == 3;
 
         static Label Paragraph()
         {
@@ -415,7 +494,7 @@ internal static class JoinRoom
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             Wide(new Label { Text = "请用独立测试账户，关闭其他游戏实例。仅使用可信房主提供的席位包。", AutoSize = true });
             Row("游戏目录", game, "选择目录", PickGame);
-            route.Items.AddRange(new object[] { "自动 SSH 转发（推荐）", "手动 SSH 隧道", "NetBird 直连" });
+            route.Items.AddRange(new object[] { "自动 SSH 转发", "手动 SSH 隧道", "NetBird 直连", "公网直连（TLS 加密）" });
             Row("连接方式", route);
             aliasLabel = Row("SSH 别名", alias);
             addressLabel = Row("NetBird 地址", address);
@@ -506,8 +585,9 @@ internal static class JoinRoom
             return new Request {
                 Game = game.Text.Trim().Trim('"'), Zip = zip.Text, Preview = preview,
                 Ssh = Automatic || (!Manual && zip.Text.Length == 0) ? RoomTunnel.Alias(alias.Text.Trim()) : null,
-                Address = Automatic || Manual ? IPAddress.Loopback : NetBird(address.Text.Trim()),
-                Port = Automatic ? "" : port.Text.Trim(), Slot = (int)slot.Value,
+                Public = this.Public,
+                Address = Automatic || Manual || Public ? IPAddress.Loopback : NetBird(address.Text.Trim()),
+                Port = Automatic || Public ? "" : port.Text.Trim(), Slot = (int)slot.Value,
                 Fps = FpsOptions[fps.SelectedIndex],
                 Compact = compact.Checked, Classic = classic.Checked
             };
@@ -517,8 +597,8 @@ internal static class JoinRoom
         {
             bool useFile = zip.Text.Length != 0;
             aliasLabel.Visible = alias.Visible = Automatic || Manual || !useFile;
-            addressLabel.Visible = address.Visible = !Automatic && !Manual;
-            portLabel.Visible = port.Visible = !Automatic;
+            addressLabel.Visible = address.Visible = !Automatic && !Manual && !Public;
+            portLabel.Visible = port.Visible = !Automatic && !Public;
             portLabel.Text = Manual ? "本机端口" : "服务端端口";
             seats.Visible = !Manual;
             slot.Enabled = !useFile;
@@ -529,6 +609,8 @@ internal static class JoinRoom
                 ? "请使用已有登录密钥和转发权限的 SSH 别名，并事先核对主机指纹。留空 ZIP 会按号码获取当前房间的席位。"
                 : Manual
                 ? "端口留空时使用席位包中的端口。若尚未建隧道，请在 PowerShell 执行下方命令并保持终端打开。"
+                : Public
+                ? "只使用房主私发的本局席位 ZIP。地址、端口和证书指纹从包中读取。留空 ZIP 时仅用 SSH 取票，游戏经公网直连。"
                 : "输入游戏服务器的 NetBird IPv4，端口可留空。选择席位 ZIP 即可直连。留空 ZIP 时仅用 SSH 获取席位，游戏走 NetBird。";
             seatInfo.Text = preview == null ? "" :
                 "已选席位 " + preview.Slot + " / " + preview.Players + "，共 " + preview.Ticks + " 帧。";

@@ -24,9 +24,13 @@ internal static class SeatPacingTests
 
     static void Boundaries()
     {
-        foreach (var (queued, budget) in new[] { (0, 1), (1, 1), (2, 1), (3, 1), (4, 2), (6, 2),
+        foreach (var (queued, budget) in new[] { (0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (6, 1),
                      (7, 3), (19, 3), (20, 6), (180, 6) })
+        {
             Check(SeatPacing.Budget(queued) == budget, "budget for " + queued);
+            int slowBudget = queued >= 4 && queued <= 6 ? 2 : budget;
+            Check(SeatPacing.Budget(queued, slow: true) == slowBudget, "slow budget for " + queued);
+        }
         Check(!SeatPacing.AllowExtra(1, 2, 0, 0), "joined before a paced tick");
         Check(SeatPacing.AllowExtra(1, 3, 2, 10), "small batch rejected");
         Check(!SeatPacing.AllowExtra(1, 3, 2, 20), "ignored expensive tick");
@@ -85,6 +89,29 @@ internal static class SeatPacingTests
         Check(taken == 3600, "lost ticks at " + fps + " Hz");
     }
 
+    static void ShortBurst(int fps, int burst)
+    {
+        // An isolated render hitch queues several ticks. Regular 30 Hz
+        // delivery continues while the display consumes the burst.
+        var pacing = Start(0);
+        pacing.FrameBudget(0, 0);
+        int taken = 0, total = burst + 30;
+        for (int frame = 0; frame <= fps * 2; frame++)
+        {
+            double now = burst * Step + frame * 1000.0 / fps;
+            int queued = Math.Min(total, burst + frame * 30 / fps) - taken;
+            Check(pacing.FrameBudget(queued, now) == 1, "short burst forced a join at " + fps);
+            if (queued > 0 && pacing.Ready(taken + 2, now, queued))
+            {
+                pacing.Took(taken + 2, now);
+                taken++;
+                queued--;
+            }
+            if (frame >= 8) Check(queued <= 2, "short burst did not drain at " + fps);
+        }
+        Check(taken == total, "short burst lost its tail");
+    }
+
     static void NetworkBurst(int fps, int pauseMs, double tickMs)
     {
         // Ordered TCP delivery, including a gap and a burst,
@@ -106,7 +133,7 @@ internal static class SeatPacingTests
             while (delivered < arrivals.Length && arrivals[delivered] <= now) delivered++;
             int buffered = delivered - taken;
             peak = Math.Max(peak, buffered);
-            int budget = SeatPacing.Budget(buffered);
+            int budget = pacing.FrameBudget(buffered, now);
             int batch = 0;
             double elapsed = 0;
             while (batch < budget)
@@ -142,13 +169,28 @@ internal static class SeatPacingTests
 
     static void SlowDisplay()
     {
+        // A display that drops to 30 FPS must not retain a small backlog
+        // indefinitely. Return to single steps when rendering speeds up.
+        var pacing = Start(0);
+        int pending = 6;
+        for (int i = 0; i < 20; i++)
+        {
+            int budget = pacing.FrameBudget(pending, i * Step);
+            int consumed = budget == 2 && SeatPacing.AllowExtra(1, pending - 1, 1, 10) ? 2 : 1;
+            pending += 1 - consumed;
+        }
+        Check(pending == 3, "30 Hz queue did not recover");
+        Check(pacing.FrameBudget(6, 19.5 * Step) == 1, "slow budget persisted on a fast display");
+
         // Four new ticks per render (7.5 FPS), 12 ms of work per tick.
         // A strict time budget alone would leave the seat further behind.
+        pacing = Start(0);
         int queued = 34, peak = queued;
         for (int frame = 0; frame < 120; frame++)
         {
+            int budget = pacing.FrameBudget(queued, frame * 4 * Step);
             int batch = 1;
-            while (batch < SeatPacing.Budget(queued) &&
+            while (batch < budget &&
                    SeatPacing.AllowExtra(batch, queued - batch, (batch - 1) * 12, 12))
                 batch++;
             queued += 4 - batch;
@@ -163,6 +205,7 @@ internal static class SeatPacingTests
         foreach (int fps in new[] { 60, 75, 120, 144 })
         {
             Cadence(fps);
+            for (int burst = 4; burst <= 6; burst++) ShortBurst(fps, burst);
             NetworkBurst(fps, 500, 0);
         }
         NetworkBurst(30, 1100, 10);

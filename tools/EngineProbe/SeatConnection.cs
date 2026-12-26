@@ -18,6 +18,7 @@ internal sealed class SeatTicket
     internal readonly long Ticks;
     internal readonly Guid Token;
     internal readonly IPAddress Address;
+    internal readonly PublicRoom Gateway;
 
     static int Number(string text, int min, int max)
     {
@@ -27,7 +28,7 @@ internal sealed class SeatTicket
         return value;
     }
 
-    SeatTicket(string[] lines)
+    SeatTicket(string[] lines, string directory)
     {
         if (lines.Length != 7 || lines[0] != "TABMP-SEAT-1" || lines[6] != ""
             || !Guid.TryParseExact(lines[5], "D", out var token) || token == Guid.Empty)
@@ -40,6 +41,17 @@ internal sealed class SeatTicket
         string local = Environment.GetEnvironmentVariable("TABMP_SEAT_PORT");
         if (!string.IsNullOrEmpty(local)) Port = Number(local, 1, 65535);
         string host = Environment.GetEnvironmentVariable("TABMP_SEAT_ADDRESS");
+        string mode = Environment.GetEnvironmentVariable("TABMP_SEAT_PUBLIC");
+        if (mode == "1")
+        {
+            using var reader = new BinaryReader(File.OpenRead(Path.Combine(directory, "public.txt")));
+            Gateway = PublicRoom.Parse(reader.ReadBytes(PublicRoom.MaxBytes + 1));
+            if (host != Gateway.Address.ToString() || string.IsNullOrEmpty(local) || Port != Gateway.Port)
+                throw new InvalidDataException("Public room endpoint differs from the seat");
+            Address = Gateway.Address;
+            return;
+        }
+        if (!string.IsNullOrEmpty(mode)) throw new InvalidDataException("Invalid seat transport");
         Address = IPAddress.Loopback;
         if (!string.IsNullOrEmpty(host))
         {
@@ -56,7 +68,7 @@ internal sealed class SeatTicket
         if (bytes.Length > 128) throw new InvalidDataException("Oversized seat ticket");
         foreach (byte b in bytes)
             if (b != 10 && (b < 33 || b > 126)) throw new InvalidDataException("Invalid seat ticket");
-        return new SeatTicket(Encoding.ASCII.GetString(bytes).Split('\n'));
+        return new SeatTicket(Encoding.ASCII.GetString(bytes).Split('\n'), directory);
     }
 }
 
@@ -103,6 +115,7 @@ internal sealed class SeatConnection : IDisposable
     readonly SeatTicket ticket;
     readonly RoundTrip rtt = new RoundTrip();
     readonly TcpClient socket = new TcpClient(AddressFamily.InterNetwork);
+    Stream transport;
     readonly BlockingCollection<(long Tick, ulong Hash, List<NetCommand> Orders)> frames =
         new BlockingCollection<(long, ulong, List<NetCommand>)>(AuthorityWire.Window);
     readonly BlockingCollection<(long Tick, ulong Hash, uint Request, CmdKind Kind, byte[] Data)> outgoing =
@@ -143,10 +156,12 @@ internal sealed class SeatConnection : IDisposable
 
     void Read(ulong seed, byte[] digest)
     {
-        socket.Connect(ticket.Address, ticket.Port);
-        AuthorityWire.Configure(socket);
-        AuthorityWire.JoinSeat(socket, ticket.Token, seed, digest, ticket.Ticks, ticket.Slot, ticket.Players);
-        var stream = socket.GetStream();
+        var stream = RoomProbe.Connect(socket, ticket.Address, ticket.Port, 10000, ticket.Gateway);
+        // Both threads must retain the same TLS stream through the final ACK,
+        // which is sent after this reader has received the last frame.
+        Interlocked.Exchange(ref transport, stream);
+        if (Closed) { Interlocked.Exchange(ref transport, null)?.Dispose(); return; }
+        AuthorityWire.JoinSeat(stream, ticket.Token, seed, digest, ticket.Ticks, ticket.Slot, ticket.Players);
         Start(() => Write(stream));
         var reader = new BinaryReader(stream);
         Action<long> echo = tick => rtt.Echo(tick, Stopwatch.GetTimestamp());
@@ -154,7 +169,7 @@ internal sealed class SeatConnection : IDisposable
         long last = 0;
         for (long tick = 0; tick < ticket.Ticks && !Closed; tick++)
         {
-            if (tick <= 2) socket.ReceiveTimeout = tick == 0 ? 615000 : tick == 1 ? 30000 : 10000;
+            if (tick <= 2) stream.ReadTimeout = tick == 0 ? 615000 : tick == 1 ? 30000 : 10000;
             var orders = AuthorityWire.Receive(reader, tick, ticket.Players, ref sequence, out ulong hash, echo);
             // Measure completed reads, including any local reader scheduling
             // delay. Exclude both handshake barriers from the live stream.
@@ -167,7 +182,7 @@ internal sealed class SeatConnection : IDisposable
         }
     }
 
-    void Write(NetworkStream stream)
+    void Write(Stream stream)
     {
         using var packet = new MemoryStream(1200);
         using var writer = new BinaryWriter(packet);
@@ -248,6 +263,7 @@ internal sealed class SeatConnection : IDisposable
         Volatile.Write(ref failure, reason);
         outgoing.CompleteAdding();
         socket.Close();
+        Interlocked.Exchange(ref transport, null)?.Dispose();
     }
 
     public void Dispose() => Close(null);

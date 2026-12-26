@@ -64,10 +64,17 @@ internal static class AuthorityWire
     internal static void JoinSeat(TcpClient socket, Guid ticket, ulong seed, byte[] start, long ticks,
                                   int slot, int players)
     {
-        if (start == null) throw new InvalidDataException("Missing starting world");
-        RoomProbe.Authenticate(socket, ticket, slot, players, ticks,
-            typeof(AuthorityWire).Module.ModuleVersionId, seed, start, 10000);
         Configure(socket);
+        JoinSeat(socket.GetStream(), ticket, seed, start, ticks, slot, players);
+    }
+
+    internal static void JoinSeat(Stream stream, Guid ticket, ulong seed, byte[] start, long ticks,
+                                  int slot, int players)
+    {
+        if (start == null) throw new InvalidDataException("Missing starting world");
+        RoomProbe.Authenticate(stream, ticket, slot, players, ticks,
+            typeof(AuthorityWire).Module.ModuleVersionId, seed, start, 10000);
+        stream.ReadTimeout = stream.WriteTimeout = 10000;
     }
 
     // A preflight and a game join each use a fresh socket. Neither a partial

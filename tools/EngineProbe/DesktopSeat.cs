@@ -87,7 +87,7 @@ public sealed partial class Session
     {
         int buffered = seat?.Buffered ?? 0;
         if (!ReplayClock.TestSeat && checkedTick >= 0) MeasureDisplay(buffered);
-        return ReplayClock.SmoothSeat ? SeatPacing.Budget(buffered) : buffered > 6 ? 8 : 3;
+        return ReplayClock.SmoothSeat ? displayClock.FrameBudget(buffered, Driver.WallMs) : buffered > 6 ? 8 : 3;
     }
 
     // Check before joining the current logic task. Its duration isn't known
@@ -207,7 +207,12 @@ public sealed partial class Session
             // display pacing. Empty polls never move the presentation clock.
             double now = Driver.WallMs;
             if (ReplayClock.SmoothSeat && !displayClock.Ready(next, now, seat.Buffered)) return false;
-            if (!seat.TryReceive(out long frame, out ulong hash, out var orders)) return false;
+            if (!seat.TryReceive(out long frame, out ulong hash, out var orders))
+            {
+                // Only a due tick can run out of data. Skip both start barriers.
+                if (ReplayClock.SmoothSeat && next >= 2) SeatStats.Missed();
+                return false;
+            }
             if (frame != next || next != checkedTick + 1 || Lock.CanRun(next))
                 throw new InvalidDataException($"Unexpected seat frame {frame}");
             if (ReplayClock.SmoothSeat) displayClock.Took(frame, now);

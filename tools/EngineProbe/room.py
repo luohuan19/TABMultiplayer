@@ -39,9 +39,9 @@ def read_ticket(path):
 def publish_seats(room, world, players, ticks):
     """Publish the entire set together so a client cannot join a partial room."""
     # Keep the archive within the Windows JoinRoom reader's limits. Reserve
-    # space for seat.txt so no player gets a package the launcher must reject.
+    # space for seat.txt and the optional public TLS entrance metadata.
     mib = 1024 * 1024
-    remaining = 256 * mib - 128
+    remaining = 256 * mib - 128 - 160
     for name in authority.START:
         size = (world / name).stat().st_size
         maximum = mib if name == 'header.txt' else 128 * mib

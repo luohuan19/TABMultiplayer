@@ -51,6 +51,7 @@ static partial class Program
         var directory = Directory.CreateTempSubdirectory();
         var previous = Environment.GetEnvironmentVariable("TABMP_SEAT_PORT");
         var previousAddress = Environment.GetEnvironmentVariable("TABMP_SEAT_ADDRESS");
+        var previousPublic = Environment.GetEnvironmentVariable("TABMP_SEAT_PUBLIC");
         var token = Guid.NewGuid();
         const int ticks = 240;
         SeatTicket Ticket(string fields)
@@ -63,6 +64,7 @@ static partial class Program
         {
             Environment.SetEnvironmentVariable("TABMP_SEAT_PORT", null);
             Environment.SetEnvironmentVariable("TABMP_SEAT_ADDRESS", null);
+            Environment.SetEnvironmentVariable("TABMP_SEAT_PUBLIC", null);
             var solo = Ticket("1\n1\n240\n65535");
             Require(solo.Slot == 1 && solo.Players == 1 && solo.Ticks == 240 && solo.Port == 65535);
             Require(solo.Address.Equals(IPAddress.Loopback));
@@ -84,6 +86,27 @@ static partial class Program
                 Reject(() => Ticket(fields));
             Environment.SetEnvironmentVariable("TABMP_SEAT_PORT", "invalid");
             Reject(() => Ticket("1\n1\n240\n1"));
+
+            // A file alone cannot enable public transport. Both overrides
+            // must match this exact archive when the player opts in.
+            string path = Path.Combine(directory.FullName, "public.txt");
+            string publicData = $"TABMP-PUBLIC-1\n8.8.8.8\n8212\n{new string('A', 64)}\n{Convert.ToBase64String(RoomProbe.Nonce())}\n";
+            File.WriteAllText(path, publicData, Encoding.ASCII);
+            Environment.SetEnvironmentVariable("TABMP_SEAT_PORT", "8212");
+            Require(Ticket("1\n1\n240\n1").Gateway == null);
+            Environment.SetEnvironmentVariable("TABMP_SEAT_ADDRESS", "8.8.8.8");
+            Reject(() => Ticket("1\n1\n240\n1"));
+            Environment.SetEnvironmentVariable("TABMP_SEAT_PUBLIC", "1");
+            var internet = Ticket("1\n1\n240\n1");
+            Require(internet.Gateway != null && internet.Address.ToString() == "8.8.8.8" && internet.Port == 8212);
+            Environment.SetEnvironmentVariable("TABMP_SEAT_PORT", null);
+            Reject(() => Ticket("1\n1\n240\n8212"));
+            Environment.SetEnvironmentVariable("TABMP_SEAT_PORT", "8213");
+            Reject(() => Ticket("1\n1\n240\n1"));
+            Environment.SetEnvironmentVariable("TABMP_SEAT_PORT", "8212");
+            Environment.SetEnvironmentVariable("TABMP_SEAT_ADDRESS", "127.0.0.1");
+            Reject(() => Ticket("1\n1\n240\n1"));
+            Environment.SetEnvironmentVariable("TABMP_SEAT_PUBLIC", null);
 
             listener.Start();
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
@@ -197,6 +220,7 @@ static partial class Program
             listener.Stop();
             Environment.SetEnvironmentVariable("TABMP_SEAT_PORT", previous);
             Environment.SetEnvironmentVariable("TABMP_SEAT_ADDRESS", previousAddress);
+            Environment.SetEnvironmentVariable("TABMP_SEAT_PUBLIC", previousPublic);
             directory.Delete(true);
         }
     }

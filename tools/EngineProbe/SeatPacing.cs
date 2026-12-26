@@ -9,13 +9,29 @@ internal sealed class SeatPacing
     const double Period = 1000.0 / 30;
     const double Tolerance = 1.0;
     const int Backlog = 3;
+    const int Recovery = 7;
     const double JoinBudgetMs = Period / 2;
     double due;
+    double previousFrame = -1, averageFrameMs = Period / 2;
 
-    // Usually let the engine draw in parallel with just one logic task.
-    // Extra tasks force a join on this same frame. Reserve them for recovery.
-    internal static int Budget(int buffered) =>
-        buffered >= 20 ? 6 : buffered >= 7 ? 3 : buffered > Backlog ? 2 : 1;
+    // Ready releases one tick on each draw while the queue is long. Above
+    // 30 FPS this drains short bursts without waiting for a second logic task.
+    internal static int Budget(int buffered, bool slow = false) =>
+        buffered >= 20 ? 6 : buffered >= Recovery ? 3 : slow && buffered > Backlog ? 2 : 1;
+
+    internal int FrameBudget(int buffered, double nowMs)
+    {
+        // At sustained ~30 FPS or below, one tick per draw can't catch up.
+        // Limit each sample so an isolated hitch on a fast display doesn't
+        // immediately ask for more work on the next frame.
+        if (previousFrame >= 0)
+        {
+            double interval = Math.Min(nowMs - previousFrame, Period * 1.5);
+            averageFrameMs += (interval - averageFrameMs) * 0.25;
+        }
+        previousFrame = nowMs;
+        return Budget(buffered, averageFrameMs >= Period - Tolerance);
+    }
 
     // Called before joining an in-flight tick. Count only packets still queued.
     // Ready must be able to release the next tick even if the join is immediate.
@@ -28,7 +44,7 @@ internal sealed class SeatPacing
         if (elapsedMs >= JoinBudgetMs) return false;
         // A single expensive sample is a poor predictor after a stall. Give
         // a growing queue one join before using the last tick as an estimate.
-        if (alreadyStarted == 1 && buffered >= 7) return true;
+        if (alreadyStarted == 1 && buffered >= Recovery) return true;
         return elapsedMs + lastTickMs <= JoinBudgetMs;
     }
 

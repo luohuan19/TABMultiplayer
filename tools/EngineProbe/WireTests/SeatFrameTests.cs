@@ -1,10 +1,58 @@
 using System;
+using System.Diagnostics;
 using TABMP.MP;
 
 internal static class SeatFrameTests
 {
+    static void LongRenderGap()
+    {
+        var spans = new SeatFrameStats.Spans();
+        long ms = Stopwatch.Frequency / 1000;
+        spans.Mark(SeatFrameStats.Phase.BeforeDraw, 0);
+        spans.Mark(SeatFrameStats.Phase.None, 2 * ms);
+        spans.Mark(SeatFrameStats.Phase.Finish, 5 * ms);
+        spans.Mark(SeatFrameStats.Phase.Input, 7 * ms);
+        spans.Mark(SeatFrameStats.Phase.Finish, 8 * ms);
+        spans.Mark(SeatFrameStats.Phase.Between, 9 * ms);
+        spans.Mark(SeatFrameStats.Phase.None, 1509 * ms);
+        spans.Mark(SeatFrameStats.Phase.Start, 1512 * ms);
+        spans.Mark(SeatFrameStats.Phase.Input, 1513 * ms);
+        spans.Mark(SeatFrameStats.Phase.Start, 1515 * ms);
+        spans.Mark(SeatFrameStats.Phase.None, 1517 * ms);
+        double scale = 1000.0 * ms / Stopwatch.Frequency;
+        if (spans.Windows != 1 || spans.Inputs != 2 ||
+            Math.Abs(spans.Between - 1500 * scale) > .001 ||
+            Math.Abs(spans.Finish - 3 * scale) > .001 ||
+            Math.Abs(spans.Input - 3 * scale) > .001 ||
+            Math.Abs(spans.Start - 3 * scale) > .001)
+            throw new Exception("Input, limiter or platform time counted in the wrong interval");
+
+        var stats = new SeatFrameStats();
+        stats.Begin(5000, 1297, 2);
+        stats.Took(0);
+        stats.EndDriver(5004);
+        stats.EndOverlay(5004);
+        SeatFrameStats.ObserveFocus(false);
+        SeatFrameStats.ObserveFocus(true);
+        stats.Begin(6517, 1298, 46);
+        stats.Missed();
+        stats.Missed();
+        stats.EndDriver(6518);
+        stats.EndOverlay(6518);
+        SeatFrameStats.ObserveFocus(true);
+        stats.Begin(6530, 1298, 1);
+        if (!stats.Summary().Contains("focus=off emptyDue=False") ||
+            !stats.Summary().Contains("emptyDueFrames=1 unfocusedOver50=1") ||
+            !stats.ViewAverages().Contains("emptyDueFrames=1"))
+            throw new Exception("Attributed a later packet miss to an earlier display stall");
+        stats.ResetWindow();
+        if (!stats.ViewAverages().Contains("emptyDueFrames=0")) throw new Exception("Stale empty polls");
+        stats.Stop();
+    }
+
     internal static void Run()
     {
+        LongRenderGap();
         var stats = new SeatFrameStats();
         // Loading and the tick-zero barrier must not appear as bad frames.
         stats.Begin(9000, 1, 1);
