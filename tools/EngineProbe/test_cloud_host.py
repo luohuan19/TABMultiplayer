@@ -80,7 +80,7 @@ class CloudHostTest(TestCase):
         self.cloud.mkdir(parents=True)
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tools) + ':' + os.environ['PATH'])
         shutil.copyfile(HERE / 'cloud_archive.py', self.tools / 'cloud_archive.py')
-        (self.tools / 'try-room-v394.sh').write_text('''
+        (self.tools / 'try-room-v395.sh').write_text('''
             if [[ -f cloud/$TABMP_CLOUD_ID/password ]]; then
                 stat -c "%a %s" "cloud/$TABMP_CLOUD_ID/password" > password-info
                 [[ $TABMP_CLOUD_PRIVATE == 1 && $# == 3 && ! -e cloud/$TABMP_CLOUD_ID/input/password ]] || exit 2
@@ -250,7 +250,7 @@ class CloudHostTest(TestCase):
             self.call('start', '2', bad, success=False)
         # A stand-in room must stay alive and retain its launch lock while
         # the original SSH session and all its foreground processes exit.
-        (self.tools / 'try-room-v394.sh').write_text('''
+        (self.tools / 'try-room-v395.sh').write_text('''
             [[ $1 == 2 && $2 == 0 && $3 == --public ]] || exit 1
             echo TABMP_READY
             for i in {1..100}; do

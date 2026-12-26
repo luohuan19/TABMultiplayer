@@ -100,6 +100,7 @@ class BenchmarkTest(TestCase):
                 self.assertEqual(kwargs['env']['TABMP_PROBE_VIEW'], str(int(view)))
                 self.assertEqual(kwargs['env']['TABMP_PROBE_LIVE'], '0')
                 self.assertEqual(kwargs['env']['TABMP_PROBE_SPECTATOR'], '0')
+                self.assertEqual(kwargs['env']['TABMP_PROBE_ROOM_TIMING'], '0')
                 mode = ' '.join(f'{k}={v}' for k, v in zip(settings, values))
                 replay = self.result(work, mode, prep + ('\n' + SMOOTH if smooth else ''))
                 if view:
@@ -121,6 +122,33 @@ class BenchmarkTest(TestCase):
                 self.assertNotIn('INTERVAL', out.getvalue())
         self.assertEqual(len(list(self.root.glob('benchmark-*'))), len(cases))
         self.assertEqual((self.journal / 'hashes.bin').read_bytes(), self.hashes)
+
+    def test_room_timing_omits_only_periodic_snapshots(self):
+        command = ['benchmark', str(self.root), str(self.world), str(self.root), '--room-timing']
+        with patch('sys.argv', command), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            main()
+        for failure in ('log', 'snapshot', 'hashes', 'final', None):
+            def engine(args, **kwargs):
+                self.assertEqual(kwargs['env']['TABMP_PROBE_ROOM_TIMING'], '1')
+                replay = self.result(args[3], 'workers=0 baseline=0 paced=1', WARM)
+                if failure != 'log':
+                    with (replay / 'probe-replay.log').open('a') as log:
+                        log.write('\nBENCH ROOM TIMING periodicSnapshots=0\n')
+                (replay / 'snaps.bin').write_bytes(b'x' if failure == 'snapshot' else b'')
+                if failure == 'hashes':
+                    (replay / 'hashes.bin').write_bytes(self.hashes[:-1] + b'x')
+                if failure == 'final':
+                    (replay / 'probe-replayed.bin').write_bytes(b'different')
+
+            with self.subTest(failure=failure), patch('sys.argv', command + ['--paced']), \
+                    patch('benchmark.subprocess.run', engine), redirect_stdout(StringIO()) as out, \
+                    redirect_stderr(StringIO()):
+                if failure:
+                    with self.assertRaises(SystemExit):
+                        main()
+                else:
+                    main()
+            self.assertEqual('MATCH ticks=2' in out.getvalue(), failure is None)
 
     def test_spectator_uses_only_verified_paced_world(self):
         from test_spectator import sample, line

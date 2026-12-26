@@ -31,11 +31,13 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 
 这份副本面向无显示测试。常规 Windows 玩家仍需使用完整安装。工具不会检查每张地图是否能成功加载，遇到资源缺失时保留原 ZIP 和报错，按具体路径补齐测试副本。不要把游戏文件、存档或个人日志提交到仓库。
 
-## v3.9.4 中文启动器开房
+## v3.9.5 中文启动器开房
 
 这是供熟人组队测试的共享基地版本。使用同一份整合包，在新文件夹解压后打开根目录的 `They Are Billions Unofficial Multiplayer Mod.exe`。原有直连和中继仍使用原联机大厅。保留完整的 `CloudRoom` 子目录。
 
-**从 v3.9.3 或更早版本升级时，房主和队友都要换成新包再开房。** 已保存的共享基地可以继续选用。保留旧包和旧开房脚本便于回退。新建五六人房时建议先试标准地图面积，双倍面积会增加服务器和每位玩家的模拟负担。读取旧存档会保留原地图面积。
+**从 v3.9.4 或更早版本升级时，房主和队友都要换成新包再开房。** 已保存的共享基地可以继续选用。保留旧包和旧开房脚本便于回退。新建五六人房时建议先试标准地图面积，双倍面积会增加服务器和每位玩家的模拟负担。读取旧存档会保留原地图面积。
+
+**四核专用服务器建议**　房主将工作线程设为自动，服务端脚本将 `TABMP_CLOUD_CPUS` 设为 4，此时使用 4 个工作线程。一般先用默认客户端模式。v3.9.5 在服务器和默认客户端上复用已确认的场景类型，省去已排好序的区块排序，并预编译动画进度读取。仍然逐帧计算单位动作、碰撞和状态校验。兼容模式保留原计算路径。
 
 1. 房主在联机大厅选择「我要开房」，设置人数、可选密码、输入延迟和「开局设置」。新地图请关闭独立基地。返回大厅，点击「云端房间」再选「房主开房与存档」。只有房主需要已验证、能免交互登录的服务器 SSH 别名。打开房主窗口后若要修改开局参数，请关掉尚未开房的云端窗口，改好后重新打开。
 2. 选择按启动器设置新建生存地图，或从原版存档、云端存档、其他目录选 `.zxsav`。需保留同目录的同名 `.zxcheck`。独立基地的归属数据另存于 `.tabmp`，此版不导入。检测到多个指挥中心时，服务器拒绝开房。只使用受信任的游戏存档。每名队友都会收到一份开局副本。
@@ -97,7 +99,7 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 
 `try-room.sh` 依赖本项目的预置 Wine 镜像、`tools/runtime-10/image.id`、`runtime/gog-lq`、`logs` 目录及 Docker 权限。该脚本针对已有的单房间验证机，无法自行安装游戏或配置全新主机。服务器还需要 Python 3.9+ 和 OpenSSL。节点上的安装和初始化使用开房账户。
 
-1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v394.sh`、`try-room-v394.sh`、`cloud_archive.py`、`init-room-identity.sh`。
+1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v395.sh`、`try-room-v395.sh`、`cloud_archive.py`、`init-room-identity.sh`。
 2. 原有 v3.9 的房间号配置和证书可以继续使用。首次启用房间号邀请时，在节点上执行下列命令一次。把 `PUBLIC_IPV4` 换成玩家可达的公网 IPv4。只用 ZIP 邀请可以跳过这一步。
 
    ```bash
@@ -117,12 +119,12 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
    ./build.sh --with-cloud-room
    ```
 
-4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。配置只进入客户端的 `CloudRoom/RoomServer.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v394.zip`。若已有匹配的 v3.9.4 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
-5. 在服务器私有的 `try-room-v394.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
+4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。配置只进入客户端的 `CloudRoom/RoomServer.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v395.zip`。若已有匹配的 v3.9.5 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
+5. 在服务器私有的 `try-room-v395.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
 
 保留 v3.9 的脚本、房间包和独立客户端目录，便于回退。每台验证机一次只开一间房，切换版本需先结束当前房间，所有人使用配套的客户端。服务器的 `~/tabmp-check/cloud/<存档ID>/saves/` 保留每个已归档版本，目前没有自动清理。托管房间检测到容器可用磁盘不足 1.5 GiB 时会请求保存并结束。请定期检查空间，提前备份。
 
-新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。已有主题锁定或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v394.sh` 仍使用旧测试开局，不启用云存档。
+新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。已有主题锁定或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v395.sh` 仍使用旧测试开局，不启用云存档。
 
 ## 从 Windows 加入临时权威房间
 
@@ -182,7 +184,7 @@ NetBird 模式用 `--netbird` 指定游戏节点的地址，再用 `--seat` 选�
 
 **四核专用云主机**可以在服务器私有的开房脚本中将 `TABMP_CLOUD_CPUS` 的默认值从 `3.5` 改成 `4`。此时房主选择自动档，云端会用 4 个工作线程，客户端继续沿用本机自动配置。配额为 3.5 时自动档使用 3 个云端工作线程。旧存档的模拟顺序保持原样。关房后可在 `logs/room-*/cpu-stats.log` 查看实际配置和容器的 CPU 限流计数。
 
-**希望镜头和单位移动都顺畅时**，先用默认模式，不勾选「性能优先」和「兼容模式」。v3.9.4 在模拟持续变慢时，按最近六次更新的实际间隔调整两次更新之间的移动显示，忽略一次最长和最短间隔。出现长停顿或连续追帧时重新估计。客户端不会为此等待新数据，游戏速度、指令执行时刻和存档均保持不变。持续拖动时，判断鼠标是否还在连续移动会扣除中间一次绘制占用的时间，最多扣除 100 毫秒。
+**希望镜头和单位移动都顺畅时**，先用默认模式，不勾选「性能优先」和「兼容模式」。v3.9.5 在模拟持续变慢时，按最近六次更新的实际间隔调整两次更新之间的移动显示，忽略一次最长和最短间隔。出现长停顿或连续追帧时重新估计。客户端不会为此等待新数据，游戏速度、指令执行时刻和存档均保持不变。持续拖动时，判断鼠标是否还在连续移动会扣除中间一次绘制占用的时间，最多扣除 100 毫秒。
 
 在 `SEAT DISPLAY` 中查看 `posePeriodMs` 可了解本机估计的显示周期，只有开启插值时才会使用它。每约两秒统计一次画面间隔。`p95FrameMs` 和 `p99FrameMs` 对应该段较慢的那部分画面。相同视角下这些数值越小，慢帧通常越短。样本少时请连续观察多段。
 
@@ -353,6 +355,14 @@ python3 -B benchmark.py "$game" "$source_dir" "$results" --workers 2 --baseline
 python3 -B benchmark.py "$game" "$source_dir" "$results" --workers 2
 python3 -B benchmark.py "$game" "$source_dir" "$results" --workers 2 --paced
 ```
+
+要复测日常四核专用房间的节拍，可使用下面的命令。
+
+```bash
+python3 -B benchmark.py "$game" "$source_dir" "$results" --workers 4 --paced --smooth --room-timing
+```
+
+`--room-timing` 要求同时开启 `--paced`。与正常开房一样，此时跳过每 30 帧一次的诊断快照压缩。验证器要求日志包含 `BENCH ROOM TIMING periodicSnapshots=0`，且 `snaps.bin` 为空。它仍会记录每帧校验和最终快照，便于对比版本。普通基准不加此参数时仍会写周期快照。比较两版时要保持此选项一致。
 
 每次在新的私有目录中复用服务器逐帧执行逻辑。按记录逐帧提交指令，处理延迟任务和校验，再编码已完成的帧。没有网络、客户端和人工等待。输入不包含终点快照。验证器要求每条 HUD 指令派发顺序、每帧总校验、每帧 64 组实体校验和最终观测快照都与参考一致，才会打印 `MATCH` 和统计结果。
 

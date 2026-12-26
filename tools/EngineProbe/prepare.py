@@ -9,6 +9,9 @@ import prepare_shared
 import prepare_snapshot
 import prepare_interpolation
 import prepare_workers
+import prepare_localperf
+import prepare_tileperf
+import prepare_animationperf
 
 
 def prepare(root):
@@ -191,7 +194,8 @@ def prepare(root):
     # They never consume the replay's extra deflated history, which otherwise
     # runs synchronously on the game thread every second.
     patch_once(session, 'bool flag = tick % 30 == 0;',
-               'bool flag = tick % 30 == 0 && !ReplayClock.Seat && !(ReplayClock.Streaming && PlayerRoom);')
+               'bool flag = tick % 30 == 0 && !ReplayClock.Seat && !(ReplayClock.Streaming && PlayerRoom)'
+               ' && !AuthorityBenchmark.RoomTiming;')
     # The final type table is still written on exit. Don't rewrite it on
     # the desktop's main thread every 10 seconds during the live session.
     patch_once(session, 'if (tick % 300 == 0L)\n\t\t{\n\t\t\tWriteTypes();',
@@ -337,6 +341,9 @@ def prepare(root):
     # overlap a tick. Headless and legacy modes still execute inline.
     inline = 'if (ReplayClock.Streaming && !ReplayClock.SmoothSeat) { RunTick(g, i); return true; }'
     driver.write_text(text.replace(task, inline + '\n\t\t' + task), encoding='utf-8')
+    prepare_localperf.apply(lab)
+    prepare_tileperf.apply(lab)
+    prepare_animationperf.apply(lab)
 
     # The generic object reader only creates value types. The engine's AI
     # snapshot is a class. Supply that specific destination during restore,

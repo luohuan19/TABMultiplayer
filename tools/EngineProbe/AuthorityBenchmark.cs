@@ -17,6 +17,7 @@ internal static class AuthorityBenchmark
     internal static bool ExportView { get; private set; }
     internal static int LiveSeats { get; private set; }
     internal static bool Spectator { get; private set; }
+    internal static bool RoomTiming { get; private set; }
     internal static bool Cold { get; private set; }
     internal static bool Smooth { get; private set; }
     internal static int Workers { get; private set; }
@@ -39,6 +40,8 @@ internal static class AuthorityBenchmark
         ExportView = benchmark && Option("VIEW", 1) == 1;
         LiveSeats = benchmark ? Option("LIVE", 6) : 0;
         Spectator = benchmark && Option("SPECTATOR", 1) == 1;
+        RoomTiming = benchmark && !ReplayClock.Extending && Option("ROOM_TIMING", 1) == 1;
+        if (RoomTiming && !Paced) throw new InvalidDataException("Room timing requires pacing");
         if (Spectator && (!Paced || Cold || Baseline || ExportView || LiveSeats > 0))
             throw new InvalidDataException("Spectator requires a dedicated paced optimized benchmark");
         if (LiveSeats > 0 && (!Paced || Cold || Baseline || ExportView))
@@ -92,6 +95,7 @@ public sealed partial class Session
         var publishUs = live == null && spectator == null ? null : new long[limit];
         OrderTrace.Start();
         Log.Info($"BENCH START workers={workers} baseline={baseline} paced={paced}");
+        if (AuthorityBenchmark.RoomTiming) Log.Info("BENCH ROOM TIMING periodicSnapshots=0");
         double due = 0;
         var pacing = AuthorityBenchmark.Smooth ? new AuthorityPacing() : null;
         var clock = Stopwatch.StartNew();
@@ -136,7 +140,8 @@ public sealed partial class Session
         NullPlatform.Report();
         ProbeRecording.Replayed(this);
         // Avoid per-tick disk I/O for the benchmark itself. The normal run
-        // writer still records every checksum, bucket and periodic snapshot.
+        // writer keeps every checksum and bucket, plus periodic snapshots
+        // unless room timing has explicitly disabled that diagnostic.
         using (var file = new StreamWriter(Path.Combine(_runDir, "benchmark.csv")))
         {
             file.WriteLine("tick,work_us,elapsed_us");

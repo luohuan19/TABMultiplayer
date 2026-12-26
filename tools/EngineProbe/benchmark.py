@@ -284,7 +284,7 @@ def summary(rows, start=0):
 
 
 def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smooth=False, view_stream=False,
-           live_seats=(), ack_ms=0, spectator=False):
+           live_seats=(), ack_ms=0, spectator=False, room_timing=False):
     if smooth and (not paced or baseline):
         raise ValueError('--smooth requires --paced and cannot be used with --baseline')
     if view_stream and (baseline or cold):
@@ -296,6 +296,11 @@ def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smo
     mode = f'BENCH START workers={workers} baseline={int(baseline)} paced={int(paced)}'
     if re.findall(r'BENCH START[^\r\n]*', log) != [mode]:
         raise ValueError('Missing or incorrect benchmark settings')
+    timing = 'BENCH ROOM TIMING periodicSnapshots=0'
+    if re.findall(r'BENCH ROOM TIMING[^\r\n]*', log) != ([timing] if room_timing else []):
+        raise ValueError('Incorrect room timing mode')
+    if room_timing and (not paced or (replay / 'snaps.bin').stat().st_size != 0):
+        raise ValueError('Unexpected periodic snapshots in room timing mode')
     check_loaded(log)
     prep = check_preparation(log, not (baseline or cold))
     pacing = check_smoothing(log, ticks, smooth)
@@ -337,6 +342,8 @@ def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smo
         from spectator import verify_capture
         live.append(verify_capture(work, ticks))
     print(mode)
+    if room_timing:
+        print(timing)
     print(ends[0])
     print(prep)
     if pacing:
@@ -374,7 +381,11 @@ def main():
     parser.add_argument('--view-ack-ms', type=int, metavar='MS',
                         help='Delay acknowledgements by 0..160 ms on an all-clean live test')
     parser.add_argument('--spectator', action='store_true', help='Project shared colony data for the tactical viewer')
+    parser.add_argument('--room-timing', action='store_true',
+                        help='Match live rooms by omitting periodic diagnostic snapshots, keep all frame checks')
     args = parser.parse_args()
+    if args.room_timing and not args.paced:
+        parser.error('--room-timing requires --paced')
     if args.smooth and (not args.paced or args.baseline):
         parser.error('--smooth requires --paced and cannot be used with --baseline')
     if args.view_stream and (args.baseline or args.cold):
@@ -411,13 +422,14 @@ def main():
                    TABMP_PROBE_VIEW=str(int(args.view_stream)),
                    TABMP_PROBE_LIVE=str(len(seats)),
                    TABMP_PROBE_SPECTATOR=str(int(args.spectator)),
+                   TABMP_PROBE_ROOM_TIMING=str(int(args.room_timing)),
                    TABMP_PROBE_BASELINE=str(int(args.baseline)), TABMP_PROBE_PACED=str(int(args.paced)))
         runner = Path(__file__).with_name('run-headless.sh')
         with (work / 'console.log').open('xb') as log, live_readers(work, args.live_view, seats, ticks, ack_ms):
             subprocess.run(['bash', runner, args.game, work, str(ticks), '--benchmark'],
                            env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
         verify(work, ticks, events, final, args.workers, args.baseline, args.paced, args.cold, args.smooth,
-               args.view_stream, seats, ack_ms, args.spectator)
+               args.view_stream, seats, ack_ms, args.spectator, args.room_timing)
     except (OSError, ValueError, csv.Error, subprocess.SubprocessError) as exc:
         parser.exit(1, f'Benchmark failed: {exc}\n')
 

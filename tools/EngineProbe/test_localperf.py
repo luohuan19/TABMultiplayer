@@ -1,0 +1,172 @@
+"""Exercise the generated parallel classifier and checksum without game resources."""
+
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from unittest import TestCase, skipUnless
+
+import prepare_localperf
+
+
+class SceneryHooks(TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.lab = Path(temp.name)
+        root = Path(__file__).resolve().parents[2] / 'mod/TABMP.LS2'
+        names = ('TABMP.Game/Engine.cs', 'TABMP.Sim/Driver.cs', 'TABMP.Sim/Profiler.cs', 'TABMP.Sim/Checksum.cs')
+        self.engine, self.driver, self.profiler, self.checksum = paths = [self.lab / name for name in names]
+        for name, path in zip(names, paths):
+            path.parent.mkdir(exist_ok=True)
+            shutil.copyfile(root / name, path)
+
+    def test_unmodified_fallback_and_dynamic_event_check(self):
+        before = self.driver.read_text()
+        prepare_localperf.apply(self.lab)
+        driver = self.driver.read_text()
+        engine = self.engine.read_text()
+        self.assertIn('bool CacheScenery => ReplayClock.Optimize || ReplayClock.SmoothSeat;', driver)
+        self.assertIn('Type[] PlainTypes => CacheScenery ? _plainTypes : null;', driver)
+        self.assertIn('i < cached && dXEntity != null && ReferenceEquals(plain[i], dXEntity.GetType())',
+                      self.checksum.read_text())
+        self.assertLess(driver.index('!Engine.FreeingToPool(dXEntity)'), driver.index('ReferenceEquals(known[j]'))
+        self.assertEqual(driver.count('Hud.ZXEntityType.IsInstanceOfType(dXEntity)'), 2)
+        self.assertEqual(before.split('_classifyList = ents;')[1], driver.split('_classifyList = ents;')[1])
+        self.assertIn('Info(e.GetType()).Plain && UpdateKnownPlain(e)', engine)
+        self.assertIn('if (_eventOnUpdateEnt(e) != null)', engine)
+        self.assertIn('parallel scenery cached=', self.profiler.read_text())
+
+    def test_failed_patch_does_not_change_other_files(self):
+        before = (self.engine.read_bytes(), self.driver.read_bytes())
+        self.profiler.write_text('')
+        with self.assertRaises(ValueError):
+            prepare_localperf.apply(self.lab)
+        self.assertEqual(before, (self.engine.read_bytes(), self.driver.read_bytes()))
+
+    @skipUnless(shutil.which('dotnet'), 'Requires .NET SDK')
+    def test_slot_reuse_and_order(self):
+        prepare_localperf.apply(self.lab)
+        engine = self.engine.read_text()
+        driver = self.driver.read_text()
+        plain = engine[engine.index('public static bool TryPlainUpdate'):engine.index('/// <summary>One entity')]
+        classifier = driver[driver.index('private const int Chunk'):driver.index('public static double WallMs')]
+        merge = driver[driver.index('private static void LocalPassParallel'):driver.index('/// <summary>The tick whose physics')]
+        checksum = self.checksum.read_text()
+        row = checksum[checksum.index('public struct Row'):checksum.index('/// <summary>One tick')]
+        fill = checksum[checksum.index('private const int FillChunk'):checksum.index('/// <summary>A float')]
+        project = self.lab / 'test'
+        project.mkdir()
+        (project / 'Test.csproj').write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
+            '<OutputType>Exe</OutputType><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
+        (project / 'Test.cs').write_text(HARNESS.replace('// PLAIN', plain).replace('// PASS', classifier + merge)
+                                        .replace('// CHECKSUM', row + fill))
+        subprocess.run(['dotnet', 'run', '--configuration', 'Release'], cwd=project, check=True, timeout=90)
+
+
+HARNESS = r'''
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+class DXEntity {
+    public bool Disposed, Freeing;
+    public ulong ID;
+    public PointF Position;
+    public int LastH, Height;
+    public Action Handlers;
+}
+class Army : DXEntity {}
+class Effect : DXEntity {}
+static class Hud { public static readonly Type ZXEntityType = typeof(Army); }
+static class SimContext { public static bool IsPrivate(ulong id) => id == 99; }
+static class ReplayClock { public static bool Optimize, SmoothSeat, Benchmark = true; }
+static class TilePhase {
+    public static void ParallelFor(int count, Action<int> job, int threads) => Parallel.For(0, count, job);
+}
+static class Engine {
+    class TInfo { public bool Plain; }
+    static TInfo Info(Type t) => new TInfo { Plain = t == typeof(DXEntity) };
+    static Action _eventOnUpdateEnt(DXEntity e) => e.Handlers;
+    static int _h(DXEntity e) => e.Height;
+    public static bool FreeingToPool(DXEntity e) => e.Freeing;
+    // PLAIN
+}
+static class Checksum {
+    // CHECKSUM
+    static int checks;
+    static int TypeHash(Type t) => t.GetHashCode();
+    static uint Bits(float x) => BitConverter.SingleToUInt32Bits(x);
+    static bool IsLocal(DXEntity e) {
+        Interlocked.Increment(ref checks);
+        return SimContext.IsPrivate(e.ID);
+    }
+    public static Row[] Fill(List<DXEntity> world, int expectedChecks) {
+        checks = 0;
+        _fillList = world;
+        int chunks = (world.Count + FillChunk - 1) / FillChunk;
+        _chunkN = new int[chunks];
+        _chunkRows = new Row[chunks][];
+        Parallel.For(0, chunks, _fillChunk);
+        if (checks != expectedChecks) throw new Exception("Unexpected checksum filter count");
+        return _chunkRows.SelectMany((rows, i) => rows.Take(_chunkN[i])).ToArray();
+    }
+}
+class Driver {
+    const int ThreadsWanted = 4;
+    static List<DXEntity> _shared = new(), local = new();
+    static void Update(DXEntity e) { local.Add(e); e.Handlers?.Invoke(); }
+    // PASS
+    static void Check(bool condition) { if (!condition) throw new Exception("Wrong scenery update"); }
+    static void Run(List<DXEntity> world) {
+        local.Clear(); _shared.Clear(); LocalPassParallel(world, world.Count);
+    }
+    static void Main() {
+        var list = Enumerable.Range(0, 4130).Select(i => new DXEntity { Height = i }).ToList();
+        Run(list);
+        Check(_plainTypes == null && list[4100].LastH == 4100);
+        ReplayClock.Optimize = true;
+        Run(list);
+        Check(PlainMisses == list.Count && PlainHits == 0);
+        // The checksum observes a different list after the scenery pass. Test
+        // stale slots, a cross-chunk swap, and growth beyond the cache itself.
+        var changed = list.ToList();
+        changed[0] = new Army { ID = 8, Position = new PointF(1.5f, -7f) };
+        (changed[0], changed[4100]) = (changed[4100], changed[0]);
+        changed[1] = new Army { ID = 7 };
+        changed[2] = new Army { ID = 99 };
+        changed[3] = new Army { ID = 9, Disposed = true };
+        changed[4] = new Effect();
+        changed[5] = null;
+        while (changed.Count < PlainTypes.Length) changed.Add(null);
+        changed.Add(new Army { ID = 10 });
+        var rows = Checksum.Fill(changed, 5);
+        Check(rows.Select(r => r.Id).SequenceEqual(new ulong[] { 7, 8, 10 }));
+        ReplayClock.Optimize = false;
+        Check(rows.SequenceEqual(Checksum.Fill(changed, changed.Count(e => e != null && !e.Disposed))));
+        ReplayClock.SmoothSeat = true;
+        Check(rows.SequenceEqual(Checksum.Fill(changed, 5)));
+        int calls = 0;
+        list[0].Handlers = () => calls++;
+        list[1].Disposed = true; list[2].Freeing = true;
+        list[1].Height = list[2].Height = 1234;
+        list[10] = new Army(); list[11] = new Army { ID = 99 };
+        list[2050] = new Effect(); list[2090] = null;
+        list[4020] = new Army(); list[4100] = new DXEntity { Height = 42 };
+        Run(list);
+        Check(calls == 1 && local.SequenceEqual(new[] {list[0], list[11], list[2050]}));
+        Check(_shared.SequenceEqual(new[] {list[10], list[4020]}));
+        Check(list[4100].LastH == 42 && list[1].LastH == 1 && list[2].LastH == 2);
+        Check(PlainHits == list.Count - 8 && DeferredLocals == 3);
+        list[0].Handlers = null; list[0].Height = 456; list[11].ID = 9;
+        Run(list);
+        Check(calls == 1 && list[0].LastH == 456 && _shared.Count == 3 && local.Count == 1);
+        ReplayClock.SmoothSeat = false;
+        long before = PlainHits; Run(list);
+        Check(PlainHits == before && _shared.Count == 3 && local.Count == 1);
+    }
+}
+'''
