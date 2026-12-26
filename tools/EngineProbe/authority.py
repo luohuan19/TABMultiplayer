@@ -45,7 +45,13 @@ def clone(prefix, program, scratch, slot):
     return dict(os.environ, WINEPREFIX=str(copy), TABMP_PROBE_SLOT=str(slot), TABMP_PROBE_BIN=str(binary))
 
 
-def run(game, source, room, ticks, players, pin_cores):
+def seat_settings(slot, server_workers):
+    # Keep both clients on the original code path as independent controls.
+    return dict(TABMP_PROBE_WORKERS=str(server_workers if slot == 0 else 0),
+                TABMP_PROBE_BASELINE='0' if slot == 0 else '1')
+
+
+def run(game, source, room, ticks, players, pin_cores, server_workers=0):
     prefix = Path(os.environ['WINEPREFIX']).resolve(strict=True)
     program = Path(os.environ.get('TABMP_PROBE_BIN', HERE)).resolve(strict=True)
     if room.is_relative_to(prefix) or not (prefix / 'system.reg').is_file():
@@ -62,6 +68,7 @@ def run(game, source, room, ticks, players, pin_cores):
         try:
             for slot, (seat, env) in enumerate(zip(seats, envs)):
                 env['TABMP_PROBE_PLAYERS'] = str(players)
+                env.update(seat_settings(slot, server_workers))
                 with (seat / 'console.log').open('wb') as log:
                     args = ['bash', HERE / 'run-headless.sh', game, seat, str(ticks), '--authority']
                     if cores:
@@ -173,7 +180,13 @@ def verify_orders(logs, events, ticks):
             raise ValueError(f'Incomplete responses for slot {slot}')
 
 
-def verify(room, ticks, players):
+def verify_engine(log, slot, server_workers):
+    expected = f'AUTH ENGINE slot={slot} optimized={slot == 0} workers={server_workers if slot == 0 else 0}'
+    if re.findall(r'AUTH ENGINE [^\r\n]*', log) != [expected]:
+        raise ValueError(f'Unexpected engine configuration for slot {slot}')
+
+
+def verify(room, ticks, players, server_workers=0):
     runs = []
     logs = []
     for slot in range(players+1):
@@ -182,6 +195,7 @@ def verify(room, ticks, players):
         runs.append(run)
         log = (run / 'probe-replay.log').read_text(encoding='utf-8-sig', errors='replace')
         logs.append(log)
+        verify_engine(log, slot, server_workers)
         elapsed, _ = check_clock(log, ticks, slot=slot)
         if (run / 'hashes.bin').stat().st_size != ROW.size * ticks:
             raise ValueError('Wrong number of checksums')
@@ -228,6 +242,8 @@ def main():
     parser.add_argument('--ticks', type=int, default=600)
     parser.add_argument('--players', type=int, choices=range(2, 7), default=2)
     parser.add_argument('--pin-cores', action='store_true', help='Pin each engine to a distinct CPU for this run')
+    parser.add_argument('--server-workers', type=int, choices=range(1, 5), default=0,
+                        help='Tile workers on the server only, default automatic')
     parser.add_argument('--replay', action='store_true', help='Verify the server journal in a fresh offline process')
     args = parser.parse_args()
     if not 240 <= args.ticks <= 100000:
@@ -236,8 +252,8 @@ def main():
         args.output.mkdir(exist_ok=True, parents=True)
         room = Path(mkdtemp(prefix='authority-', dir=args.output.resolve()))
         print(f'ROOM  {room}', flush=True)
-        run(args.game.resolve(), args.recording, room, args.ticks, args.players, args.pin_cores)
-        verify(room, args.ticks, args.players)
+        run(args.game.resolve(), args.recording, room, args.ticks, args.players, args.pin_cores, args.server_workers)
+        verify(room, args.ticks, args.players, args.server_workers)
         if args.replay:
             replay(args.game.resolve(), room, args.ticks)
     except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:

@@ -77,6 +77,8 @@ class IsolatedBuild(TestCase):
                         'mod/TABMP.LS2/TABMP.MP/Session.cs', 'tools/EngineProbe/AuthorityProbe.cs',
                         'mod/TABMP.LS2/TABMP.Sim/Driver.cs',
                         'tools/EngineProbe/AuthorityWire.cs',
+                        'tools/EngineProbe/AuthorityBenchmark.cs', 'tools/EngineProbe/EntityChecks.cs',
+                        'mod/TABMP.LS2/TABMP.Sim/Profiler.cs', 'mod/TABMP.LS2/TABMP.Sim/Checksum.cs',
                         'tools/EngineProbe/ProbeRecording.cs',
                         'tools/EngineProbe/Continuation.cs', 'tools/EngineProbe/ReplayClock.cs'):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -92,10 +94,18 @@ class IsolatedBuild(TestCase):
             self.assertTrue((mod / 'AuthorityWire.cs').exists())
             self.assertTrue((mod / 'AuthorityProbe.cs').exists())
             session = Path('TABMP.MP/Session.cs')
-            for hook in ('ReplayClock.Streaming', 'ProbeSubmit'):
+            for hook in ('ReplayClock.Streaming', 'ProbeSubmit', 'if (!ReplayClock.Benchmark) Lock.Preload'):
                 self.assertIn(hook, (mod / session).read_text())
                 self.assertNotIn(hook, (root / 'mod/TABMP.LS2' / session).read_text())
+            self.assertIn('!ReplayClock.Benchmark', (mod / 'TABMP.Sim/Profiler.cs').read_text())
+            self.assertIn('AuthorityBenchmark.NeedsSort', (mod / 'TABMP.Sim/Checksum.cs').read_text())
+            for file in ('TABMP.Sim/Driver.cs', 'TABMP.Sim/Checksum.cs'):
+                self.assertEqual((mod / file).read_text().count('ReplayClock.IsUnit(dXEntity)'), 2)
+                self.assertNotIn('ReplayClock.IsUnit', (root / 'mod/TABMP.LS2' / file).read_text())
             driver = Path('TABMP.Sim/Driver.cs')
+            self.assertIn('!near && !_tileRev && _orderSeed == 0 && ReplayClock.Optimize',
+                          (mod / driver).read_text())
+            self.assertNotIn('EntityChecks.ScheduleTiles', (root / 'mod/TABMP.LS2' / driver).read_text())
             self.assertIn('if (ReplayClock.Streaming) { RunTick(g, i); return true; }', (mod / driver).read_text())
             self.assertNotIn('ReplayClock.Streaming', (root / 'mod/TABMP.LS2' / driver).read_text())
             deep = Path('TABMP.Sim/DeepState.cs')

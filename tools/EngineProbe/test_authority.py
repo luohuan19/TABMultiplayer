@@ -4,10 +4,24 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from authority import START, prepare_seat, progress, verify_orders, verify_start
+from authority import START, prepare_seat, progress, seat_settings, verify_engine, verify_orders, verify_start
 
 
 class AuthorityTest(TestCase):
+    def test_require_correct_engine_for_each_slot(self):
+        server = '[INF] AUTH ENGINE slot=0 optimized=True workers=3\n'
+        client = '[INF] AUTH ENGINE slot=1 optimized=False workers=0\n'
+        verify_engine(server, 0, 3)
+        verify_engine(client, 1, 3)
+        for log in ('', client, server + server, server.replace('True', 'False'), server.replace('=3', '=2')):
+            with self.assertRaises(ValueError):
+                verify_engine(log, 0, 3)
+
+    def test_only_server_uses_tuned_path_and_worker_override(self):
+        self.assertEqual(seat_settings(0, 3), {'TABMP_PROBE_WORKERS': '3', 'TABMP_PROBE_BASELINE': '0'})
+        for slot in range(1, 7):
+            self.assertEqual(seat_settings(slot, 3), {'TABMP_PROBE_WORKERS': '0', 'TABMP_PROBE_BASELINE': '1'})
+
     def test_first_tick_requires_every_seat_and_the_recorded_hash_before_orders(self):
         start = '[INF] AUTH START verified=2 tick=0 hash=000000000000002A\r\n'
         verify_start(start, [(1, 1, 2, 1)], 2, 42)

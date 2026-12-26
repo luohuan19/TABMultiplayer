@@ -46,6 +46,7 @@ python3 -B authority.py /home/probe/game /home/probe/recordings/initial /home/pr
 - 默认启动一个服务器和两个无头客户端。服务器仅绑定容器回环地址的临时 TCP 端口，启动时按每个席位的一次性标识、模拟种子、开局摘要和测试长度配对。所有进程运行在同一受信任的测试账户下。此协议没有公网身份验证或加密，不要把监听地址改到外部网络。
 - 实验协议第 2 版先核对五份开局文件、实体数量、编号、类型、坐标和下一个编号。各进程先运行无指令的第 0 帧，按原有校验规则比较实体和全局值，包含木材产量等读档后可能变化的数值。任一客户端未确认这一帧，服务器就不会开始第 1 帧。成功时服务器记录 `AUTH START`。对比各自 `replay-*/probe-loaded.bin` 和 `probe-start.bin` 可以区分刚读档和执行第 0 帧后的差异。
 - `--pin-cores` 用 Linux 的 `taskset` 将每个进程固定到不同的可用逻辑 CPU。省略时由系统调度。`--players` 范围为 2～6，每多一个客户端会增加一个完整游戏进程，需自行核算内存、CPU 和磁盘。四核验证机仅测两个客户端。
+- 服务器启用实体检查优化，所有客户端保留原算法。可以用 `--server-workers 3` 单独指定服务器的分块工作线程数，允许 1～4。只在采用分块更新的地图生效。做线程数对照时不要加 `--pin-cores`，避免把多个工作线程绑到同一核。脚本会逐一检查各席位的 `AUTH ENGINE` 记录。请使用同一版脚本和诊断 DLL。
 - 服务器目标为每秒 30 个逻辑帧。客户端运行时产生操作，各重复发送一次首条请求。末位客户端确认第 `ticks // 3` 帧后停止消费 500 毫秒。第一位客户端在自己的第 `ticks // 3 + 3` 帧后尝试移动。没有可用单位、未在停顿期间派发指令、另一人也停住、慢客户端仅在收尾追上，都会使测试失败。
 - `INPUT` 统计同一客户端从提交到该操作在本机执行并通过该帧校验的耗时，包含模拟与积压时间。`CLOCK` 统计服务器发完所有帧的时间，包含第 0 帧的确认等待，排除加载、配对和最后的确认等待。`STALL` 从服务器首次采样到停顿帧的确认开始计时，结束于该客户端确认帧距服务器最新帧首次不超过两帧。时间包含停顿，精度受服务器采样间隔影响。
 - `MATCH` 要求每帧摘要和 64 组校验、所有操作的派发顺序、最终快照及重复计数都通过。加上 `--replay` 会再开一个独立离线进程，从初始存档执行服务器写出的指令，按普通回放路径复核每一帧、派发顺序和最终快照。成功时另有 `REPLAY` 行。
@@ -58,6 +59,33 @@ python3 -B authority.py /home/probe/game /home/probe/recordings/initial /home/pr
 dotnet run --project tools/EngineProbe/WireTests
 python3 -B -m unittest discover -s tools/EngineProbe
 ```
+
+## 单独测量权威服务器的模拟速度
+
+用上面一次完整试验的 `world-0` 目录。它的顶层要有五份开局文件，唯一的 `replay-*` 子目录中要有 `commands.bin`、`hashes.bin` 和 `probe-replayed.bin`。也可将这八份文件放在同一级目录。仅接受本机生成、受信任的权威测试记录，至少包含一条有效的 HUD 操作。不能直接使用缺少命令历史的玩家存档。
+
+在隔离的测试前缀中依次运行。每次只启动一个游戏进程。示例中两个不限速测试使用同样的两个工作线程，第三次单独观察目标节拍。请按实际路径设置变量。
+
+```bash
+export WINEPREFIX=/home/probe/prefix
+game=/home/probe/gog-lq/game
+source_dir=/home/probe/results/authority-示例/world-0
+results=/home/probe/measurements
+python3 -B benchmark.py "$game" "$source_dir" "$results" --workers 2 --baseline
+python3 -B benchmark.py "$game" "$source_dir" "$results" --workers 2
+python3 -B benchmark.py "$game" "$source_dir" "$results" --workers 2 --paced
+```
+
+每次在新的私有目录中复用服务器逐帧执行逻辑。按记录逐帧提交指令，处理延迟任务和校验，再编码已完成的帧。没有网络、客户端和人工等待。输入不包含终点快照。验证器要求每条 HUD 指令派发顺序、每帧总校验、每帧 64 组实体校验和最终观测快照都与参考一致，才会打印 `MATCH` 和统计结果。
+
+在引擎看到 4 个逻辑处理器且未指定线程数时，优化版无头服务器自动为分块模拟选择 3 个工作线程。其他核数、基准组和客户端沿用原策略。实体筛选使用按实际游戏类型编译的类型判断。校验前仅在有效行的编号严格递增时省去排序。重复或倒序的编号仍交给原比较器处理。不会丢掉实体、放宽坐标精度或降低校验频率。
+
+在多线程的普通单位更新阶段，同一颜色内优先把单位多的区块交给工作线程。数量相同按原编号领取。区块的编号分配、区块内的单位更新和延迟写入的提交顺序保持原样。精灵更新和显式倒序、乱序对照沿用原调度。
+
+- `--baseline` 使用原有算法。两种模式都保留完整校验。可用 `--workers 1` 至 `--workers 4` 指定地图分块工作线程数，省略时使用自动配置。这个参数不会将串行地图改成分块地图。`BENCH START` 中的 `workers=0` 表示请求自动配置，`BENCH END` 中的 `tileWorkers=0` 表示实际没有启动分块线程。
+- `--paced` 沿用服务器每秒 30 逻辑帧的时钟。默认不限速。普通的 `--fast` 回放绕过了服务器的分帧提交和封包流程，不能直接作为基准组。
+- `ALL` 包含从第 0 帧起的所有模拟帧，`AFTER30` 单列去掉开头 30 帧的结果。两者均排除启动和载入时间。单位为毫秒的 P50、P95、P99 和最大值按单帧实际工作时间计算。`over_budget` 和 `over_50ms` 分别统计工作时间超过 1/30 秒和 50 毫秒的帧。`work_tps` 按工作时间计算，`actual_tps` 还包含节拍等待和循环开销。
+- `replay-*/benchmark.csv` 逐帧记录帧号、工作微秒和累计微秒。`profile.txt` 分别列出物理、实体更新、寻路、校验等阶段的平均耗时。本模式关闭每十帧一次的逐实体详测，避免切换成串行实体处理。工作线程数量和排序计数见日志中的 `BENCH END`。
 
 ## 在 Linux 上复测无头回放
 
@@ -133,6 +161,7 @@ python3 -B continuation.py /home/probe/game /home/probe/results/roundtrip-示例
 | `clock` | 保留桌面平台初始化，载入后在游戏线程接管原有逻辑驱动 |
 | `headless` | 以空平台执行启动和读档，接管后沿用 Mod 的每秒 30 帧节拍 |
 | `headless-authority` | 限 `authority.py` 启动。通过容器回环连接验证多个独立引擎 |
+| `headless-benchmark` | 通过 `benchmark.py` 单独运行权威引擎，对照同一份服务器指令与逐帧结果 |
 | `headless-warm-projectile` | 离线回放加 `--warm-projectile`，在第 0 帧前初始化投射物模板。如果预热改变了 `NextId`，立即停止 |
 | `headless-record` | `run-headless.sh` 的 `--record` 分支使用固定机器人种子 451、`--record --continue` 和一个仅含存档对的新目录 |
 | `headless-capture`、`headless-resume`、`headless-recover` | 由 `continuation.py` 准备输入并启动，依次取样、验证中途存档、验证从开局重放的结果 |

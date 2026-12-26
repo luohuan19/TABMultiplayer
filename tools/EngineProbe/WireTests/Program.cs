@@ -120,6 +120,7 @@ static class Program
 
     static void Main()
     {
+        EntityTests.Run();
         var cmd = new NetCommand { Player = 1, Kind = 2, IssueTime = 1, Seq = 1, Data = new byte[69] };
         var orders = new List<NetCommand> { cmd };
         var frame = Complete(0, 42, orders);
@@ -174,6 +175,6 @@ static class Program
         });
 
         SixSeats();
-        Console.WriteLine("PASS  authority protocol, malformed input, duplicate and six-seat backlog checks");
+        Console.WriteLine("PASS  entity checks, authority protocol, malformed input, duplicate and six-seat backlog checks");
     }
 }

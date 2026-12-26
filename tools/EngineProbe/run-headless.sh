@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 if [[ ( $# != 3 && $# != 4 ) || ! $3 =~ ^[1-9][0-9]{0,5}$ ]] || (( 10#$3 > 100000 )); then
-    echo "Usage: $0 GAME_DIRECTORY RECORDING_COPY TICKS [--fast|--record|--capture|--resume|--recover|--authority|--warm-projectile] (1..100000)" >&2
+    echo "Usage: $0 GAME_DIRECTORY RECORDING_COPY TICKS [--fast|--record|--capture|--resume|--recover|--authority|--benchmark|--warm-projectile] (1..100000)" >&2
     exit 2
 fi
 
@@ -14,7 +14,7 @@ ticks=$3
 start=0
 case ${4:-} in
     '') export TABMP_ENGINE_PROBE=headless ;;
-    --fast|--record|--capture|--recover|--resume|--authority|--warm-projectile) export TABMP_ENGINE_PROBE="headless-${4:2}" ;;
+    --fast|--record|--capture|--recover|--resume|--authority|--benchmark|--warm-projectile) export TABMP_ENGINE_PROBE="headless-${4:2}" ;;
     *) echo 'Unknown probe mode' >&2; exit 2 ;;
 esac
 if [[ ${4:-} == --resume || ${4:-} == --recover ]]; then
@@ -47,6 +47,9 @@ elif [[ ${4:-} == --authority ]]; then
     timeout_base=480
 else
     inputs+=("$recording"/{header.txt,hashes.bin})
+    if [[ ${4:-} == --benchmark ]]; then
+        inputs+=("$recording"/{start.bin,grid.bin,commands.bin})
+    fi
     args=(--replay)
 fi
 for file in "$bin/$exe" "$bin/TABMP.Multiplayer.dll" "$game/TheyAreBillions.exe" "${inputs[@]}"; do

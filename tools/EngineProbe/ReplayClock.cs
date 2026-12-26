@@ -22,6 +22,9 @@ internal static class ReplayClock
     static bool warmProjectile;
     internal static bool RestoringCheckpoint => resume;
     internal static bool Streaming { get; private set; }
+    internal static bool Benchmark { get; private set; }
+    internal static bool Optimize => Streaming && !AuthorityBenchmark.Baseline;
+    internal static Func<DXEntity, bool> IsUnit { get; private set; }
 
     public static void Install(Config cfg)
     {
@@ -31,7 +34,8 @@ internal static class ReplayClock
         resume = mode == "headless-resume";
         recover = mode == "headless-recover";
         warmProjectile = mode == "headless-warm-projectile";
-        Streaming = mode == "headless-authority";
+        Benchmark = mode == "headless-benchmark";
+        Streaming = mode == "headless-authority" || Benchmark;
         headless = Streaming || warmProjectile || recording || capture || resume || recover ||
                    mode == "headless" || mode == "headless-fast";
         if (!headless && mode != "clock" && mode != "clock-fast") return;
@@ -39,9 +43,10 @@ internal static class ReplayClock
             cfg.LiveInput || cfg.CameraJitter != 0 || !cfg.QuitAtEnd || cfg.ResultDialog)
             throw new InvalidOperationException("The clock probe requires a bounded unattended offline run.");
         if (recording) ProbeRecording.Validate(cfg);
-        if (Streaming && (cfg.MaxTicks < 240 || cfg.ChecksumInterval != 1 || cfg.Bot ||
+        if (Streaming && ((!Benchmark && cfg.MaxTicks < 240) || cfg.ChecksumInterval != 1 || cfg.Bot ||
                           cfg.TwoProcess || !string.IsNullOrEmpty(cfg.Reference)))
             throw new InvalidOperationException("Authority probe requires a fresh baseline and per-tick checksums.");
+        if (Streaming) AuthorityBenchmark.Configure(cfg, Benchmark);
         accelerated = Streaming || capture || resume || recover || mode == "clock-fast" || mode == "headless-fast";
         // Session.Pump can make the level ready in the middle of a desktop
         // frame. Keep pacing on there so Step only establishes its time anchor.
@@ -85,6 +90,7 @@ internal static class ReplayClock
         long first = Driver.TicksRun;
         if (first != 0)
             throw new InvalidOperationException($"Replay advanced {first} ticks before takeover");
+        if (Optimize) IsUnit = EntityChecks.TypeTest<DXEntity>(Hud.ZXEntityType);
         if (warmProjectile)
         {
             // A template created on the first shot can consume a simulation ID
@@ -112,6 +118,11 @@ internal static class ReplayClock
         if (headless) NullPlatform.Report();
         var timer = Stopwatch.StartNew();
         Log.Info($"CLOCK PROBE took over at {first}, thread={Thread.CurrentThread.ManagedThreadId}");
+        if (Benchmark)
+        {
+            Session.Instance.RunAuthorityBenchmark(game, limit);
+            return;
+        }
         if (Streaming)
         {
             Session.Instance.RunAuthorityProbe(game, limit);

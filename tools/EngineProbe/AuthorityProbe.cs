@@ -34,6 +34,7 @@ public sealed partial class Session
         File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
         byte[] initial = StartingWorld(loaded);
         Log.Info($"AUTH READY slot={slot} players={players} start={loaded.Hash:X16}");
+        Log.Info($"AUTH ENGINE slot={slot} optimized={ReplayClock.Optimize} workers={AuthorityBenchmark.Workers}");
         if (slot == 0) Serve(game, room, players, initial, limit);
         else Follow(game, room, slot, players, initial, limit);
 
@@ -143,6 +144,14 @@ public sealed partial class Session
         Log.Info($"CLOCK PROBE tick={ticks} advanced={ticks} elapsedMs={clock.ElapsedMilliseconds}");
     }
 
+    static void PaceAuthority(Stopwatch clock, ref double due)
+    {
+        while (clock.Elapsed.TotalMilliseconds < due) Thread.Sleep(1);
+        double now = clock.Elapsed.TotalMilliseconds;
+        if (now - due > 100) due = now;
+        due += 1000.0 / 30;
+    }
+
     void Serve(DXGame game, string room, int players, byte[] initial, long limit)
     {
         var peers = new AuthorityWire.Peer[players];
@@ -156,10 +165,7 @@ public sealed partial class Session
             double due = 0;
             for (long tick = 0; tick < limit; tick++)
             {
-                while (clock.Elapsed.TotalMilliseconds < due) Thread.Sleep(1);
-                double now = clock.Elapsed.TotalMilliseconds;
-                if (now - due > 100) due = now;
-                due += 1000.0 / 30;
+                PaceAuthority(clock, ref due);
                 var orders = new List<NetCommand>();
                 foreach (var peer in peers)
                 {

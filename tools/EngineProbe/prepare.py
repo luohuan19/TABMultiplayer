@@ -25,7 +25,8 @@ def prepare(root):
 
     lab = project / 'mod' / 'TABMP.LS2'
     (lab / 'TABMP' / 'Boot.cs').write_text(prefix + anchor + body, encoding='utf-8')
-    for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe', 'AuthorityWire'):
+    for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe',
+                 'AuthorityWire', 'AuthorityBenchmark', 'EntityChecks'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -51,10 +52,43 @@ def prepare(root):
         text = text.replace(anchor, anchor + '\n\t\t' + extra)
     session.write_text(text, encoding='utf-8')
 
+    def patch_once(path, old, new):
+        text = path.read_text(encoding='utf-8')
+        if text.count(old) != 1:
+            raise ValueError(f'Unexpected {path.name} hook: {old}')
+        path.write_text(text.replace(old, new), encoding='utf-8')
+
+    # Supply commands to the benchmark one tick at a time via AuthorityStep.
+    preload = 'Lock.Preload(_refCmds.Where('
+    patch_once(session, preload, 'if (!ReplayClock.Benchmark) ' + preload)
+    # The normal profiler switches to serial entity updates every tenth tick.
+    # Retain phase timing but keep the original path on every benchmark tick.
+    patch_once(lab / 'TABMP.Sim/Profiler.cs', 'Sample = On && n % 10 == 5;',
+               'Sample = On && !ReplayClock.Benchmark && n % 10 == 5;')
+    sort = 'Array.Sort(array, 0, num, _byId);'
+    patch_once(lab / 'TABMP.Sim/Checksum.cs', sort,
+               'if (TABMP.MP.AuthorityBenchmark.NeedsSort(array, num)) ' + sort)
+    # Use the compiled type check only after clock takeover in a tuned run.
+    # The classifier and checksum each have a serial and a tiled path.
+    check = 'Hud.ZXEntityType.IsInstanceOfType(dXEntity)'
+    fast = f'(ReplayClock.IsUnit != null ? ReplayClock.IsUnit(dXEntity) : {check})'
+    for name in ('Driver', 'Checksum'):
+        path = lab / 'TABMP.Sim' / f'{name}.cs'
+        text = path.read_text(encoding='utf-8')
+        if text.count(check) != 2:
+            raise ValueError(f'Unexpected type checks in {path.name}')
+        path.write_text(text.replace(check, fast), encoding='utf-8')
+
     # A desktop frame overlaps the logic task with drawing. This clock never
     # draws and immediately waits for each tick, so avoid a thread handoff.
     # Leave normal replay unchanged as an independent check of the journal.
     driver = lab / 'TABMP.Sim' / 'Driver.cs'
+    # Only dispatch regular unit updates by load. Preserve the sprite pass
+    # and the engine's explicit reverse/shuffle determinism tests.
+    colour = 'TilePhase.RunColour(array[i], num, _runOrder, _tileEnts, body, ThreadsWanted);'
+    patch_once(driver, colour,
+               'if (!near && !_tileRev && _orderSeed == 0 && ReplayClock.Optimize && ThreadsWanted > 1)\n'
+               '\t\t\t\tTABMP.MP.EntityChecks.ScheduleTiles(_runOrder, array[i], num);\n\t\t\t' + colour)
     text = driver.read_text(encoding='utf-8')
     task = 'Task task = Task.Factory.StartNew(delegate'
     if text.count(task) != 1:
