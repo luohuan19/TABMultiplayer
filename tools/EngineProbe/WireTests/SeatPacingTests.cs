@@ -24,9 +24,16 @@ internal static class SeatPacingTests
 
     static void Boundaries()
     {
-        foreach (var (queued, budget) in new[] { (0, 1), (1, 1), (2, 2), (6, 2),
+        foreach (var (queued, budget) in new[] { (0, 1), (1, 1), (2, 1), (3, 1), (4, 2), (6, 2),
                      (7, 3), (19, 3), (20, 6), (180, 6) })
             Check(SeatPacing.Budget(queued) == budget, "budget for " + queued);
+        Check(!SeatPacing.AllowExtra(1, 2, 0, 0), "joined before a paced tick");
+        Check(SeatPacing.AllowExtra(1, 3, 2, 10), "small batch rejected");
+        Check(!SeatPacing.AllowExtra(1, 3, 2, 20), "ignored expensive tick");
+        Check(SeatPacing.AllowExtra(1, 7, 2, 100), "stale slow tick blocked recovery");
+        Check(!SeatPacing.AllowExtra(1, 33, 18, 1), "ignored elapsed time");
+        Check(!SeatPacing.AllowExtra(2, 32, 10, 10), "predicted join exceeded budget");
+        Check(SeatPacing.AllowExtra(5, 60, 80, 20), "failed to protect the verification window");
 
         const double first = 12000;
         var pacing = Start(first);
@@ -78,20 +85,21 @@ internal static class SeatPacingTests
         Check(taken == 3600, "lost ticks at " + fps + " Hz");
     }
 
-    static void NetworkBurst(int fps)
+    static void NetworkBurst(int fps, int pauseMs, double tickMs)
     {
-        // Ordered TCP delivery, including a half-second gap and a burst,
+        // Ordered TCP delivery, including a gap and a burst,
         // then exactly paced traffic. The last packet has no successor.
         int[] delays = { 0, 9, 25, 1, 39, 0 };
         var arrivals = new double[150];
         for (int i = 0; i < arrivals.Length; i++)
         {
             double due = (i + 1) * Step;
-            double arrive = due < 1000 ? due + delays[i % delays.Length] : Math.Max(1500, due);
+            double arrive = due < 1000 ? due + delays[i % delays.Length] : Math.Max(1000 + pauseMs, due);
             arrivals[i] = i == 0 ? arrive : Math.Max(arrive, arrivals[i - 1]);
         }
         var pacing = Start(0);
         int delivered = 0, taken = 0, peak = 0, largestBatch = 0;
+        int joins = 0, emptyJoins = 0;
         for (int frame = 1; frame <= fps * 5.15; frame++)
         {
             double now = frame * 1000.0 / fps;
@@ -100,18 +108,53 @@ internal static class SeatPacingTests
             peak = Math.Max(peak, buffered);
             int budget = SeatPacing.Budget(buffered);
             int batch = 0;
-            while (batch < budget && delivered > taken && pacing.Ready(taken + 2, now, delivered - taken))
+            double elapsed = 0;
+            while (batch < budget)
             {
-                pacing.Took(taken + 2, now);
+                // The driver joins the task before the next Step checks Ready.
+                if (batch > 0)
+                {
+                    if (!SeatPacing.AllowExtra(batch, delivered - taken, elapsed, tickMs)) break;
+                    joins++;
+                    elapsed += tickMs;
+                }
+                if (delivered == taken || !pacing.Ready(taken + 2, now + elapsed, delivered - taken))
+                {
+                    if (batch > 0) emptyJoins++;
+                    break;
+                }
+                pacing.Took(taken + 2, now + elapsed);
                 taken++;
                 batch++;
             }
+            Check(batch * tickMs <= 1000.0 / fps, "batch exceeded synthetic render interval");
             largestBatch = Math.Max(largestBatch, batch);
             // With three frames buffered the clock must release at least one.
-            if (now >= 2000) Check(delivered - taken <= 2, "backlog persisted after network recovered");
+            if (now >= 1000 + 2 * pauseMs) Check(delivered - taken <= 2, "backlog persisted after network recovered");
         }
-        Check(peak >= 15 && largestBatch == 3, "half-second burst was not drained in bounded batches");
+        Check(joins > 0 && emptyJoins == 0, "joined without starting another tick");
+        if (pauseMs == 500)
+            Check(peak >= 15 && largestBatch == 3, "half-second burst was not drained in bounded batches");
+        else
+            Check(peak == 34 && largestBatch == 2, "34 queued ticks were not spread across renders");
         Check(taken == arrivals.Length, "last queued ticks did not drain");
+    }
+
+    static void SlowDisplay()
+    {
+        // Four new ticks per render (7.5 FPS), 12 ms of work per tick.
+        // A strict time budget alone would leave the seat further behind.
+        int queued = 34, peak = queued;
+        for (int frame = 0; frame < 120; frame++)
+        {
+            int batch = 1;
+            while (batch < SeatPacing.Budget(queued) &&
+                   SeatPacing.AllowExtra(batch, queued - batch, (batch - 1) * 12, 12))
+                batch++;
+            queued += 4 - batch;
+            peak = Math.Max(peak, queued);
+        }
+        Check(peak >= 60 && peak < AuthorityWire.Window, "slow display exhausted verification window");
     }
 
     internal static void Run()
@@ -120,7 +163,9 @@ internal static class SeatPacingTests
         foreach (int fps in new[] { 60, 75, 120, 144 })
         {
             Cadence(fps);
-            NetworkBurst(fps);
+            NetworkBurst(fps, 500, 0);
         }
+        NetworkBurst(30, 1100, 10);
+        SlowDisplay();
     }
 }

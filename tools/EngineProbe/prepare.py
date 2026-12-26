@@ -27,7 +27,7 @@ def prepare(root):
     (lab / 'TABMP' / 'Boot.cs').write_text(prefix + anchor + body, encoding='utf-8')
     for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe',
                  'AuthorityWire', 'AuthorityBenchmark', 'EntityChecks', 'OrderTrace', 'Extension',
-                 'AuthorityPacing', 'SeatPacing', 'DesktopSeat', 'SeatConnection', 'RoomProbe'):
+                 'AuthorityPacing', 'SeatPacing', 'SeatFrameStats', 'DesktopSeat', 'SeatConnection', 'RoomProbe'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -121,6 +121,10 @@ def prepare(root):
     # runs synchronously on the game thread every second.
     patch_once(session, 'bool flag = tick % 30 == 0;',
                'bool flag = tick % 30 == 0 && !ReplayClock.Seat && !(ReplayClock.Streaming && PlayerRoom);')
+    # The final type table is still written on exit. Don't rewrite it on
+    # the desktop's main thread every 10 seconds during the live session.
+    patch_once(session, 'if (tick % 300 == 0L)\n\t\t{\n\t\t\tWriteTypes();',
+               'if (tick % 300 == 0L && !ReplayClock.SmoothSeat)\n\t\t{\n\t\t\tWriteTypes();')
     # The normal profiler switches to serial entity updates every tenth tick.
     # Retain phase timing but keep the original path on every benchmark tick.
     patch_once(lab / 'TABMP.Sim/Profiler.cs', 'Sample = On && n % 10 == 5;',
@@ -151,6 +155,23 @@ def prepare(root):
     driver = lab / 'TABMP.Sim' / 'Driver.cs'
     before(driver, 'if (@lock is CatchUpReplay) num = 4;',
            'if (ReplayClock.Seat) num = instance.SeatFrameBudget();')
+    join = 'Engine.WaitForGameLogic.Invoke(g, null);'
+    patch_once(driver, '\t\t\t\t\t' + join,
+               '\t\t\t\t\tif (ReplayClock.SmoothSeat && !instance.AllowSeatExtra(i)) break;\n'
+               '\t\t\t\t\tusing (instance.SeatStats.Measure(SeatFrameStats.Part.Join)) ' + join)
+    # Attribute the synchronous parts excluded from Driver.LastTickMs.
+    # Measurements are dormant until the first verified desktop frame.
+    patch_once(driver, '\n\t\tDeferred.RunDue(i);\n',
+               '\n\t\tusing (s.SeatStats.Measure(SeatFrameStats.Part.Deferred)) Deferred.RunDue(i);\n')
+    before(driver, 'if (_physicsDoneFor != i && PhysicsBefore(g, s, i))',
+           'using (s.SeatStats.Measure(SeatFrameStats.Part.Physics))', 2)
+    before(driver, 'foreach (NetCommand item in list)',
+           'using (s.SeatStats.Measure(SeatFrameStats.Part.Orders))', 2)
+    patch_once(lab / 'TABMP/Patches.cs', 'Overlay.Update(__instance);',
+               'var stats = ReplayClock.Seat ? Session.Instance?.SeatStats : null;\n'
+               '\t\t\tstats?.EndDriver(Driver.WallMs);\n'
+               '\t\t\tOverlay.Update(__instance);\n'
+               '\t\t\tstats?.EndOverlay(Driver.WallMs);')
     patch_once(driver, 'DeferredRanFor = i;',
                'DeferredRanFor = i;\n\t\tif (ReplayClock.Seat && !s.SeatBoundary(i)) return false;')
     before(driver, 'List<NetCommand> list = ls.Take(i);',

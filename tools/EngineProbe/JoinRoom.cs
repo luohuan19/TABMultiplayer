@@ -249,7 +249,7 @@ internal static class JoinRoom
                 string result = Path.Combine(start, "verified.txt");
                 if (child.ExitCode == 0 && File.Exists(result) && File.ReadAllText(result) == Number(seat.Ticks))
                 {
-                    progress("本机已通过全部 " + seat.Ticks + " 帧校验。下方为诊断目录。");
+                    progress("本机已通过全部 " + seat.Ticks + " 帧校验。" + DisplayReport(mod));
                     return 0;
                 }
                 int code = child.ExitCode == 0 ? 3 : child.ExitCode;
@@ -262,6 +262,25 @@ internal static class JoinRoom
             report(root);
             File.Delete(Path.Combine(start, "seat.txt"));
         }
+    }
+
+    // Only display the counters. Never copy arbitrary game log lines into the UI.
+    static string DisplayReport(string mod)
+    {
+        try
+        {
+            foreach (string path in Directory.EnumerateFiles(Path.Combine(mod, "logs"), "TABMP_replay*.log"))
+            foreach (string line in File.ReadLines(path))
+            {
+                if (!line.Contains("SEAT SUMMARY")) continue;
+                var match = Regex.Match(line, @"SEAT SUMMARY frames=[0-9]+ maxFrameMs=([0-9]+\.[0-9]+) over50ms=([0-9]+) over100ms=([0-9]+) over250ms=([0-9]+) ");
+                if (match.Success)
+                    return $"画面更新最长间隔 {match.Groups[1].Value} 毫秒，超过 50 毫秒 {match.Groups[2].Value} 次，其中超过 100 毫秒 {match.Groups[3].Value} 次。";
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return "下方为诊断目录。";
     }
 
     // Translate known causes only. Game logs can include local paths or account names.

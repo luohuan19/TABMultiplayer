@@ -147,6 +147,7 @@ static partial class Program
     {
         Pacing();
         SeatPacingTests.Run();
+        SeatFrameTests.Run();
         EntityTests.Run();
         RoomChecks();
         DesktopSeats();

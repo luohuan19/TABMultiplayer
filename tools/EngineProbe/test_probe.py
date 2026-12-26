@@ -96,6 +96,7 @@ class IsolatedBuild(TestCase):
                         'tools/EngineProbe/AuthorityBenchmark.cs', 'tools/EngineProbe/EntityChecks.cs',
                         'tools/EngineProbe/OrderTrace.cs', 'tools/EngineProbe/Extension.cs',
                         'tools/EngineProbe/AuthorityPacing.cs', 'tools/EngineProbe/SeatPacing.cs',
+                        'tools/EngineProbe/SeatFrameStats.cs',
                         'mod/TABMP.LS2/TABMP.Sim/Smooth.cs',
                         'mod/TABMP.LS2/TABMP.MP/Replay.cs', 'mod/TABMP.LS2/TABMP.MP/Builds.cs',
                         'mod/TABMP.LS2/TABMP.Sim/Profiler.cs', 'mod/TABMP.LS2/TABMP.Sim/Checksum.cs',
@@ -128,6 +129,13 @@ class IsolatedBuild(TestCase):
             driver = (mod / 'TABMP.Sim/Driver.cs').read_text()
             self.assertLess(driver.index('DeferredRanFor = i;'), driver.index('s.SeatBoundary(i)'))
             self.assertLess(driver.index('s.SeatBoundary(i)'), driver.index('if (!ls.CanRun(i))'))
+            join = driver.index('if (ReplayClock.SmoothSeat && !instance.AllowSeatExtra(i)) break;')
+            self.assertLess(join, driver.index('SeatFrameStats.Part.Join'))
+            self.assertLess(driver.index('SeatFrameStats.Part.Join'), driver.index('if (!Step(g, instance, @lock))'))
+            for part in ('Join', 'Physics', 'Deferred', 'Orders'):
+                self.assertEqual(driver.count('SeatFrameStats.Part.' + part), 1)
+            self.assertIn('tick % 300 == 0L && !ReplayClock.SmoothSeat', seat)
+            self.assertTrue((mod / 'SeatFrameStats.cs').is_file())
             for file, parts in [('TABMP.MP/Replay.cs', ['Lookup', 'Diagnose', 'HudCall', 'HudCall']),
                                 ('TABMP.MP/Builds.cs', ['Overlap', 'Site', 'Refund']),
                                 ('TABMP.Sim/Driver.cs', ['Deferred', 'Dispatch'])]:

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -70,6 +71,7 @@ internal sealed class SeatConnection : IDisposable
     readonly BlockingCollection<(long Tick, ulong Hash, uint Request, CmdKind Kind, byte[] Data)> outgoing =
         new BlockingCollection<(long, ulong, uint, CmdKind, byte[])>(AuthorityWire.Window + AuthorityWire.PendingLimit);
     long received = -1, verified = -1;
+    long maxReceiveGap;
     ulong expected;
     uint request;
     int outstanding, closed;
@@ -80,6 +82,8 @@ internal sealed class SeatConnection : IDisposable
     internal int Buffered => frames.Count;
     internal int Outstanding => outstanding;
     internal bool FinalAckSent => finalAckSent;
+    internal double TakeReceiveGap() =>
+        Interlocked.Exchange(ref maxReceiveGap, 0) * 1000.0 / Stopwatch.Frequency;
     bool Closed => Volatile.Read(ref closed) != 0;
 
     internal SeatConnection(SeatTicket ticket, ulong seed, byte[] start)
@@ -108,10 +112,17 @@ internal sealed class SeatConnection : IDisposable
         Start(() => Write(stream));
         var reader = new BinaryReader(stream);
         uint sequence = 0;
+        long last = 0;
         for (long tick = 0; tick < ticket.Ticks && !Closed; tick++)
         {
             if (tick <= 2) socket.ReceiveTimeout = tick == 0 ? 615000 : tick == 1 ? 30000 : 10000;
             var orders = AuthorityWire.Receive(reader, tick, ticket.Players, ref sequence, out ulong hash);
+            // Measure completed reads, including any local reader scheduling
+            // delay. Exclude both handshake barriers from the live stream.
+            long now = Stopwatch.GetTimestamp();
+            if (tick >= 2 && now - last > Interlocked.Read(ref maxReceiveGap))
+                Interlocked.Exchange(ref maxReceiveGap, now - last);
+            last = now;
             if (tick == 0 && orders.Count != 0) throw new InvalidDataException("Orders before start verification");
             if (!frames.TryAdd((tick, hash, orders))) throw new InvalidDataException("Seat frame queue full");
         }

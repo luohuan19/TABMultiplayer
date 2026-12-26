@@ -22,10 +22,11 @@ public sealed partial class Session
     ulong pendingHash;
     bool testOrders;
     readonly SeatPacing displayClock = new SeatPacing();
-    double sampleAt = -1, lastFrameAt, longestFrame;
+    internal readonly SeatFrameStats SeatStats = new SeatFrameStats();
+    double sampleAt = -1;
     long sampleTick, sampleSmooth;
-    int sampleRender, sampleQueue, longFrames;
-    string rates;
+    int sampleRender, sampleQueue;
+    string displayStatus;
 
     internal static void InstallSeat(Harmony h, Config cfg)
     {
@@ -56,9 +57,9 @@ public sealed partial class Session
             throw new IOException("The game did not select the private save directory");
     }
 
-    internal string SeatStatus => ticket == null ? "TABMP 云端测试 · 正在载入" :
+    internal string SeatStatus => displayStatus ?? (ticket == null ? "TABMP 云端测试 · 正在载入" :
         $"TABMP 云端测试 · 席位 {ticket.Slot}/{ticket.Players} · " +
-        (checkedTick < 0 ? "等待开局校验" : $"已校验 {checkedTick + 1}/{ticket.Ticks} 帧{rates}");
+        (checkedTick < 0 ? "等待开局校验" : "开局校验通过"));
 
     // Network slots are 1..6. Only command feedback uses this number.
     // Lockstep itself remains a solo replay with its original internal slot.
@@ -73,17 +74,16 @@ public sealed partial class Session
         return ReplayClock.SmoothSeat ? SeatPacing.Budget(buffered) : buffered > 6 ? 8 : 3;
     }
 
+    // Check before joining the current logic task. Its duration isn't known
+    // yet, so use the last completed tick as the estimate for another join.
+    internal bool AllowSeatExtra(int started) =>
+        SeatPacing.AllowExtra(started, seat.Buffered, SeatStats.Elapsed(Driver.WallMs), Driver.LastTickMs);
+
     void MeasureDisplay(int buffered)
     {
         double now = Driver.WallMs;
-        if (sampleAt >= 0)
-        {
-            double gap = now - lastFrameAt;
-            longestFrame = Math.Max(longestFrame, gap);
-            if (gap > 50.0) longFrames++;
-            sampleQueue = Math.Max(sampleQueue, buffered);
-        }
-        lastFrameAt = now;
+        SeatStats.Begin(now, Lock.NextTick, buffered);
+        sampleQueue = Math.Max(sampleQueue, buffered);
         // Use the same scene counter as Diag. A catch-up pass is not a render.
         if (sampleAt >= 0 && now - sampleAt < 2000.0) return;
         int render = DXScene.Current.Render_Iteration;
@@ -92,16 +92,22 @@ public sealed partial class Session
             double seconds = (now - sampleAt) / 1000.0;
             double fps = (render - sampleRender) / seconds;
             double tps = (checkedTick - sampleTick) / seconds;
-            rates = $"  ·  画面 {fps:F0} FPS  ·  模拟 {tps:F1} 帧/秒";
+            // Changing even one digit makes the overlay create a text image.
+            // Refresh the counter and FPS together, not every overlay poll.
+            displayStatus = $"TABMP 云端测试 · 席位 {ticket.Slot}/{ticket.Players} · 已校验 {checkedTick + 1}/{ticket.Ticks} 帧" +
+                $"  ·  画面 {fps:F0} FPS  ·  模拟 {tps:F1} 帧/秒";
+            var peak = SeatStats.Peak;
             Log.Info($"SEAT DISPLAY fps={fps:F1} tps={tps:F1} smoothFrames={Smooth.Frames - sampleSmooth} " +
-                $"maxQueue={sampleQueue} maxFrameMs={longestFrame:F1} over50ms={longFrames}");
+                $"maxQueue={sampleQueue} maxFrameMs={peak.Gap:F1} over50ms={SeatStats.Over50} " +
+                $"maxReceiveGapMs={seat.TakeReceiveGap():F1}" + (peak.Gap > 50 ? " " + peak.Detail() : ""));
         }
+        else seat.TakeReceiveGap();
         sampleAt = now;
         sampleTick = checkedTick;
         sampleRender = render;
         sampleSmooth = Smooth.Frames;
-        sampleQueue = longFrames = 0;
-        longestFrame = 0;
+        sampleQueue = buffered;
+        SeatStats.ResetWindow();
     }
 
     bool AcceptSeatOrders => seat != null && seat.Failure == null && checkedTick >= 0 &&
@@ -121,6 +127,7 @@ public sealed partial class Session
             _refCmds.Count != 0 || _refHashes.Count != 0 || _lastTick != ticket.Ticks - 1 || EndGame.Active)
             throw new InvalidDataException("Expected a fresh, locked seat at tick zero");
         testOrders = ReplayClock.TestSeat && Environment.GetEnvironmentVariable("TABMP_SEAT_ORDERS") == "1";
+        ReplayClock.PrepareDesktop();
         var loaded = Checksum.Take(-1);
         File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
         seat = new SeatConnection(ticket, SimContext.SessionSeed, StartingWorld(loaded));
@@ -183,6 +190,7 @@ public sealed partial class Session
             if (frame != next || next != checkedTick + 1 || Lock.CanRun(next))
                 throw new InvalidDataException($"Unexpected seat frame {frame}");
             if (ReplayClock.SmoothSeat) displayClock.Took(frame, now);
+            SeatStats.Took(orders.Count);
             pendingHash = hash;
             pendingTick = frame;
             Lock.Preload(new Dictionary<long, List<NetCommand>> { [frame] = orders }, frame);
@@ -198,7 +206,10 @@ public sealed partial class Session
     void CloseSeat()
     {
         ProbeSubmit = null;
-        seat?.Dispose();
+        if (seat == null) return;
+        seat.Dispose();
+        seat = null;
+        if (SeatStats.Count > 0) Log.Info(SeatStats.Summary());
     }
 
     void CompleteSeat()

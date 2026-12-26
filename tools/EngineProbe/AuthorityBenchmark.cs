@@ -46,7 +46,7 @@ internal static class AuthorityBenchmark
 
     internal static bool NeedsSort(Checksum.Row[] rows, int count)
     {
-        if (ReplayClock.Optimize && EntityChecks.StrictlyOrdered(rows, count))
+        if ((ReplayClock.Optimize || ReplayClock.SmoothSeat) && EntityChecks.StrictlyOrdered(rows, count))
         {
             Skipped++;
             return false;

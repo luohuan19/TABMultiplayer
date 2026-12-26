@@ -11,6 +11,7 @@
     <Compile Include="../SeatDownload.cs" />
     <Compile Include="../SeatConnection.cs" />
     <Compile Include="../SeatPacing.cs" />
+    <Compile Include="../SeatFrameStats.cs" />
     <Compile Include="../AuthorityPacing.cs" />
     <Compile Include="../EntityChecks.cs" />
     <Compile Include="$(Mod)/TABMP.MP/CmdKind.cs" />

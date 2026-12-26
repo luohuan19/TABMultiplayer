@@ -79,6 +79,17 @@ internal static class ReplayClock
         Log.Info($"CLOCK PROBE armed, accelerated={accelerated}, limit={limit}");
     }
 
+    // The desktop keeps its own render loop. Prepare once after loading the
+    // world, before connecting, so the first orders don't pay all the JIT cost.
+    internal static void PrepareDesktop()
+    {
+        if (!SmoothSeat) return;
+        if (SimContext.InSim || Driver.TicksRun != 0)
+            throw new InvalidOperationException("Desktop preparation requires an idle world at tick zero");
+        IsUnit = EntityChecks.TypeTest<DXEntity>(Hud.ZXEntityType);
+        OrderWarmup.Prepare(true);
+    }
+
     static bool BeforeRender()
     {
         if (active) throw new InvalidOperationException("Unexpected nested render during clock test");
