@@ -100,6 +100,13 @@ class IsolatedBuild(TestCase):
             self.assertTrue((mod / 'Continuation.cs').exists())
             self.assertTrue((mod / 'AuthorityWire.cs').exists())
             self.assertTrue((mod / 'AuthorityProbe.cs').exists())
+            self.assertTrue((mod / 'ViewDelta.cs').exists())
+            self.assertTrue((mod / 'ViewTrace.cs').exists())
+            self.assertIn('benchmark && Option("VIEW", 1) == 1', (mod / 'AuthorityBenchmark.cs').read_text())
+            for name in ('AuthorityProbe', 'DesktopSeat', 'AuthorityWire', 'SeatConnection'):
+                room_code = (mod / (name + '.cs')).read_text()
+                self.assertNotIn('ViewTrace', room_code)
+                self.assertNotIn('ViewDelta', room_code)
             self.assertTrue((mod / 'Extension.cs').exists())
             self.assertTrue((mod / 'DesktopSeat.cs').exists())
             self.assertTrue((mod / 'SeatConnection.cs').exists())

@@ -14,6 +14,7 @@ internal static class AuthorityBenchmark
 {
     internal static bool Baseline { get; private set; }
     internal static bool Paced { get; private set; }
+    internal static bool ExportView { get; private set; }
     internal static bool Cold { get; private set; }
     internal static bool Smooth { get; private set; }
     internal static int Workers { get; private set; }
@@ -33,6 +34,9 @@ internal static class AuthorityBenchmark
         Baseline = Option("BASELINE", 1) == 1;
         Paced = benchmark && Option("PACED", 1) == 1;
         Cold = benchmark && Option("COLD", 1) == 1;
+        ExportView = benchmark && Option("VIEW", 1) == 1;
+        if (ExportView && (Cold || Baseline))
+            throw new InvalidDataException("View export requires the optimized benchmark");
         Smooth = Option("SMOOTH", 1) == 1;
         if (Smooth && (Baseline || (benchmark && !Paced)))
             throw new InvalidDataException("Smoothing requires a paced optimized server");
@@ -73,6 +77,7 @@ public sealed partial class Session
         int baseline = AuthorityBenchmark.Baseline ? 1 : 0;
         int paced = AuthorityBenchmark.Paced ? 1 : 0;
         AuthorityBenchmark.Sorted = AuthorityBenchmark.Skipped = 0;
+        var view = AuthorityBenchmark.ExportView ? new ViewTrace() : null;
         OrderTrace.Start();
         Log.Info($"BENCH START workers={workers} baseline={baseline} paced={paced}");
         double due = 0;
@@ -86,6 +91,7 @@ public sealed partial class Session
             var orders = _refCmds.TryGetValue(i, out var phases) ? phases[0] : empty;
             ulong hash = AuthorityStep(game, i, orders);
             AuthorityWire.Complete(i, hash, orders);
+            view?.Record(i);
             long end = clock.ElapsedTicks;
             pacing?.Observe(i, physics, orders.Count != 0, (end - start) * 1000.0 / Stopwatch.Frequency);
             elapsed[i] = end * 1000000 / Stopwatch.Frequency;
@@ -110,6 +116,7 @@ public sealed partial class Session
             for (int i = 0; i < limit; i++) file.WriteLine($"{i},{work[i]},{elapsed[i]}");
         }
         OrderTrace.Write(_runDir);
+        view?.Write(_runDir);
         FinishReplay("single-engine authority benchmark");
     }
 }

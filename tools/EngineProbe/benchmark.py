@@ -16,6 +16,8 @@ from roundtrip import BATCH, COMMAND, batches, check_dispatch, read_hud, snapsho
 
 COMMAND_FIELDS = ['tick', 'player', 'kind', 'seq', 'dispatch_us', 'deferred_us', 'lookup_us',
                   'overlap_us', 'diagnose_us', 'hud_us', 'site_us', 'refund_us']
+VIEW_HEADER = struct.Struct('<4sqqQQi')
+VIEW_LENGTH = struct.Struct('<i')
 
 
 def check_journal(data, ticks):
@@ -130,6 +132,53 @@ def read_commands(path, events, rows):
     return first.values()
 
 
+def read_view(replay, ticks):
+    """Cross-check ViewTrace framing and timings. ViewDelta.Reader validates the payloads."""
+    encode, decode = [], []
+    previous_hash = key_bytes = 0
+    with (replay / 'view.bin').open('rb') as packets, (replay / 'view.csv').open(
+            encoding='utf-8-sig', newline='') as trace:
+        total = os.fstat(packets.fileno()).st_size
+        if not 1 <= ticks <= 100000 or total > 256 * 1024 * 1024:
+            raise ValueError('View capture exceeds tick or size limits')
+        reader = csv.reader(trace, strict=True)
+        if next(reader, None) != ['tick', 'rows', 'bytes', 'encode_us', 'decode_us']:
+            raise ValueError('Invalid view timing header')
+        for i in range(ticks):
+            row = next(reader, [])
+            if len(row) != 5 or not all(v.isascii() and v.isdecimal() for v in row):
+                raise ValueError(f'Invalid or incomplete view timing at tick {i}')
+            tick, rows, size, encode_us, decode_us = map(int, row)
+            prefix = packets.read(VIEW_LENGTH.size)
+            if (len(prefix) != VIEW_LENGTH.size or VIEW_LENGTH.unpack(prefix)[0] != size or
+                    not VIEW_HEADER.size <= size <= min(8388608, total - packets.tell())):
+                raise ValueError(f'Invalid or truncated view packet at tick {i}')
+            header = packets.read(VIEW_HEADER.size)
+            if len(header) != VIEW_HEADER.size:
+                raise ValueError(f'Truncated view header at tick {i}')
+            magic, current, previous, base_hash, entity_hash, count = VIEW_HEADER.unpack(header)
+            if (magic != b'TMV1' or current != i or tick != i or previous != i - 1 or
+                    base_hash != previous_hash or count != rows or not 0 <= count <= 262144):
+                raise ValueError(f'Invalid view metadata at tick {i}')
+            if i == 0:
+                if size != VIEW_HEADER.size + 20 * count:
+                    raise ValueError('Invalid view keyframe size')
+                key_bytes = size
+            packets.seek(size - VIEW_HEADER.size, os.SEEK_CUR)
+            previous_hash = entity_hash
+            encode.append(encode_us)
+            decode.append(decode_us)
+        if packets.tell() != total or next(reader, None) is not None:
+            raise ValueError('Unexpected extra view data')
+    p95 = (95 * ticks - 1) // 100
+    # Steady traffic includes a 4-byte prefix per delta, excluding the initial keyframe.
+    delta_bytes = total - key_bytes - ticks * VIEW_LENGTH.size
+    average = delta_bytes / (ticks - 1) if ticks > 1 else 0
+    mbps = (average + VIEW_LENGTH.size) * 5 * 30 * 8 / 1000000 if ticks > 1 else 0
+    return (f'VIEW ticks={ticks} keyBytes={key_bytes} deltaAvgBytes={average:.2f} '
+            f'steadyFiveAt30Mbps={mbps:.4f} encodeP95Us={sorted(encode)[p95]} decodeP95Us={sorted(decode)[p95]}')
+
+
 def percentiles(samples):
     """Nearest-rank percentiles and peak for sorted microsecond samples."""
     n = len(samples)
@@ -154,9 +203,11 @@ def summary(rows, start=0):
             f'work_tps={n*1000000/sum(work):.3f} actual_tps={n*1000000/elapsed:.3f}')
 
 
-def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smooth=False):
+def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smooth=False, view_stream=False):
     if smooth and (not paced or baseline):
         raise ValueError('--smooth requires --paced and cannot be used with --baseline')
+    if view_stream and (baseline or cold):
+        raise ValueError('--view-stream cannot be used with --baseline or --cold')
     replay, = work.glob('replay-*')
     log = (replay / 'probe-replay.log').read_text(encoding='utf-8-sig', errors='replace')
     mode = f'BENCH START workers={workers} baseline={int(baseline)} paced={int(paced)}'
@@ -185,11 +236,14 @@ def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smo
     if not -999 <= duration * 1000 - rows[-1][1] <= 5000:
         raise ValueError('Timing trace and engine clock disagree')
     first = read_commands(replay / 'commands.csv', events, rows)
+    view = read_view(replay, ticks) if view_stream else None
     print(mode)
     print(ends[0])
     print(prep)
     if pacing:
         print(pacing)
+    if view:
+        print(view)
     for values in first:
         print('FIRST', *(f'{k}={v}' for k, v in zip(COMMAND_FIELDS, values)), f'work_us={rows[values[0]][0]}')
     print(f'MATCH ticks={ticks} orders={len(events)} buckets=64 final=identical')
@@ -210,9 +264,13 @@ def main():
     parser.add_argument('--cold', action='store_true', help='Skip order precompilation only')
     parser.add_argument('--paced', action='store_true', help='Target 30 ticks per second')
     parser.add_argument('--smooth', action='store_true', help='Advance heavy ticks by up to 8 ms with --paced')
+    parser.add_argument('--view-stream', action='store_true',
+                        help='Capture and measure an offline entity stream on the optimized engine')
     args = parser.parse_args()
     if args.smooth and (not args.paced or args.baseline):
         parser.error('--smooth requires --paced and cannot be used with --baseline')
+    if args.view_stream and (args.baseline or args.cold):
+        parser.error('--view-stream cannot be used with --baseline or --cold')
     try:
         args.output.mkdir(exist_ok=True, parents=True)
         work = Path(mkdtemp(prefix='benchmark-', dir=args.output.resolve()))
@@ -221,12 +279,14 @@ def main():
         env = dict(os.environ, TABMP_PROBE_WORKERS=str(args.workers),
                    TABMP_PROBE_COLD=str(int(args.cold)),
                    TABMP_PROBE_SMOOTH=str(int(args.smooth)),
+                   TABMP_PROBE_VIEW=str(int(args.view_stream)),
                    TABMP_PROBE_BASELINE=str(int(args.baseline)), TABMP_PROBE_PACED=str(int(args.paced)))
         runner = Path(__file__).with_name('run-headless.sh')
         with (work / 'console.log').open('xb') as log:
             subprocess.run(['bash', runner, args.game, work, str(ticks), '--benchmark'],
                            env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
-        verify(work, ticks, events, final, args.workers, args.baseline, args.paced, args.cold, args.smooth)
+        verify(work, ticks, events, final, args.workers, args.baseline, args.paced, args.cold, args.smooth,
+               args.view_stream)
     except (OSError, ValueError, csv.Error, subprocess.CalledProcessError) as exc:
         parser.exit(1, f'Benchmark failed: {exc}\n')
 

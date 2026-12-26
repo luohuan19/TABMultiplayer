@@ -21,6 +21,9 @@
     <Compile Include="../SeatInterpolation.cs" />
     <Compile Include="../AuthorityPacing.cs" />
     <Compile Include="../EntityChecks.cs" />
+    <Compile Include="../ViewDelta.cs" />
+    <Compile Include="../ViewReplay/Checksum.cs" />
+    <Compile Include="../ViewReplay/ViewPoses.cs" />
     <Compile Include="$(Mod)/TABMP.MP/CmdKind.cs" />
     <Compile Include="$(Mod)/TABMP.Net/NetCommand.cs" />
   </ItemGroup>

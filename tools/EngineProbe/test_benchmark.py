@@ -9,7 +9,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from authority import START
-from benchmark import check_journal, intervals, main, prepare, read_commands, read_timings, summary, verify
+from benchmark import check_journal, intervals, main, prepare, read_commands, read_timings, read_view, summary, verify
 from check_replay import ROW
 from roundtrip import BATCH, COMMAND, ENTITY, HEADER
 
@@ -17,6 +17,13 @@ FIELDS = 'tick,player,kind,seq,dispatch_us,deferred_us,lookup_us,overlap_us,diag
 WARM = 'ORDER PREP enabled=1 methods=37 elapsedUs=12345'
 COLD = 'ORDER PREP enabled=0 methods=0 elapsedUs=0'
 SMOOTH = 'PACE SMOOTH advanced=1 maxLeadUs=7000'
+VIEW_FIELDS = 'tick,rows,bytes,encode_us,decode_us\n'
+VIEW_HASH = 3554543661169652019  # One all-zero entity.
+VIEW_KEY = struct.pack('<i4sqqQQi20x', 60, b'TMV1', 0, -1, 0, VIEW_HASH, 1)
+
+
+def copy_frame(tick):
+    return struct.pack('<i4sqqQQiBi', 45, b'TMV1', tick, tick-1, VIEW_HASH, VIEW_HASH, 1, 0, 1)
 
 
 def order(tick=1, player=1, kind=2, seq=1, payload=bytes(69)):
@@ -68,7 +75,8 @@ class BenchmarkTest(TestCase):
         cases = [([], ('0', '0', '0'), '0', WARM),
                  (['--workers', '2', '--baseline', '--paced'], ('2', '1', '1'), '0', COLD),
                  (['--workers', '2', '--cold'], ('2', '0', '0'), '1', COLD),
-                 (['--paced', '--smooth'], ('0', '0', '1'), '0', WARM)]
+                 (['--paced', '--smooth'], ('0', '0', '1'), '0', WARM),
+                 (['--paced', '--smooth', '--view-stream'], ('0', '0', '1'), '0', WARM)]
         for extra, expected, cold, prep in cases:
             def run(args, **kwargs):
                 work = args[3]
@@ -82,14 +90,22 @@ class BenchmarkTest(TestCase):
                 self.assertEqual(kwargs['env']['TABMP_PROBE_COLD'], cold)
                 smooth = '--smooth' in extra
                 self.assertEqual(kwargs['env']['TABMP_PROBE_SMOOTH'], str(int(smooth)))
+                view = '--view-stream' in extra
+                self.assertEqual(kwargs['env']['TABMP_PROBE_VIEW'], str(int(view)))
                 mode = ' '.join(f'{k}={v}' for k, v in zip(settings, values))
-                self.result(work, mode, prep + ('\n' + SMOOTH if smooth else ''))
+                replay = self.result(work, mode, prep + ('\n' + SMOOTH if smooth else ''))
+                if view:
+                    (replay / 'view.bin').write_bytes(VIEW_KEY + copy_frame(1))
+                    (replay / 'view.csv').write_text(VIEW_FIELDS + '0,1,60,30,1\n1,1,45,5,10\n')
 
             argv = ['benchmark', str(self.root), str(self.world), str(self.root), *extra]
-            with patch('sys.argv', argv), patch('benchmark.subprocess.run', run), redirect_stdout(StringIO()) as out:
+            with patch('sys.argv', argv), patch('benchmark.subprocess.run', run), redirect_stdout(StringIO()) as out, \
+                    patch.dict('os.environ', TABMP_PROBE_VIEW='1'):
                 main()
                 self.assertIn(prep, out.getvalue())
                 self.assertEqual(SMOOTH in out.getvalue(), '--smooth' in extra)
+                self.assertEqual('VIEW ticks=2 keyBytes=60 deltaAvgBytes=45.00 steadyFiveAt30Mbps=0.0588 '
+                                 'encodeP95Us=30 decodeP95Us=10' in out.getvalue(), '--view-stream' in extra)
                 self.assertIn('FIRST tick=1 player=1 kind=2 seq=1 dispatch_us=100', out.getvalue())
                 self.assertIn('MATCH ticks=2 orders=1', out.getvalue())
                 self.assertIn('work_tps=40.000 actual_tps=25.000', out.getvalue())
@@ -97,6 +113,60 @@ class BenchmarkTest(TestCase):
                 self.assertNotIn('INTERVAL', out.getvalue())
         self.assertEqual(len(list(self.root.glob('benchmark-*'))), len(cases))
         self.assertEqual((self.journal / 'hashes.bin').read_bytes(), self.hashes)
+
+    def test_view_requires_optimized_benchmark(self):
+        for option in ('--cold', '--baseline'):
+            argv = ['benchmark', str(self.root), str(self.world), str(self.root), '--view-stream', option]
+            with patch('sys.argv', argv), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as failure:
+                main()
+            self.assertEqual(failure.exception.code, 2)
+        self.assertEqual(list(self.root.glob('benchmark-*')), [])
+
+    def test_view_key_only_and_nearest_rank_p95(self):
+        for ticks in (1, 20):
+            packets = VIEW_KEY + b''.join(copy_frame(i) for i in range(1, ticks))
+            trace = VIEW_FIELDS + ''.join(f'{i},1,{45 if i else 60},{i},{(19-i)*10}\n' for i in range(ticks))
+            (self.root / 'view.bin').write_bytes(packets)
+            (self.root / 'view.csv').write_text(trace, encoding='utf-8-sig')
+            output = read_view(self.root, ticks)
+            if ticks == 1:
+                self.assertIn('deltaAvgBytes=0.00 steadyFiveAt30Mbps=0.0000 encodeP95Us=0 decodeP95Us=190', output)
+            else:
+                self.assertIn('deltaAvgBytes=45.00 steadyFiveAt30Mbps=0.0588 encodeP95Us=18 decodeP95Us=180', output)
+
+    def test_view_rejects_inconsistent_files_before_reporting_match(self):
+        work = self.root / 'work'
+        work.mkdir()
+        inputs = prepare(self.world, work)
+        replay = self.result(work, 'workers=2 baseline=0 paced=0', WARM)
+        packets = replay / 'view.bin'
+        timings = replay / 'view.csv'
+        trace = VIEW_FIELDS + '0,1,60,30,1\n1,1,45,5,10\n'
+        data = VIEW_KEY + copy_frame(1)
+        packets.write_bytes(data)
+        for bad in [trace.replace('bytes', 'length'), trace.replace('1,1,45', '0,1,45'),
+                    trace.replace('1,1,45', '1,2,45'), trace.replace('45', '44'), trace.replace('10', '-1'),
+                    trace.replace('10', '0.1'), trace.split('1,1,45')[0], trace + '2,1,45,1,2\n']:
+            timings.write_text(bad)
+            with self.subTest(trace=bad), redirect_stdout(StringIO()) as out, self.assertRaises(ValueError):
+                verify(work, *inputs, 2, False, False, view_stream=True)
+            self.assertNotIn('MATCH', out.getvalue())
+        timings.write_text(trace)
+        # Prefix, magic, tick, predecessor, both links of the hash chain, count.
+        for offset in [0, 4, 8, 16, 24, 32, 40, 64, 68, 72, 80, 88, 104]:
+            bad = bytearray(data)
+            bad[offset] ^= 1
+            packets.write_bytes(bad)
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                read_view(replay, 2)
+        for bad in [data[:2], data[:-1], data + b'x', data + copy_frame(2)]:
+            packets.write_bytes(bad)
+            with self.subTest(length=len(bad)), self.assertRaises(ValueError):
+                read_view(replay, 2)
+        with packets.open('wb') as stream:
+            stream.truncate(256*1024*1024 + 1)
+        with self.assertRaisesRegex(ValueError, 'size limits'):
+            read_view(replay, 2)
 
     def test_smoothing_requires_paced_optimized_engine_and_matching_log(self):
         for extra in ([], ['--paced', '--baseline']):

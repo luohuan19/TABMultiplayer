@@ -413,6 +413,34 @@ python3 -B extend.py "$game" /home/probe/start "$results" --from-start --ticks 1
 
 这个模式最少运行 240 帧。机器人使用固定种子 451，从第 10 帧起每隔 90 帧尝试移动、建造或训练研究，最后 60 帧停止请求。每次生成的指令在下一帧由席位 1 执行。是否有可行操作取决于单位和资源。没有产生有效指令时测试失败。看到 `SAMPLE verified` 表示这组新指令及其模拟结果可重现。它不能复原玩家原来下过的指令，也不能单凭实体数量判断尸潮强度。
 
+## 离线验证轻客户端的实体数据
+
+这是[轻客户端设计](../../docs/thin-client.zh-CN.md)的第一阶段。只用隔离测试开局，沿用上节的变量和新编译的测试副本。在 `tools/EngineProbe` 下运行。结果根目录必须独立，便于找到本次回放。
+
+```bash
+mkdir -p "$results"
+view_results=$(mktemp -d "$results/view-XXXXXXXX")
+python3 -B benchmark.py "$game" "$source_dir" "$view_results" --workers 4 --view-stream
+```
+
+确认出现 `VIEW` 和 `MATCH`。只支持优化后的基准，不能同时加 `--baseline` 或 `--cold`。引擎按帧编码，立即解码并逐行比较，在计时结束后写出 `view.bin` 和 `view.csv`。时间统计包含编码、解码和行校验。开启导出会改变测量开销，评估正常对局 TPS 时请关闭。Python 核对文件边界、帧头、哈希链和计时表，独立读取器还会解码并验证每一帧的内容。
+
+以下步骤只需 .NET 8 SDK、Python 和测试记录。示例的 480 要换成原记录的逻辑帧数。不要把 `view.bin` 发给玩家，它包含未经战争迷雾过滤的位置。
+
+```bash
+replay=( "$view_results"/benchmark-*/replay-*/view.bin )
+test "${#replay[@]}" -eq 1 && test -f "${replay[0]}" || exit 1
+dotnet build ViewReplay -c Release
+dll=ViewReplay/bin/Release/net8.0/ViewReplay.dll
+dotnet "$dll" "${replay[0]}" 480
+dotnet "$dll" "${replay[0]}" 480 --poses 11
+python3 -B view_fanout.py "$dll" "${replay[0]}" 480 --tps 30
+```
+
+读取器也接受标准输入 `-`。单次采集上限 256 MiB、100,000 帧，每包上限 8 MiB、262,144 行。五进程测试按目标节奏向五个本机管道发送相同的记录，等待全部进程结束并核对末帧，省略 `--tps` 时不限速。该测试没有网络、游戏绘制或独立的慢席位调度，无法测量玩家 FPS。`steadyFiveAt30Mbps` 用平均增量包加四字节长度前缀推算，排除首包和传输协议开销。
+
+`--poses 11` 假设每秒均匀到达 11 次逻辑更新，以 80 Hz 的虚拟时钟计算单位位置。可将 11 换成 1～80 内的整数。`acceptP95Us` 是单次更新合并实体的 P95 耗时，`sampleP95Us` 是每次采样生成全部显示坐标的 P95 耗时，单位均为微秒。该过程只测 CPU 运算，不实际等待或调用显卡。
+
 ## 在 Linux 上复测无头回放
 
 使用已装好 Wine 和微软 .NET Framework 4.8 的独立 64 位测试前缀。在不挂载个人目录、不对外联网的测试容器中运行。验证机使用 Wine 9 和默认的 `Z:` 盘映射。只使用你自己的游戏和录制副本，不要传入正式存档。测试会写入测试账户的临时存档槽和录制目录中的新回放子目录。

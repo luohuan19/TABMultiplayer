@@ -354,6 +354,7 @@ static partial class Program
         SeatFrameLimiterTests.Run();
         SeatInterpolationTests.Run();
         EntityTests.Run();
+        ViewDeltaTests.Run();
         RoomChecks();
         MayorCodec();
         MayorElections();
@@ -414,6 +415,6 @@ static partial class Program
         });
 
         SixSeats();
-        Console.WriteLine("PASS  authority and seat pacing, entity checks, authority protocol, room preflight and admission, desktop seats, malformed input, duplicate and six-seat backlog checks");
+        Console.WriteLine("PASS  authority and seat pacing, entity checks, view deltas, authority protocol, room preflight and admission, desktop seats, malformed input, duplicate and six-seat backlog checks");
     }
 }

@@ -3,14 +3,9 @@ using System.Linq;
 using TABMP.MP;
 using TABMP.Sim;
 
-// The production row also contains type and position data. The ordering
-// decision must depend solely on the ID, without reading past the live count.
+// Only the fields used by the isolated entity and view tests.
 namespace TABMP.Sim
 {
-    internal static class Checksum
-    {
-        internal struct Row { internal ulong Id; }
-    }
     internal static class TilePhase
     {
         internal sealed class Tile { internal int Count; }
