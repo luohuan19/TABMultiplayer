@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 if [[ ( $# != 3 && $# != 4 ) || ! $3 =~ ^[1-9][0-9]{0,5}$ ]] || (( 10#$3 > 100000 )); then
-    echo "Usage: $0 GAME_DIRECTORY RECORDING_COPY TICKS [--fast|--record|--capture|--resume|--recover] (1..100000)" >&2
+    echo "Usage: $0 GAME_DIRECTORY RECORDING_COPY TICKS [--fast|--record|--capture|--resume|--recover|--authority] (1..100000)" >&2
     exit 2
 fi
 
@@ -14,7 +14,7 @@ ticks=$3
 start=0
 case ${4:-} in
     '') export TABMP_ENGINE_PROBE=headless ;;
-    --fast|--record|--capture|--recover|--resume) export TABMP_ENGINE_PROBE="headless-${4:2}" ;;
+    --fast|--record|--capture|--recover|--resume|--authority) export TABMP_ENGINE_PROBE="headless-${4:2}" ;;
     *) echo 'Unknown probe mode' >&2; exit 2 ;;
 esac
 if [[ ${4:-} == --resume || ${4:-} == --recover ]]; then
@@ -29,12 +29,22 @@ bin=$(cd "${TABMP_PROBE_BIN:-$here}" && pwd -P)
 exe='They Are Billions Unofficial Multiplayer Mod.exe'
 : "${WINEPREFIX:?Set WINEPREFIX to the test prefix with .NET Framework 4.8 installed}"
 inputs=("$recording"/session.zx{sav,check})
+timeout_base=240
 if [[ ${4:-} == --record ]]; then
     if [[ -n $(find "$recording" -mindepth 1 -maxdepth 1 ! -name session.zxsav ! -name session.zxcheck -print -quit) ]]; then
         echo 'Record only into a fresh copy of the save pair' >&2
         exit 2
     fi
     args=(--record --bot-seed 451 --continue)
+elif [[ ${4:-} == --authority ]]; then
+    if [[ ! ${TABMP_PROBE_SLOT:-} =~ ^[0-6]$ || ! ${TABMP_PROBE_PLAYERS:-} =~ ^[2-6]$ ]] ||
+       (( ticks < 240 || TABMP_PROBE_SLOT > TABMP_PROBE_PLAYERS )); then
+        echo 'Use authority.py to start a bounded group' >&2
+        exit 2
+    fi
+    inputs+=("$recording"/{header.txt,start.bin,grid.bin})
+    args=(--bot-seed "$((450 + TABMP_PROBE_SLOT))" --replay)
+    timeout_base=480
 else
     inputs+=("$recording"/{header.txt,hashes.bin})
     args=(--replay)
@@ -45,7 +55,7 @@ for file in "$bin/$exe" "$bin/TABMP.Multiplayer.dll" "$game/TheyAreBillions.exe"
         exit 2
     fi
 done
-if [[ ${4:-} != --record ]] && (( $(stat -c %s "$recording/hashes.bin") < ticks * 528 )); then
+if [[ ${4:-} != --record && ${4:-} != --authority ]] && (( $(stat -c %s "$recording/hashes.bin") < ticks * 528 )); then
     echo "Recording contains fewer than $ticks complete checksums" >&2
     exit 2
 fi
@@ -57,7 +67,7 @@ instance=probe$(date +%s)$$
 cd "$bin"
 # The default Wine Z: mapping points at the Linux filesystem root.
 status=0
-timeout -k 5s "$((240 + ticks / 10))s" wine "$exe" --auto --unattended \
+timeout -k 5s "$((timeout_base + ticks / 10))s" wine "$exe" --auto --unattended \
     --game-dir "Z:${game//\//\\}" --window 800x600 --instance "$instance" \
     "${args[@]}" "Z:${recording//\//\\}" --max-ticks "$ticks" --ticks-per-frame 1 --no-draw-trace || status=$?
 if [[ ${4:-} == --record ]]; then
@@ -76,4 +86,5 @@ fi
 log="$bin/logs/TABMP_replay_woven_$instance.log"
 cp "$log" "${results[0]%/*}/probe-replay.log"
 if (( status )); then exit "$status"; fi
+if [[ ${4:-} == --authority ]]; then exit 0; fi  # authority.py compares independent runs.
 python3 "$here/check_replay.py" "$recording/hashes.bin" "${results[0]}" "$ticks" --start "$start" --headless-log "$log"

@@ -25,7 +25,7 @@ def prepare(root):
 
     lab = project / 'mod' / 'TABMP.LS2'
     (lab / 'TABMP' / 'Boot.cs').write_text(prefix + anchor + body, encoding='utf-8')
-    for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation'):
+    for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe', 'AuthorityWire'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -35,6 +35,32 @@ def prepare(root):
         raise ValueError('Expected one Bot declaration')
     bot.write_text(text.replace('public static class Bot\n', 'public static partial class Bot\n'),
                    encoding='utf-8')
+
+    # Reuse the normal save loader and HUD builders. Streaming starts with no
+    # recorded commands or hashes and releases only one completed tick at a time.
+    session = lab / 'TABMP.MP' / 'Session.cs'
+    text = session.read_text(encoding='utf-8')
+    for anchor, extra in [
+        ('_lastTick = ((_refHashes.Count == 0) ? (-1) : _refHashes.Keys.Max());',
+         'if (ReplayClock.Streaming) _lastTick = Cfg.MaxTicks - 1;'),
+        ('public void QueueCommand(CmdKind kind, byte[] data)\n\t{',
+         'if (ProbeSubmit != null) { ProbeSubmit(kind, data); return; }'),
+    ]:
+        if text.count(anchor) != 1:
+            raise ValueError(f'Expected one Session hook for {anchor}')
+        text = text.replace(anchor, anchor + '\n\t\t' + extra)
+    session.write_text(text, encoding='utf-8')
+
+    # A desktop frame overlaps the logic task with drawing. This clock never
+    # draws and immediately waits for each tick, so avoid a thread handoff.
+    # Leave normal replay unchanged as an independent check of the journal.
+    driver = lab / 'TABMP.Sim' / 'Driver.cs'
+    text = driver.read_text(encoding='utf-8')
+    task = 'Task task = Task.Factory.StartNew(delegate'
+    if text.count(task) != 1:
+        raise ValueError('Expected one game logic task')
+    inline = 'if (ReplayClock.Streaming) { RunTick(g, i); return true; }'
+    driver.write_text(text.replace(task, inline + '\n\t\t' + task), encoding='utf-8')
 
     # The generic object reader only creates value types. The engine's AI
     # snapshot is a class. Supply that specific destination during restore,

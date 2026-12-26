@@ -74,6 +74,9 @@ class IsolatedBuild(TestCase):
                         'mod/TABMP.LS2.Launcher/TABMP.LS2.Launcher.csproj',
                         'tools/EngineProbe/SceneDrawProbe.cs', 'tools/EngineProbe/NullPlatform.cs',
                         'mod/TABMP.LS2/TABMP.MP/Bot.cs', 'mod/TABMP.LS2/TABMP.Sim/DeepState.cs',
+                        'mod/TABMP.LS2/TABMP.MP/Session.cs', 'tools/EngineProbe/AuthorityProbe.cs',
+                        'mod/TABMP.LS2/TABMP.Sim/Driver.cs',
+                        'tools/EngineProbe/AuthorityWire.cs',
                         'tools/EngineProbe/ProbeRecording.cs',
                         'tools/EngineProbe/Continuation.cs', 'tools/EngineProbe/ReplayClock.cs'):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -86,6 +89,15 @@ class IsolatedBuild(TestCase):
             self.assertTrue((mod / 'NullPlatform.cs').exists())
             self.assertTrue((mod / 'ProbeRecording.cs').exists())
             self.assertTrue((mod / 'Continuation.cs').exists())
+            self.assertTrue((mod / 'AuthorityWire.cs').exists())
+            self.assertTrue((mod / 'AuthorityProbe.cs').exists())
+            session = Path('TABMP.MP/Session.cs')
+            for hook in ('ReplayClock.Streaming', 'ProbeSubmit'):
+                self.assertIn(hook, (mod / session).read_text())
+                self.assertNotIn(hook, (root / 'mod/TABMP.LS2' / session).read_text())
+            driver = Path('TABMP.Sim/Driver.cs')
+            self.assertIn('if (ReplayClock.Streaming) { RunTick(g, i); return true; }', (mod / driver).read_text())
+            self.assertNotIn('ReplayClock.Streaming', (root / 'mod/TABMP.LS2' / driver).read_text())
             deep = Path('TABMP.Sim/DeepState.cs')
             self.assertIn('ReplayClock.RestoringCheckpoint ?', (mod / deep).read_text())
             self.assertNotIn('ReplayClock', (root / 'mod/TABMP.LS2' / deep).read_text())

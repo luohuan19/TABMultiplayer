@@ -1,0 +1,59 @@
+"""Regression tests for the checks applied to real loopback engine runs."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+
+from authority import START, prepare_seat, progress, verify_orders
+
+
+class AuthorityTest(TestCase):
+    def test_only_starting_state_is_available(self):
+        with TemporaryDirectory() as directory:
+            room = Path(directory)
+            source = room / 'reference'
+            source.mkdir()
+            for name in (*START, 'commands.bin', 'hashes.bin', 'camera.bin', 'globals.bin'):
+                (source / name).write_bytes(name.encode())
+            for slot in range(3):
+                seat = prepare_seat(source, room, slot)
+                self.assertEqual(set(START), {f.name for f in seat.iterdir()})
+                for name in START:
+                    self.assertFalse((source / name).samefile(seat / name))
+            with self.assertRaises(FileExistsError):
+                prepare_seat(source, room, 1)
+
+    def test_stall_needs_another_client_and_recovery(self):
+        rows = [[t, t*33, t-1, 100 if 101 <= t <= 115 else t-1] for t in range(300)]
+        a, b, healthy, caught = progress(rows, 300, 2)
+        self.assertEqual((a[0], b[0], healthy, caught[0]), (101, 115, 14, 116))
+        for broken in (rows[:-1], rows[:20]+rows[21:]+[rows[-1]],
+                       [[t, ms, y, y] for t, ms, x, y in rows],
+                       [[t, ms, x, x] for t, ms, x, y in rows],
+                       [[t, ms, x, min(100, y)] for t, ms, x, y in rows],
+                       [[t, ms, x, 300 if t == 120 else y] for t, ms, x, y in rows],
+                       [[t, ms, x, 100 if t == 120 else y] for t, ms, x, y in rows]):
+            with self.assertRaises(ValueError):
+                progress(broken, 300, 2)
+
+    def test_orders_must_have_an_origin_and_exactly_one_dispatch_per_engine(self):
+        events = [(11, 1, 2, 1), (21, 2, 2, 2)]
+        dispatch = ''.join(f'PROBE HUD tick={t} player={s} kind={k} seq={seq}\n'
+                           for t, s, k, seq in events)
+        server = dispatch + ''.join(
+            f'AUTH ACCEPT tick={t} slot={s} request=1 seq={seq} kind={k}\n'
+            f'AUTH FINAL slot={s} ack=299 duplicates=1 failure=none\n'
+            for t, s, k, seq in events)
+        clients = [dispatch + f'AUTH REQUEST slot={s} request=1 seen={t-1} kind={k}\n'
+                   + f'AUTH RESPONSE seq={seq} elapsedMs=10\n'
+                   for t, s, k, seq in events]
+        verify_orders([server, *clients], events, 300)
+        for key, wrong in (('ack=299', 'ack=298'), ('duplicates=1', 'duplicates=0'),
+                           ('failure=none', 'failure=timeout'), ('request=1', 'request=2'),
+                           ('seq=1', 'seq=2')):
+            with self.assertRaises(ValueError):
+                verify_orders([server.replace(key, wrong), *clients], events, 300)
+        for bad in (clients[1], clients[0] + dispatch, dispatch, clients[0].replace('seen=10', 'seen=11'),
+                    clients[0].replace('RESPONSE seq=1', 'RESPONSE seq=2')):
+            with self.assertRaises(ValueError):
+                verify_orders([server, bad, clients[1]], events, 300)

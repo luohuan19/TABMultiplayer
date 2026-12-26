@@ -29,7 +29,7 @@ def compare(reference, replay, ticks, *, start=0):
         raise ValueError(f'Unexpected extra replay data after tick {ticks-1}')
 
 
-def check_clock(log, ticks, strict_images=False, *, recording=False, start=0):
+def check_clock(log, ticks, strict_images=False, *, recording=False, start=0, slot=None):
     """Require an actual headless run, not an ordinary replay with a matching hash."""
     takeovers = re.findall(r'CLOCK PROBE took over at (\d+),', log)
     if not 0 <= start < ticks or takeovers != [str(start)] or 'HEADLESS platform selected' not in log:
@@ -47,6 +47,8 @@ def check_clock(log, ticks, strict_images=False, *, recording=False, start=0):
         raise ValueError('Clock did not advance through the entire requested range')
     result = (f'PROBE SAVED ticks={ticks} elapsedMs=' if recording else
               f'Replay finished: MATCH: all {ticks - start} compared ticks ')
+    if slot is not None:
+        result = f'AUTH COMPLETE ticks={ticks} slot={slot}'
     if 'DIVERGED at tick' in log or result not in log:
         raise ValueError('No matching final result')
     elapsed = int(samples[-1][2])

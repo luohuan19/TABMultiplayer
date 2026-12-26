@@ -20,6 +20,7 @@ internal static class ReplayClock
     static bool recording;
     static bool capture, resume, recover;
     internal static bool RestoringCheckpoint => resume;
+    internal static bool Streaming { get; private set; }
 
     public static void Install(Config cfg)
     {
@@ -28,13 +29,17 @@ internal static class ReplayClock
         capture = mode == "headless-capture";
         resume = mode == "headless-resume";
         recover = mode == "headless-recover";
-        headless = recording || capture || resume || recover || mode == "headless" || mode == "headless-fast";
+        Streaming = mode == "headless-authority";
+        headless = Streaming || recording || capture || resume || recover || mode == "headless" || mode == "headless-fast";
         if (!headless && mode != "clock" && mode != "clock-fast") return;
         if (cfg.Mode != (recording ? Mode.Record : Mode.Replay) || cfg.MaxTicks <= 0 || cfg.MaxTicks > 100000 ||
             cfg.LiveInput || cfg.CameraJitter != 0 || !cfg.QuitAtEnd || cfg.ResultDialog)
             throw new InvalidOperationException("The clock probe requires a bounded unattended offline run.");
         if (recording) ProbeRecording.Validate(cfg);
-        accelerated = capture || resume || recover || mode == "clock-fast" || mode == "headless-fast";
+        if (Streaming && (cfg.MaxTicks < 240 || cfg.ChecksumInterval != 1 || cfg.Bot ||
+                          cfg.TwoProcess || !string.IsNullOrEmpty(cfg.Reference)))
+            throw new InvalidOperationException("Authority probe requires a fresh baseline and per-tick checksums.");
+        accelerated = Streaming || capture || resume || recover || mode == "clock-fast" || mode == "headless-fast";
         // Session.Pump can make the level ready in the middle of a desktop
         // frame. Keep pacing on there so Step only establishes its time anchor.
         // Enabling fast replay early lets that frame consume tick zero.
@@ -92,6 +97,11 @@ internal static class ReplayClock
         if (headless) NullPlatform.Report();
         var timer = Stopwatch.StartNew();
         Log.Info($"CLOCK PROBE took over at {first}, thread={Thread.CurrentThread.ManagedThreadId}");
+        if (Streaming)
+        {
+            Session.Instance.RunAuthorityProbe(game, limit);
+            return;
+        }
         while (Session.LockstepRunning && ReferenceEquals(game, DXGame.Current))
         {
             Driver.OnFrame(game);

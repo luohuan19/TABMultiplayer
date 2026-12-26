@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Mod>../../../mod/TABMP.LS2</Mod>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../AuthorityWire.cs" />
+    <Compile Include="$(Mod)/TABMP.MP/CmdKind.cs" />
+    <Compile Include="$(Mod)/TABMP.Net/NetCommand.cs" />
+  </ItemGroup>
+</Project>
