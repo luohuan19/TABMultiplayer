@@ -45,6 +45,50 @@ class RoomTest(TestCase):
         self.assertEqual(output.getvalue(), 'TAKEN  2\nTAKEN  1\n')
         self.assertFalse(pending)
 
+    def test_host_can_return_while_waiting_for_another_seat(self):
+        self.ticket(2)
+        output = StringIO()
+        pending = {1, 2}
+        vacant = self.root / 'host.vacant'
+        with redirect_stdout(output):
+            room.report_admissions(self.root, pending)
+            vacant.write_bytes(b'1')
+            room.report_admissions(self.root, pending)
+            room.report_admissions(self.root, pending)
+            self.assertEqual(pending, {1, 2})
+            vacant.unlink()
+            room.report_admissions(self.root, pending)
+        self.assertEqual(output.getvalue(), 'TAKEN  1\nVACANT  1\nTAKEN  1\n')
+        self.assertEqual(pending, {2})
+
+    def test_cancellation_requires_an_explicit_engine_ack_before_start(self):
+        marker = self.root / 'cancelled'
+        self.assertFalse(room.lobby_cancelled(self.root))
+        marker.write_bytes(b'1\n')
+        self.assertFalse(room.lobby_cancelled(self.root))
+        marker.write_bytes(b'1')
+        self.assertTrue(room.lobby_cancelled(self.root))
+        (self.root / 'started').write_bytes(b'1')
+        self.assertFalse(room.lobby_cancelled(self.root))
+
+    def test_cancelled_lobby_has_no_replay_and_releases_tickets(self):
+        prefix = self.source / 'prefix'
+        prefix.mkdir()
+        (prefix / 'system.reg').touch()
+        self.ticket(1)
+        engine = Mock()
+        engine.poll.side_effect = [None, 20]
+        engine.wait.return_value = 20
+        output = StringIO()
+        with (patch.dict(os.environ, WINEPREFIX=str(prefix), TABMP_CLOUD_STORAGE='managed'),
+              patch.object(authority, 'clone', side_effect=self.clone),
+              patch('subprocess.Popen', return_value=engine), patch('subprocess.run'),
+              patch.object(room, 'lobby_cancelled', return_value=True), redirect_stdout(output)):
+            self.assertFalse(room.run(self.root, self.source, self.root, 300, 1))
+        self.assertIn('CANCELLED', output.getvalue().splitlines())
+        self.assertFalse((self.root / 'seats').exists())
+        self.assertFalse((self.root / 'seat-1.txt').exists())
+
     def ticket(self, slot, port=34567, token=None):
         token = token or str(UUID(int=slot))
         path = self.root / f'seat-{slot}.txt'

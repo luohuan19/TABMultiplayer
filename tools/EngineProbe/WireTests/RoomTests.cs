@@ -175,6 +175,75 @@ static partial class Program
             foreach (var peer in peers) peer?.Dispose();
         }
 
+        // A cancelled waiting room must reject the remaining connections.
+        // The first socket stays mid-handshake while the host authenticates.
+        using (var cancel = new CancellationTokenSource())
+        {
+            var waiting = new Peer[2];
+            var admission = Task.Run(() =>
+            {
+                try
+                {
+                    AdmitRoom(listener, tickets, waiting, 111, world, ticks, slot => Require(slot == 1),
+                        recover: true, checkLobby: () => cancel.Token.ThrowIfCancellationRequested());
+                    throw new Exception("Cancelled lobby started a game");
+                }
+                catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+                finally { foreach (var peer in waiting) peer?.Dispose(); }
+            });
+            try
+            {
+                using var stalled = Connect();
+                using var host = Connect();
+                JoinSeat(host, tickets[0], 111, world, ticks, 1, 2);
+                cancel.Cancel();
+                Require(admission.Wait(3000));
+                Require(waiting[0] != null && waiting[1] == null);
+                Require(stalled.GetStream().ReadByte() == -1 && host.GetStream().ReadByte() == -1);
+            }
+            finally { cancel.Cancel(); }
+        }
+
+        // Only a disconnected host can reclaim slot 1 before tick zero.
+        // Queue a cancellation at the exact point the final guest is admitted.
+        // The lobby must already have stopped processing cancellation requests.
+        using (var cancel = new CancellationTokenSource())
+        {
+            var waiting = new Peer[2];
+            int hosts = 0, departures = 0;
+            var admission = Task.Run(() => AdmitRoom(listener, tickets, waiting, 111, world, ticks,
+                slot =>
+                {
+                    if (slot == 1) hosts++;
+                    else cancel.Cancel();
+                },
+                recover: true, checkLobby: () => cancel.Token.ThrowIfCancellationRequested(),
+                hostLeft: () => Interlocked.Increment(ref departures)));
+            try
+            {
+                using (var host = Connect())
+                {
+                    JoinSeat(host, tickets[0], 111, world, ticks, 1, 2);
+                    using var duplicate = Connect();
+                    Deny(() => JoinSeat(duplicate, tickets[0], 111, world, ticks, 1, 2), "已被使用");
+                }
+                Require(SpinWait.SpinUntil(() => Volatile.Read(ref departures) == 1, 3000));
+                Check(tickets[0], 1, module);
+                using var replacement = Connect();
+                JoinSeat(replacement, tickets[0], 111, world, ticks, 1, 2);
+                Deny(() => Check(tickets[0], 1, module), "已被使用");
+                using var guest = Connect();
+                JoinSeat(guest, tickets[1], 111, world, ticks, 2, 2);
+                Require(admission.Wait(3000) && cancel.IsCancellationRequested);
+                Require(hosts == 2 && departures == 1 && waiting[0] != null && waiting[1] != null);
+            }
+            finally
+            {
+                cancel.Cancel();
+                foreach (var peer in waiting) peer?.Dispose();
+            }
+        }
+
         // A fresh launcher should be warned when little loading time is left.
         // A player who already loaded can still use the remaining window.
         var last = new Peer[1];

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installed as tools/cloud-host-v39.sh on the host. SSH stdout is either a
+# Installed as tools/cloud-host-v391.sh on the host. SSH stdout is either a
 # single archive or status markers, never Docker or room logs.
 set -euo pipefail
 umask 077
@@ -16,7 +16,7 @@ action=${1:-}
 id=${2:-}
 [[ $id =~ ^[0-9a-f]{32}$ ]] || fail '无效的存档 ID。'
 case $action in
-    upload|new|verify|save|fetch|collect|status|pause|resume|finish) [[ $# == 2 ]] || fail '无效的请求。' ;;
+    upload|new|verify|save|fetch|collect|status|pause|resume|finish|cancel) [[ $# == 2 ]] || fail '无效的请求。' ;;
     start)
         [[ ( $# == 4 || $# == 6 || ( $# == 7 && $7 == 1 ) ||
              ( $# == 8 && $7 =~ ^[01]$ && $8 =~ ^[012]$ ) ||
@@ -111,7 +111,7 @@ with open(sys.argv[1], "xb") as stream:
         setsid --wait bash -c '
             cleanup() { rm -f -- "cloud/$TABMP_CLOUD_ID/password"; }
             trap cleanup EXIT
-            bash tools/try-room-v39.sh "$@"
+            bash tools/try-room-v391.sh "$@"
         ' cloud-room "$3" "$4" --public </dev/null >"$output" 2>&1 &
     worker=$!
     trap 'rm -f -- "$output"' EXIT
@@ -121,7 +121,7 @@ with open(sys.argv[1], "xb") as stream:
     tail -n +1 --follow --sleep-interval=.1 --pid="$worker" "$output" |
         while IFS= read -r line; do
             case $line in
-                TABMP_READY|TABMP_FINAL) printf '%s\n' "$line" ;;
+                TABMP_READY|TABMP_FINAL|TABMP_CANCELLED) printf '%s\n' "$line" ;;
                 TABMP_CODE\ *)
                     if [[ ${9:-0} == 1 && $line =~ ^TABMP_CODE\ [1-9][0-9]{7}$ ]]; then
                         printf '%s\n' "$line"
@@ -164,7 +164,13 @@ if [[ $action == status ]]; then
                 fail '房间尚未就绪，请稍后重试。'
             fi
         fi
-        echo TABMP_CLOSED
+        if [[ -e $base/cancelled || -L $base/cancelled ]]; then
+            regular "$base/cancelled" && [[ $(stat -c %s "$base/cancelled") == 1 && $(<"$base/cancelled") == 1 ]] ||
+                fail '无法确认取消开房的状态。'
+            echo TABMP_CANCELLED
+        else
+            echo TABMP_CLOSED
+        fi
         exit 0
     fi
 fi
@@ -202,6 +208,7 @@ inside() {
 if [[ $action == status ]]; then
     state=$(inside 10 '
         if [[ -e finish.request || -e finished ]]; then echo TABMP_ENDING
+        elif [[ -f cancelled && ! -L cancelled && $(stat -c %s cancelled) == 1 && $(<cancelled) == 1 ]]; then echo TABMP_ENDING
         elif [[ ! -f started || -L started || $(stat -c %s started) != 1 || $(<started) != 1 ]]; then echo TABMP_LOBBY
         else
             if [[ -f paused && ! -L paused ]]; then printf TABMP_PAUSED; else printf TABMP_RUNNING; fi
@@ -217,7 +224,56 @@ if [[ $action == status ]]; then
     fi
     printf '%s\nTABMP_OPTIONS %s\n' "${state%_FAILED}" "$options"
     if [[ -n $code ]]; then printf 'TABMP_CODE %s\n' "$code"; fi
+    # The host may leave and reclaim seat 1 more than once before game start.
+    if [[ $state == TABMP_LOBBY ]] && regular "$room/room.log" &&
+        awk '/^TAKEN  1$/ {taken=1} /^VACANT  1$/ {taken=0} END {exit !taken}' "$room/room.log"; then
+        echo TABMP_HOST_TAKEN
+    fi
     if [[ $state == *_FAILED ]]; then echo TABMP_FINISH_FAILED; fi
+    exit 0
+fi
+
+if [[ $action == cancel ]]; then
+    # Only the admission loop may decide whether the lobby is still open.
+    # Never stop Docker based on an earlier status reply or a missing file.
+    inside 10 '
+        umask 077
+        set -C
+        mark() {
+            [[ -f $1 && ! -L $1 && -O $1 && $(stat -c "%s %h" "$1") == "1 1" && $(<"$1") == 1 ]]
+        }
+        waiting() {
+            [[ ! -e started && ! -L started && ! -e finished && ! -L finished &&
+                ! -e finish.request && ! -L finish.request ]]
+        }
+        clear_request() {
+            if mark cancel.request; then unlink cancel.request; fi
+        }
+        trap clear_request EXIT
+        waiting || exit 2
+        if [[ -e cancelled || -L cancelled ]]; then mark cancelled || exit 2; exit 0; fi
+        if [[ -e cancel.request || -L cancel.request ]]; then
+            mark cancel.request
+        else
+            [[ ! -e cancel.request.tmp && ! -L cancel.request.tmp ]] || exit 1
+            printf 1 >cancel.request.tmp
+            mv -T cancel.request.tmp cancel.request
+        fi
+        while (( SECONDS < 5 )); do
+            waiting || exit 2
+            if mark cancelled; then exit 0; fi
+            sleep .1
+        done
+        exit 2
+    ' >/dev/null || {
+        result=$?
+        # Cleanup can retire the container before docker exec returns. The
+        # runner logs this line only after receiving the engine acknowledgement.
+        # An explicit lobby refusal (2) always takes precedence.
+        [[ $result != 2 ]] && regular "$room/room.log" && grep -qxF CANCELLED "$room/room.log" ||
+            fail '请确认房间状态，对局开始后请使用保存并结束房间。'
+    }
+    echo TABMP_ENDING
     exit 0
 fi
 

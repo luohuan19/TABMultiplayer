@@ -171,7 +171,8 @@ internal static class AuthorityWire
 
     internal static void AdmitRoom(TcpListener listener, Guid[] tickets, Peer[] peers, ulong seed, byte[] initial,
                                    long limit, Action<int> admitted, int timeoutMs = RoomMs,
-                                   bool recover = false, CancellationToken? listening = null)
+                                   bool recover = false, CancellationToken? listening = null,
+                                   Action checkLobby = null, Action hostLeft = null)
     {
         const int maxPending = MaxPlayers * 4;
         var pending = new List<Greeting>(maxPending);
@@ -180,9 +181,22 @@ internal static class AuthorityWire
         try
         {
             bool reconnect = listening.HasValue;
+            // Nobody has simulated a tick or started a peer reader yet. A
+            // disconnected host can therefore re-load the original world.
+            // Never replace a live peer, a guest, or a running game's peer.
+            void ReleaseHost()
+            {
+                if (reconnect || hostLeft == null || peers[0]?.LobbyDisconnected != true) return;
+                peers[0].Dispose();
+                peers[0] = null;
+                count--;
+                hostLeft();
+            }
             while (count < peers.Length && listening?.IsCancellationRequested != true)
             {
                 if (!reconnect && clock.ElapsedMilliseconds >= timeoutMs) throw new TimeoutException("Room expired");
+                if (!reconnect) checkLobby?.Invoke();
+                ReleaseHost();
                 while (pending.Count < maxPending && listener.Pending())
                 {
                     var socket = listener.AcceptTcpClient();
@@ -221,7 +235,12 @@ internal static class AuthorityWire
                     peers[index] = new Peer(entry.Socket, (byte)(index + 1), limit, room: true, players: peers.Length,
                                             recoveryKey: recover ? entry.RecoveryKey : Guid.Empty);
                     admitted(index + 1);
-                    if (++count == peers.Length) break;
+                    count++;
+                    if (count == peers.Length)
+                    {
+                        ReleaseHost();
+                        if (count == peers.Length) break;
+                    }
                 }
                 if (count < peers.Length) Thread.Sleep(reconnect && pending.Count == 0 ? 50 : 5);
             }
@@ -542,6 +561,17 @@ internal static class AuthorityWire
         internal string Failure => Volatile.Read(ref failure);
         internal int Duplicates => Volatile.Read(ref duplicates);
         internal int PendingVoteReplies => heartbeats.Count;
+
+        // A silent socket is expected in the lobby. Only a confirmed EOF or
+        // transport error allows the authority to retire this connection.
+        internal bool LobbyDisconnected
+        {
+            get
+            {
+                try { return socket.Client.Poll(0, SelectMode.SelectRead) && socket.Available == 0; }
+                catch (SocketException) { return true; }
+            }
+        }
 
         internal Peer(TcpClient client, byte player, long ticks, bool room = false, int players = MaxPlayers, Guid recoveryKey = default)
         {

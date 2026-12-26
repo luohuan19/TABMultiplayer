@@ -20,6 +20,7 @@ public sealed partial class Session
 {
     Action<CmdKind, byte[]> ProbeSubmit;
     static readonly bool PlayerRoom = Environment.GetEnvironmentVariable("TABMP_AUTHORITY_ROOM") == "1";
+    sealed class LobbyCancelled : OperationCanceledException { }
 
     internal void RunAuthorityProbe(DXGame game, long limit)
     {
@@ -37,8 +38,18 @@ public sealed partial class Session
         byte[] initial = StartingWorld(loaded);
         Log.Info($"AUTH READY slot={slot} players={players} start={loaded.Hash:X16}");
         Log.Info($"AUTH ENGINE slot={slot} optimized={ReplayClock.Optimize} workers={AuthorityBenchmark.Workers}");
-        if (slot == 0) limit = Serve(game, room, players, initial, limit);
-        else Follow(game, room, slot, players, initial, limit);
+        try
+        {
+            if (slot == 0) limit = Serve(game, room, players, initial, limit);
+            else Follow(game, room, slot, players, initial, limit);
+        }
+        catch (LobbyCancelled)
+        {
+            Log.Info("AUTH LOBBY CANCELLED");
+            Diag.Shutdown("host cancelled the lobby");
+            Environment.Exit(20);
+            return;
+        }
 
         NullPlatform.Report();
         ProbeRecording.Replayed(this);
@@ -132,16 +143,43 @@ public sealed partial class Session
                 if (password != null) tickets[i] = RoomPassword.Bind(tickets[i], password);
                 File.Move(ticket + ".tmp", ticket);
             }
+            bool managed = PlayerRoom && !string.IsNullOrEmpty(CloudDirectory);
+            string vacant = Path.Combine(room, "host.vacant");
+            var clock = Stopwatch.StartNew();
+            long nextCheck = 0;
+            void CheckLobby()
+            {
+                // Cancellation and committing the last seat run on one thread.
+                // A request racing with the start can never stop a live game.
+                if (clock.ElapsedMilliseconds < nextCheck) return;
+                nextCheck = clock.ElapsedMilliseconds + 100;
+                string request = Path.Combine(CloudDirectory, "cancel.request");
+                if (!File.Exists(request)) return;
+                try
+                {
+                    if (new FileInfo(request).Length != 1 || File.ReadAllText(request, MarkerEncoding) != "1") return;
+                }
+                catch (FileNotFoundException) { return; }
+                Mark(Path.Combine(CloudDirectory, "cancelled"), "1");
+                throw new LobbyCancelled();
+            }
             int joined = 0;
+            void HostLeft()
+            {
+                joined--;
+                Mark(vacant, "1");
+                Log.Info($"AUTH LOBBY HOST LEFT joined={joined}/{peers.Length}");
+            }
             void Admitted(int slot)
             {
                 joined++;
                 File.Delete(TicketPath(room, slot));
+                if (managed && slot == 1) File.Delete(vacant);
                 Log.Info($"AUTH ADMITTED slot={slot} joined={joined}/{peers.Length}");
             }
             if (PlayerRoom)
                 AuthorityWire.AdmitRoom(listener, tickets, peers, SimContext.SessionSeed, initial, limit, Admitted,
-                    recover: true);
+                    recover: true, checkLobby: managed ? CheckLobby : null, hostLeft: managed ? HostLeft : null);
             else
                 AdmitLoopback(listener, tickets, peers, initial, limit, Admitted);
             foreach (var peer in peers) peer.Start();

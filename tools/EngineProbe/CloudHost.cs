@@ -58,16 +58,17 @@ internal sealed class CloudHost : Form
     readonly Button attach = new Button { Text = "接管已有房间", AutoSize = true };
     readonly Button pause = new Button { Text = "全员暂停", AutoSize = true };
     readonly Button finish = new Button { Text = "保存并结束房间", AutoSize = true };
+    readonly Button cancel = new Button { Text = "取消开房", AutoSize = true };
     readonly TextBox log = new TextBox {
         Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill
     };
     readonly CancellationTokenSource closing = new CancellationTokenSource();
     Task download = Task.CompletedTask;
     string downloaded;
-    enum Phase { Idle, Starting, Lobby, Playing, Paused, Ending, Final, Closed }
+    enum Phase { Idle, Starting, Lobby, Playing, Paused, Ending, Final, Closed, Cancelled }
     Phase phase;
     bool saving, exporting, controlling;
-    bool preferNumber = true, attached;
+    bool preferNumber = true, attached, hostTaken, cancelling;
     // null for a host-supplied password, "" for a new automatic password,
     // otherwise the save ID it belongs to (for a transient SSH reconnect).
     string generatedFor;
@@ -124,7 +125,7 @@ internal sealed class CloudHost : Form
         actions.Controls.AddRange(new Control[] { start, join, export, copy, attach });
         Wide(fields, 11, actions);
         var controls = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-        controls.Controls.AddRange(new Control[] { pause, save, fetch, finish });
+        controls.Controls.AddRange(new Control[] { pause, save, fetch, finish, cancel });
         Wide(fields, 12, controls);
         Wide(fields, 13, stateText);
         log.MinimumSize = new Size(0, 90);
@@ -173,6 +174,7 @@ internal sealed class CloudHost : Form
         export.Click += ExportSeats;
         pause.Click += ControlRoom;
         finish.Click += ControlRoom;
+        cancel.Click += ControlRoom;
         save.Click += delegate { if (!saving && Active) download = Retrieve(true); };
         fetch.Click += delegate { if (!saving) download = Retrieve(false); };
         room.TextChanged += delegate { RefreshButtons(); };
@@ -323,7 +325,7 @@ internal sealed class CloudHost : Form
         generate.Enabled = idle && numbered;
         copyPassword.Enabled = hasPassword;
         code.Enabled = numbered;
-        copyInvite.Enabled = numbered && phase == Phase.Lobby && code.TextLength == 8 && hasPassword;
+        copyInvite.Enabled = numbered && phase == Phase.Lobby && !controlling && code.TextLength == 8 && hasPassword;
         inviteHint.Text = players.Value == 1 ? "单人房无需邀请，密码可选。" :
             !numbered ? (configured ? "使用席位 ZIP，密码可选。" : "未配置房间号服务，使用席位 ZIP。") :
             phase == Phase.Lobby ? (attached ? "请确认原密码，再复制邀请。" : "将邀请私发给队友即可。") :
@@ -347,10 +349,13 @@ internal sealed class CloudHost : Form
         duration.Text = timed.Checked ? $"约 {seconds / 60} 分 {seconds % 60:D2} 秒" : "不限时";
         stateText.Text = phase switch {
             Phase.Starting => "正在连接服务器…",
-            Phase.Lobby => "等待全员入场，游戏开始后可以暂停和保存。",
+            Phase.Lobby when hostTaken => "房主已入场，正在等待队友。如果游戏已关闭，请等 1 号席位释放后重新加入。",
+            Phase.Lobby => "正在等待全员入场。房主可加入 1 号席位，也可取消开房。",
             Phase.Playing => "对局进行中",
             Phase.Paused => "全员已暂停，可以保存进度。",
-            Phase.Ending => "正在等待云端保存最后一帧并关闭房间…",
+            Phase.Ending when cancelling => "正在取消开房，请等待服务器关闭房间…",
+            Phase.Ending => "正在等待云端关闭房间…",
+            Phase.Cancelled => "已取消开房，原存档保留。可重新开房。",
             Phase.Final or Phase.Closed => "房间已结束。",
             _ => "请新建房间，或填写存档 ID 接管已有房间。"
         };
@@ -360,9 +365,12 @@ internal sealed class CloudHost : Form
             (fresh.Checked ? hasSettings && !independent : source.TextLength > 0);
         copy.Enabled = hasId;
         attach.Enabled = idle && hasId;
-        join.Enabled = phase == Phase.Lobby && (!numbered || hasPassword);
+        join.Enabled = phase == Phase.Lobby && !hostTaken && !controlling && (!numbered || hasPassword);
         export.Visible = !numbered;
-        export.Enabled = !numbered && join.Enabled && available && players.Value > 1;
+        export.Enabled = !numbered && phase == Phase.Lobby && available && players.Value > 1;
+        finish.Visible = phase != Phase.Lobby;
+        cancel.Visible = phase == Phase.Lobby;
+        cancel.Enabled = phase == Phase.Lobby && available;
         pause.Text = phase == Phase.Paused ? "全员继续" : "全员暂停";
         pause.Enabled = finish.Enabled = save.Enabled = Active && available;
         save.Text = phase == Phase.Paused ? "保存并拉回本地，保持暂停" : "保存并拉回本地，继续游戏";
@@ -371,9 +379,12 @@ internal sealed class CloudHost : Form
 
     void OnClosing(object sender, FormClosingEventArgs e)
     {
+        string warning = phase == Phase.Lobby
+            ? "关闭管理窗口后，房间仍会等待玩家。要停止等待，请先点“取消开房”。仍要关闭此窗口吗？"
+            : "关闭会中断传输和自动下载。要正常结束对局，请用“保存并结束房间”。仍要关闭此窗口吗？";
         if ((phase != Phase.Idle || saving || exporting || controlling) && e.CloseReason == CloseReason.UserClosing &&
-            MessageBox.Show(this, "关闭会中断传输和自动下载。要正常结束对局，请用“保存并结束房间”。仍要关闭此窗口吗？",
-                Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            MessageBox.Show(this, warning, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
         {
             e.Cancel = true;
             return;
@@ -489,7 +500,7 @@ internal sealed class CloudHost : Form
         internal Phase State;
         internal int Count, Ticks;
         internal string Code;
-        internal bool FinishFailed;
+        internal bool FinishFailed, HostTaken;
 
         internal void Read(string line)
         {
@@ -500,7 +511,9 @@ internal sealed class CloudHost : Form
                 case "TABMP_PAUSED": State = Phase.Paused; return;
                 case "TABMP_ENDING": State = Phase.Ending; return;
                 case "TABMP_FINAL": State = Phase.Final; return;
-                case "TABMP_CLOSED": State = Phase.Closed; return;
+                case "TABMP_CANCELLED": State = Phase.Cancelled; return;
+                case "TABMP_CLOSED": if (State != Phase.Cancelled) State = Phase.Closed; return;
+                case "TABMP_HOST_TAKEN": HostTaken = true; return;
                 case "TABMP_FINISH_FAILED": FinishFailed = true; return;
             }
             var invitation = Regex.Match(line, @"\ATABMP_CODE ([1-9][0-9]{7})\z");
@@ -517,13 +530,13 @@ internal sealed class CloudHost : Form
     void ChangePhase(Phase next)
     {
         if (closing.IsCancellationRequested || phase == next) return;
-        if (phase == Phase.Ending && (next == Phase.Playing || next == Phase.Paused))
+        if (phase == Phase.Ending && !cancelling && (next == Phase.Playing || next == Phase.Paused))
             Report("最后一帧未保存，房间仍在运行。请检查进度后重试。");
-        bool ended = phase == Phase.Final || phase == Phase.Closed;
+        bool ended = phase == Phase.Final || phase == Phase.Closed || phase == Phase.Cancelled;
         phase = next;
         if (next == Phase.Idle)
         {
-            attached = false;
+            attached = hostTaken = cancelling = false;
             code.Clear();
             showPassword.Checked = false;
             if (ended && generatedFor != null) password.Clear();
@@ -534,7 +547,7 @@ internal sealed class CloudHost : Form
         if (next == Phase.Lobby)
         {
             if (attached) Report("接管不会取回密码。如有密码，请在上方填写或核对开房时的原密码。");
-            Report("房间已就绪。点击“加入房间”使用房主席位 1。" + (players.Value == 1 ? "" :
+            Report((hostTaken ? stateText.Text : "房间已就绪。点击“加入房间”使用房主席位 1。") + (players.Value == 1 ? "" :
                 byNumber.Checked ? "点击“复制邀请”，队友凭房间号和密码加入。" : "请将其余席位包分别发给队友。"));
         }
         if (next == Phase.Playing || next == Phase.Paused || next == Phase.Ending)
@@ -543,28 +556,47 @@ internal sealed class CloudHost : Form
 
     async void ControlRoom(object sender, EventArgs e)
     {
-        if (!Active || saving || controlling || exporting) return;
+        bool cancelLobby = sender == cancel;
+        bool CanControl() => (cancelLobby ? phase == Phase.Lobby : Active) && !saving && !controlling && !exporting;
+        if (!CanControl()) return;
         string id = room.Text;
-        string action = sender == finish ? "finish" : phase == Phase.Paused ? "resume" : "pause";
+        string action = cancelLobby ? "cancel" : sender == finish ? "finish" : phase == Phase.Paused ? "resume" : "pause";
+        if (cancelLobby && MessageBox.Show(this,
+            "取消后所有等待中的玩家都会断开，本局邀请失效。游戏尚未开始，没有对局进度需要保存，原存档会保留。确定取消开房吗？",
+            Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
         if (action == "finish" && MessageBox.Show(this,
             "保存成功后将结束所有玩家的对局并下载最终存档。确定继续吗？", Text,
             MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return;
-        if (!Active || room.Text != id) return;
+        // The status monitor continues while a confirmation dialog is visible.
+        // A lobby cancellation must never turn into an in-game finish.
+        if (!CanControl() || room.Text != id)
+        {
+            if (cancelLobby) Report("房间状态已变化，未发送取消请求。请查看当前状态。");
+            return;
+        }
         try
         {
             controlling = true;
             commandVersion++;
             RefreshButtons();
             string host = RoomTunnel.Alias(alias.Text.Trim());
-            Report(action == "finish" ? "正在请求保存并结束房间…" :
+            Report(cancelLobby ? "正在请求取消开房…" : action == "finish" ? "正在请求保存并结束房间…" :
                 action == "pause" ? "正在请求全员暂停…" : "正在请求全员继续…");
             Reply reply = await Task.Run(() => Remote(host, action, id, null));
-            Phase expected = action == "finish" ? Phase.Ending : action == "pause" ? Phase.Paused : Phase.Playing;
+            Phase expected = cancelLobby || action == "finish" ? Phase.Ending : action == "pause" ? Phase.Paused : Phase.Playing;
             if (reply.State != expected) throw new IOException("未收到服务器确认。");
-            if (room.Text == id && Active) ChangePhase(expected);
+            if (room.Text == id && (cancelLobby ? phase == Phase.Lobby : Active))
+            {
+                cancelling = cancelLobby;
+                ChangePhase(expected);
+            }
         }
-        catch (Exception error) { Report("房间控制未确认。" + error.Message); }
+        catch (Exception error)
+        {
+            Report((cancelLobby ? "未确认取消开房，将自动刷新房间状态。" : "房间控制未确认。") + error.Message);
+        }
         finally { controlling = false; RefreshButtons(); }
     }
 
@@ -577,7 +609,11 @@ internal sealed class CloudHost : Form
             // shutdown. A lost SSH connection does not end the remote game.
             if (launch != null && launch.IsCompleted)
             {
-                try { return (await launch).State == Phase.Final ? Phase.Final : Phase.Closed; }
+                try
+                {
+                    Phase last = (await launch).State;
+                    return last == Phase.Final || last == Phase.Cancelled ? last : Phase.Closed;
+                }
                 catch (Exception error)
                 {
                     Report("开房连接已断开，正在重新查询本局。" + error.Message);
@@ -595,7 +631,8 @@ internal sealed class CloudHost : Form
                     // manual pause, resume or finish acknowledgement.
                     if (!controlling && version == commandVersion)
                     {
-                        if (reply.State == Phase.Final || reply.State == Phase.Closed) return reply.State;
+                        if (reply.State == Phase.Final || reply.State == Phase.Closed || reply.State == Phase.Cancelled)
+                            return reply.State;
                         // During clean-up the seats have already been
                         // removed, so ENDING can arrive without options.
                         if (reply.State == Phase.Idle || (reply.State != Phase.Ending && reply.Count == 0))
@@ -619,6 +656,15 @@ internal sealed class CloudHost : Form
                             RememberId(id);
                             Report("已接管本局的房主控制。");
                             if (reply.FinishFailed) Report("上一次结束房间未能保存。");
+                        }
+                        if (reply.State == Phase.Lobby && hostTaken != reply.HostTaken)
+                        {
+                            hostTaken = reply.HostTaken;
+                            if (phase == Phase.Lobby)
+                            {
+                                RefreshButtons();
+                                Report(hostTaken ? stateText.Text : "1 号席位已释放。点击“加入房间”即可重新入场。");
+                            }
                         }
                         ChangePhase(reply.State);
                     }
@@ -707,6 +753,7 @@ internal sealed class CloudHost : Form
                 Report("房间已结束，云端已保存最后一帧。");
                 await Retrieve(false);
             }
+            else if (last == Phase.Cancelled) Report(stateText.Text);
             else Report("房间已关闭，未确认末帧保存。可尝试取回上次成功保存的进度。");
         }
         catch (Exception error)
@@ -867,7 +914,7 @@ internal sealed class CloudHost : Form
                  int count = 0, int limit = 0, byte[] pass = null, CancellationToken stop = default, bool numbered = false)
     {
         if (!ValidId(id)) throw new ArgumentException("存档 ID 须为 32 位小写十六进制字符。");
-        string command = "bash tabmp-check/tools/cloud-host-v39.sh " + action + " " + id;
+        string command = "bash tabmp-check/tools/cloud-host-v391.sh " + action + " " + id;
         if (action == "start")
         {
             command += string.Format(CultureInfo.InvariantCulture, " {0} {1} {2} {3}", count, limit, delay, threads);
@@ -934,7 +981,7 @@ internal sealed class CloudHost : Form
                     CopyBounded(child.StandardOutput.BaseStream, zip, MaxArchive, false);
                 child.WaitForExit();
                 if (child.ExitCode == 127)
-                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v39.sh。");
+                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v391.sh。");
                 if (child.ExitCode == 255) throw new IOException(RoomTunnel.Error(errors.ToString()));
                 if (child.ExitCode != 0)
                 {

@@ -119,6 +119,7 @@ if (( managed )); then guard=(); fi
 "${guard[@]}" wine "$exe" --auto --unattended \
     --game-dir "Z:${game//\//\\}" --window 800x600 --instance "$instance" \
     "${args[@]}" "Z:${recording//\//\\}" --max-ticks "$ticks" --ticks-per-frame 1 --no-draw-trace || status=$?
+if (( managed && status == 20 )); then exit 20; fi  # No tick journal for a cancelled lobby.
 if [[ ${4:-} == --record ]]; then
     if [[ -n $import_phase ]]; then
         log="$bin/logs/TABMP_record_woven_$instance.log"

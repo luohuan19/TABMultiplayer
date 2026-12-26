@@ -36,7 +36,7 @@ class CloudHostTest(TestCase):
         self.cloud.mkdir(parents=True)
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tools) + ':' + os.environ['PATH'])
         shutil.copyfile(HERE / 'cloud_archive.py', self.tools / 'cloud_archive.py')
-        (self.tools / 'try-room-v39.sh').write_text('''
+        (self.tools / 'try-room-v391.sh').write_text('''
             if [[ -f cloud/$TABMP_CLOUD_ID/password ]]; then
                 stat -c "%a %s" "cloud/$TABMP_CLOUD_ID/password" > password-info
                 [[ $TABMP_CLOUD_PRIVATE == 1 && $# == 3 && ! -e cloud/$TABMP_CLOUD_ID/input/password ]] || exit 2
@@ -206,7 +206,7 @@ class CloudHostTest(TestCase):
             self.call('start', '2', bad, success=False)
         # A stand-in room must stay alive and retain its launch lock while
         # the original SSH session and all its foreground processes exit.
-        (self.tools / 'try-room-v39.sh').write_text('''
+        (self.tools / 'try-room-v391.sh').write_text('''
             [[ $1 == 2 && $2 == 0 && $3 == --public ]] || exit 1
             echo TABMP_READY
             for i in {1..100}; do
@@ -279,9 +279,104 @@ class CloudHostTest(TestCase):
         (self.root / 'current').symlink_to(ROOM.replace('Ab','zz'))
         self.assertEqual(self.call('status'), b'TABMP_CLOSED\n')
         (self.cloud / 'started').write_text('1')
-        for action in ('pause', 'resume', 'finish'):
+        for action in ('pause', 'resume', 'finish', 'cancel'):
             self.call(action, success=False)
         self.assertFalse(list(self.cloud.glob('*.request')))
+
+    def test_host_seat_may_be_reclaimed_before_start(self):
+        self.active()
+        log = self.root / ROOM / 'room.log'
+        log.write_text('TAKEN  1\n')
+        self.assertEqual(self.call('status'), b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\n')
+        (self.cloud / 'started').unlink()
+        lobby = b'TABMP_LOBBY\nTABMP_OPTIONS 2 0\n'
+        taken = lobby + b'TABMP_HOST_TAKEN\n'
+        self.assertEqual(self.call('status'), taken)
+        with log.open('a') as stream:
+            stream.write('TAKEN  2\nVACANT  1\nTAKEN  1 private-ticket-value\n')
+            stream.flush()
+            self.assertEqual(self.call('status'), lobby)
+            stream.write('TAKEN  1\nVACANT  2\n')
+            stream.flush()
+            self.assertEqual(self.call('status'), taken)
+        log.unlink()
+        log.symlink_to(self.base / 'options')
+        self.assertEqual(self.call('status'), lobby)
+
+    def wait_cancel(self, command):
+        request = self.cloud / 'cancel.request'
+        deadline = time.monotonic() + 3
+        while not request.exists() and command.poll() is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertIsNone(command.poll())
+        self.assertEqual(request.read_bytes(), b'1')
+        self.assertFalse((self.cloud / 'cancel.request.tmp').exists())
+
+    def test_lobby_cancel_waits_for_engine_then_reports_persistent_outcome(self):
+        self.active()
+        (self.cloud / 'started').unlink()
+        with subprocess.Popen(self.command('cancel'), env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as command:
+            self.wait_cancel(command)
+            self.assertEqual(self.call('status'), b'TABMP_LOBBY\nTABMP_OPTIONS 2 0\n')
+            (self.cloud / 'cancelled').write_bytes(b'1')
+            self.assertEqual(command.communicate(timeout=3), (b'TABMP_ENDING\n', b''))
+            self.assertEqual(command.returncode, 0)
+        self.assertFalse(list(self.cloud.glob('*.request')))
+        self.assertEqual(self.call('status'), b'TABMP_ENDING\nTABMP_OPTIONS 2 0\n')
+        self.assertEqual(self.call('cancel'), b'TABMP_ENDING\n')
+        (self.root / 'current').unlink()
+        marker = self.base / 'cancelled'
+        marker.write_bytes(b'1')
+        self.assertEqual(self.call('status'), b'TABMP_CANCELLED\n')
+        self.assertEqual((self.base / 'input/session.zxsav').read_bytes(), b'initial')
+        self.assertFalse((self.base / 'latest').exists())
+        marker.write_bytes(b'1\n')
+        self.call('status', success=False)
+        marker.unlink()
+        marker.symlink_to(self.cloud / 'cancelled')
+        self.call('status', success=False)
+
+    def test_cancel_never_ends_a_started_game_or_uses_untrusted_files(self):
+        self.active()
+        self.call('cancel', 'extra', success=False)
+        (self.cloud / 'cancel.request').write_bytes(b'1')
+        (self.root / ROOM / 'room.log').write_bytes(b'CANCELLED\n')
+        self.call('cancel', success=False)
+        self.assertFalse(list(self.cloud.glob('*.request')))
+        (self.root / ROOM / 'room.log').unlink()
+        started = self.cloud / 'started'
+        started.unlink()
+        with subprocess.Popen(self.command('cancel'), env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as command:
+            self.wait_cancel(command)
+            started.write_bytes(b'1')
+            self.result(command)
+        self.assertFalse(list(self.cloud.glob('*.request')))
+        self.assertEqual(self.call('status'), b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\n')
+        started.unlink()
+        target = self.cloud / 'target'
+        target.write_bytes(b'1')
+        for name in ('cancel.request', 'cancel.request.tmp', 'cancelled', 'started', 'finish.request', 'finished'):
+            path = self.cloud / name
+            path.symlink_to(target)
+            self.call('cancel', success=False)
+            self.assertTrue(path.is_symlink())
+            path.unlink()
+        self.assertEqual(target.read_bytes(), b'1')
+        self.assertFalse(list(self.cloud.glob('*.request')))
+
+    def test_cancel_acknowledgement_survives_container_teardown_only_on_exact_marker(self):
+        self.active()
+        (self.cloud / 'started').unlink()
+        log = self.root / ROOM / 'room.log'
+        # Docker's exec exits without returning the acknowledgement.
+        (self.tools / 'docker').write_text((self.tools / 'docker').read_text().replace(
+            'exec "$@" ;;', 'exit 1 ;;'))
+        log.write_bytes(b'CANCELLED private-ticket-value\n')
+        self.call('cancel', success=False)
+        log.write_bytes(b'TAKEN  1\nCANCELLED\n')
+        self.assertEqual(self.call('cancel'), b'TABMP_ENDING\n')
 
     def test_pause_resume_wait_for_engine_then_finish_can_retry(self):
         self.active()
@@ -362,8 +457,9 @@ class CloudHostTest(TestCase):
 
     def test_gui_receives_only_exact_room_status_markers(self):
         self.call('upload', data=self.upload)
-        (self.root / 'finish-launch').write_text('TABMP_FINAL private-ticket-value\nTABMP_FINAL\n')
-        self.assertEqual(self.call('start', '1', '9000'), b'TABMP_READY\nTABMP_FINAL\n')
+        for marker in ('TABMP_FINAL', 'TABMP_CANCELLED'):
+            (self.root / 'finish-launch').write_text(f'{marker} private-ticket-value\n{marker}\n')
+            self.assertEqual(self.call('start', '1', '9000'), f'TABMP_READY\n{marker}\n'.encode())
 
     def test_new_room_uses_only_settings_and_validated_host_options(self):
         self.call('new', 'unexpected', data=GAME, success=False)
@@ -491,6 +587,7 @@ class CloudHostTest(TestCase):
             (self.root / 'labels').write_text(value)
             self.call('verify', success=False)
             self.call('save', success=False)
+            self.call('cancel', success=False)
             self.call('collect', success=False)
         (self.root / 'labels').write_text(LABELS)
         (self.root / 'current').unlink()

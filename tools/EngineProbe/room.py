@@ -90,6 +90,7 @@ def await_seats(process, room, players, timeout=300, stopping=None):
 
 def clear_seats(room, players):
     """Only remove handoff files from this run's private output directory."""
+    (room / 'host.vacant').unlink(missing_ok=True)
     for slot in range(1, players + 1):
         for suffix in (".txt", ".txt.tmp"):
             (room / f"seat-{slot}{suffix}").unlink(missing_ok=True)
@@ -171,10 +172,22 @@ def runner_heartbeat(cloud):
 def report_admissions(room, pending):
     # The engine retires the private ticket only after the player's handshake.
     # Publish slot numbers only, never the ticket or the reconnect secret.
+    vacant = (room / 'host.vacant').is_file()
+    if vacant and 1 not in pending:
+        pending.add(1)
+        print('VACANT  1', flush=True)
     for slot in sorted(pending):
+        if slot == 1 and vacant:
+            continue
         if not (room / f'seat-{slot}.txt').exists():
             pending.remove(slot)
             print(f'TAKEN  {slot}', flush=True)
+
+
+def lobby_cancelled(cloud):
+    marker = cloud / 'cancelled'
+    return (not (cloud / 'started').exists() and not marker.is_symlink() and marker.is_file()
+            and marker.stat().st_size == 1 and marker.read_bytes() == b'1')
 
 
 def run(game, source, room, ticks, players, server_workers=0, smooth=False, *, stopping=None):
@@ -216,14 +229,17 @@ def run(game, source, room, ticks, players, server_workers=0, smooth=False, *, s
         for slot in range(1, players + 1):
             print(f'SEAT  {slot} {target / f"seat-{slot}.zip"}', flush=True)
         pending = set(range(1, players + 1)) if managed else set()
+        cloud = Path('/home/probe/cloud')
+        lobby = managed
         while True:
             if stopping and stopping():
                 raise KeyboardInterrupt
-            if pending:
+            if lobby:
                 report_admissions(room, pending)
+                lobby = bool(pending) or not (cloud / 'started').is_file()
             now = time.monotonic()
             if watchdog and now >= next_heartbeat:
-                runner_heartbeat(Path('/home/probe/cloud'))
+                runner_heartbeat(cloud)
                 next_heartbeat = now + 30
             remaining = 1 if deadline is None else deadline - now
             if remaining <= 0:
@@ -233,9 +249,14 @@ def run(game, source, room, ticks, players, server_workers=0, smooth=False, *, s
                 break
             except subprocess.TimeoutExpired:
                 continue
+        if code == 20 and managed and lobby_cancelled(cloud):
+            print('CANCELLED', flush=True)
+            failed = False
+            return False
         if code:
             raise ValueError(f'Server exited with {code}. See {world}')
         failed = False
+        return True
     finally:
         finish(process, env, scratch, room, world, players, failed)
 
@@ -351,10 +372,12 @@ def main():
         args.output.mkdir(exist_ok=True, parents=True)
         room = Path(tempfile.mkdtemp(prefix='room-', dir=args.output.resolve()))
         print(f'ROOM  {room}', flush=True)
-        run(args.game.resolve(), args.recording, room, args.ticks, args.players,
-            args.server_workers, args.smooth, stopping=lambda: stopped)
+        completed = run(args.game.resolve(), args.recording, room, args.ticks, args.players,
+                        args.server_workers, args.smooth, stopping=lambda: stopped)
         if stopped:
             raise KeyboardInterrupt
+        if not completed:
+            return
         verify(room, args.ticks, args.players, args.server_workers, args.smooth, managed=managed)
     except KeyboardInterrupt:
         parser.exit(130, 'Authority room interrupted\n')
