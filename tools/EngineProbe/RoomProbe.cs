@@ -278,7 +278,7 @@ namespace TABMP.MP
             stage?.Invoke("接收房间签名");
             byte[] server = Read(stream, MacSize, watch, timeoutMs);
             if (!Matches(server, Mac(token, Step.Challenge, hello, nonce, seed, world)))
-                throw new InvalidDataException("房间验证失败，请核对服务地址、席位包和版本。");
+                throw new InvalidDataException("房间验证失败，请核对房间密码、服务地址、席位包和版本。");
             byte[] proof = Mac(token, Step.Client, hello, nonce, seed, world);
             stage?.Invoke("发送席位验证");
             stream.WriteTimeout = Remaining(watch, timeoutMs);

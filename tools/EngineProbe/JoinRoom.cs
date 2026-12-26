@@ -37,6 +37,7 @@ internal static class JoinRoom
     sealed class Request
     {
         public string Game, Zip, Ssh, Port;
+        public string Password = Environment.GetEnvironmentVariable("TABMP_CLOUD_PASSWORD");
         public IPAddress Address = IPAddress.Loopback;
         public Seat Preview;
         public bool Public;
@@ -148,6 +149,15 @@ internal static class JoinRoom
         }
     }
 
+    internal static void CheckInvitedSeat(string path, int slot, int total, int ticks)
+    {
+        using var input = File.OpenRead(path);
+        using var archive = OpenArchive(input);
+        var seat = ReadSeat(archive);
+        if (slot < 2 || seat.Slot != slot || seat.Players != total || seat.Ticks != ticks || seat.Gateway == null)
+            throw new InvalidDataException("席位与本次开房设置不符，请确认房间仍在运行。");
+    }
+
     static ZipArchive OpenArchive(Stream input)
     {
         if (input.Length > 257L * MiB) throw new InvalidDataException("席位包过大。");
@@ -248,6 +258,15 @@ internal static class JoinRoom
             }
             if (download && seat.Slot != request.Slot)
                 throw new InvalidDataException("下载的席位与所选号码不符，请联系房主。");
+            // Only a per-seat credential enters the private game process.
+            // Never copy the room password into game arguments or a seat ZIP.
+            if (!string.IsNullOrEmpty(request.Password))
+            {
+                seat.Token = RoomPassword.Bind(seat.Token, request.Password);
+                var lines = Encoding.ASCII.GetString(seat.Ticket).Split('\n');
+                lines[5] = seat.Token.ToString("D");
+                seat.Ticket = Encoding.ASCII.GetBytes(string.Join("\n", lines));
+            }
             if (request.Tunnel) progress("正在建立 SSH 隧道…");
             using (var tunnel = request.Tunnel ? RoomTunnel.Start(request.Ssh, seat.Port) : null)
             {
@@ -275,6 +294,18 @@ internal static class JoinRoom
         }
     }
 
+    static string DisplayArguments(Request request)
+    {
+        if (request.Headless) return " --window 800x600";
+        string window = Environment.GetEnvironmentVariable("TABMP_CLOUD_WINDOW");
+        string monitor = Environment.GetEnvironmentVariable("TABMP_CLOUD_MONITOR");
+        if (request.Compact) window = "800x600";
+        else if (window != "game" && window != "1600x900" && window != "1920x1080") window = "1280x720";
+        return (window == "game" ? "" : " --window " + window)
+            + (monitor != null && monitor.Length == 1 && monitor[0] >= '0' && monitor[0] <= '8'
+                ? " --monitor " + monitor : "");
+    }
+
     static int Launch(Request request, string game, ZipArchive archive, Seat seat, byte[] modBytes, int port,
                       Action<string> progress, Action<string> report)
     {
@@ -297,15 +328,12 @@ internal static class JoinRoom
                     output.Write(seat.PublicTicket, 0, seat.PublicTicket.Length);
             var info = new ProcessStartInfo {
                 FileName = Path.Combine(mod, Launcher), WorkingDirectory = mod, UseShellExecute = false,
-                Arguments = "--auto --unattended --woven --game-dir \"" + game + "\" --window " +
-                    (request.Headless || request.Compact ? "800x600" : "1280x720") + " --instance seat" + Number(seat.Slot) +
+                Arguments = "--auto --unattended --woven --game-dir \"" + game + "\"" +
+                    DisplayArguments(request) + " --instance seat" + Number(seat.Slot) +
                     " --bot-seed " + Number(450 + seat.Slot) + " --replay \"" + start +
                     "\" --max-ticks " + Number(seat.Ticks) + " --ticks-per-frame 1 --no-draw-trace"
             };
-            var inherited = new List<string>();
-            foreach (string key in info.EnvironmentVariables.Keys)
-                if (key.StartsWith("TABMP_", StringComparison.OrdinalIgnoreCase)) inherited.Add(key);
-            foreach (string key in inherited) info.EnvironmentVariables.Remove(key);
+            RoomTunnel.CleanEnvironment(info);
             info.EnvironmentVariables["TABMP_ENGINE_PROBE"] = request.Headless ? "headless-seat" : "desktop-authority";
             info.EnvironmentVariables["TABMP_SEAT_ADDRESS"] = request.Address.ToString();
             info.EnvironmentVariables["TABMP_SEAT_PORT"] = Number(port);
@@ -426,11 +454,11 @@ internal static class JoinRoom
     [STAThread]
     static int Main(string[] args)
     {
-        if (args.Length == 0)
+        if (args.Length == 0 || (args.Length == 2 && args[0] == "--game-dir" && args[1].Length > 0))
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new Window());
+            Application.Run(new Window(args.Length == 0 ? "" : args[1]));
             return 0;
         }
         // Keep automated runs free of GUI initialisation, including under Wine without DISPLAY.
@@ -485,13 +513,15 @@ internal static class JoinRoom
     {
         readonly TextBox game = new TextBox(), zip = new TextBox { ReadOnly = true };
         readonly TextBox alias = new TextBox { Text = "mc", MaxLength = 63 };
+        readonly TextBox password = new TextBox { UseSystemPasswordChar = true, MaxLength = 256,
+            Text = Environment.GetEnvironmentVariable("TABMP_CLOUD_PASSWORD") ?? "" };
         readonly TextBox port = new TextBox { MaxLength = 5 }, address = new TextBox { MaxLength = 15 };
         readonly ComboBox route = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
         readonly ComboBox fps = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
         readonly NumericUpDown slot = new NumericUpDown { Minimum = 1, Maximum = 6, Value = 1, Width = 56 };
         readonly FlowLayoutPanel seats = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
         readonly Button clear = new Button { AutoSize = true, Text = "清除已选 ZIP" };
-        readonly CheckBox compact = new CheckBox { AutoSize = true, Text = "使用 800 × 600 小窗口（默认 1280 × 720）" };
+        readonly CheckBox compact = new CheckBox { AutoSize = true, Text = "使用 800 × 600 小窗口（不勾选时沿用启动器的窗口设置）" };
         readonly CheckBox classic = new CheckBox { AutoSize = true, Text = "兼容模式（使用旧版绘制和追帧方式）" };
         readonly TextBox command = new TextBox { ReadOnly = true, Dock = DockStyle.Fill };
         readonly TextBox results = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, Visible = false };
@@ -510,8 +540,9 @@ internal static class JoinRoom
             return new Label { AutoSize = true, MaximumSize = new Size(635, 0), Anchor = AnchorStyles.Left };
         }
 
-        internal Window()
+        internal Window(string gameDirectory)
         {
+            game.Text = gameDirectory;
             Text = "TABMP 云端联机测试";
             Font = new Font("Microsoft YaHei UI", 10);
             StartPosition = FormStartPosition.CenterScreen;
@@ -528,6 +559,7 @@ internal static class JoinRoom
             Row("游戏目录", game, "选择目录", PickGame);
             route.Items.AddRange(new object[] { "自动 SSH 转发", "手动 SSH 隧道", "NetBird 直连", "公网直连（TLS 加密）" });
             Row("连接方式", route);
+            Row("房间密码（可选）", password);
             aliasLabel = Row("SSH 别名", alias);
             addressLabel = Row("NetBird 地址", address);
             portLabel = Row("本机端口", port);
@@ -550,6 +582,17 @@ internal static class JoinRoom
             var actions = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
             actions.Controls.Add(join);
             actions.Controls.Add(check);
+            string hostAlias = Environment.GetEnvironmentVariable("TABMP_CLOUD_HOST_ALIAS");
+            if (string.IsNullOrEmpty(hostAlias))
+            {
+                var host = new Button { Text = "房主开房与存档", AutoSize = true, Padding = check.Padding };
+                host.Click += delegate {
+                    using var window = new CloudHost(game.Text.Trim(), alias.Text.Trim(), password.Text);
+                    window.ShowDialog(this);
+                };
+                actions.Controls.Add(host);
+            }
+            else alias.Text = hostAlias;
             Wide(actions);
             seatInfo.ForeColor = Color.FromArgb(32, 90, 126);
             clear.Click += delegate { zip.Clear(); preview = null; RefreshControls(); };
@@ -566,7 +609,7 @@ internal static class JoinRoom
                     MessageBox.Show(this, "请等待连接检查结束或先退出游戏。启动器会关闭本次自动创建的隧道。");
                 }
             };
-            route.SelectedIndex = 0;
+            route.SelectedIndex = string.IsNullOrEmpty(hostAlias) && gameDirectory.Length == 0 ? 0 : 3;
         }
 
         void Wide(Control control)
@@ -620,6 +663,7 @@ internal static class JoinRoom
         {
             return new Request {
                 Game = game.Text.Trim().Trim('"'), Zip = zip.Text, Preview = preview,
+                Password = password.Text,
                 Ssh = Automatic || (!Manual && zip.Text.Length == 0) ? RoomTunnel.Alias(alias.Text.Trim()) : null,
                 Public = this.Public,
                 Address = Automatic || Manual || Public ? IPAddress.Loopback : NetBird(address.Text.Trim()),

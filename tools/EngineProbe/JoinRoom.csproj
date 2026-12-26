@@ -9,6 +9,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="JoinRoom.cs" />
+    <Compile Include="CloudHost.cs" />
+    <Compile Include="RoomPassword.cs" />
     <Compile Include="RoomProbe.cs" />
     <Compile Include="RoomTunnel.cs" />
     <Compile Include="SeatDownload.cs" />

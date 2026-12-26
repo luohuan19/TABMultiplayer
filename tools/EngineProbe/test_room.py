@@ -254,6 +254,18 @@ AUTH COMPLETE ticks=3 slot=0
                           'PROBE HUD tick=1 player=2 kind=1 seq=1\n')
         with redirect_stdout(StringIO()):
             room.verify(self.root, 3, 2)
+        # A losing mayor click can leave a gap in the request IDs. Accepted
+        # orders must still have contiguous global sequence numbers.
+        choice = b'\x01\x01A\x01B\x01B' + struct.pack('<i', 1)
+        journal.write_bytes(BATCH.pack(1, 0, 1) + COMMAND.pack(1, 3, 1, 1, len(choice)) + choice
+                            + BATCH.pack(2, 0, 1) + COMMAND.pack(2, 2, 2, 2, 69) + bytes(69))
+        output.write_text(log + 'AUTH ACCEPT tick=1 slot=1 request=1 seq=1 kind=3\n'
+                          'PROBE HUD tick=1 player=1 kind=3 seq=1\n'
+                          'AUTH ACCEPT tick=2 slot=2 request=2 seq=2 kind=2\n'
+                          'PROBE HUD tick=2 player=2 kind=2 seq=2\n')
+        with redirect_stdout(StringIO()) as stdout:
+            room.verify(self.root, 3, 2)
+            self.assertIn('3 ticks, 2 orders', stdout.getvalue())
         (result / 'hashes.bin').write_bytes(hashes[:ROW.size] * 3)
         with self.assertRaisesRegex(ValueError, 'checksum at tick 1'):
             room.verify(self.root, 3, 2)

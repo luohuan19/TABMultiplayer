@@ -114,11 +114,21 @@ public sealed partial class Session
         try
         {
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            string password = null;
+            if (PlayerRoom && !string.IsNullOrEmpty(CloudDirectory) &&
+                Environment.GetEnvironmentVariable("TABMP_CLOUD_PRIVATE") == "1")
+            {
+                string path = Path.Combine(CloudDirectory, "password");
+                password = File.ReadAllText(path, MarkerEncoding);
+                File.Delete(path);
+                if (string.IsNullOrEmpty(password)) throw new InvalidDataException("Missing room password");
+            }
             for (int i = 0; i < peers.Length; i++)
             {
                 tickets[i] = Guid.NewGuid();
                 string ticket = TicketPath(room, i + 1);
                 File.WriteAllLines(ticket + ".tmp", new[] { port.ToString(), tickets[i].ToString() });
+                if (password != null) tickets[i] = RoomPassword.Bind(tickets[i], password);
                 File.Move(ticket + ".tmp", ticket);
             }
             int joined = 0;
@@ -193,6 +203,15 @@ public sealed partial class Session
             using var csv = new StreamWriter(Path.Combine(_runDir, "progress.csv"));
             using var journal = new BinaryWriter(File.Create(Path.Combine(_runDir, "commands.bin")));
             uint sequence = 0;
+            int delay = 0;
+            if (PlayerRoom)
+            {
+                string setting = Environment.GetEnvironmentVariable("TABMP_CLOUD_DELAY") ?? "0";
+                if (setting != "0" && setting != "3" && setting != "6" && setting != "9")
+                    throw new InvalidDataException("Invalid host input delay");
+                delay = int.Parse(setting);
+                Log.Info($"AUTH OPTIONS delay={delay} workers={AuthorityBenchmark.Workers}");
+            }
             var clock = Stopwatch.StartNew();
             double due = 0;
             var pacing = AuthorityBenchmark.Smooth ? new AuthorityPacing() : null;
@@ -200,13 +219,21 @@ public sealed partial class Session
             {
                 if (PlayerRoom && peers.All(p => p.Failure != null))
                     throw new IOException("All room participants disconnected");
+                NetCommand decision = null;
+                if (PlayerRoom && tick > 0 && Mayors.RoomRound > 0)
+                {
+                    clock.Stop();
+                    decision = WaitMayor(peers, tick);
+                    clock.Start();
+                    due = clock.Elapsed.TotalMilliseconds;
+                }
                 bool physics = pacing != null && Driver.AuthorityPhysicsDue(tick);
                 PaceAuthority(clock, ref due, pacing, tick, physics);
                 long begin = clock.ElapsedTicks;
                 var orders = new List<NetCommand>();
-                foreach (var peer in peers)
+                for (int i = 0; i < (decision == null ? peers.Length : 1); i++)
                 {
-                    var cmd = peer.Take();
+                    var cmd = decision ?? peers[i].Take(tick, delay);
                     if (cmd == null) continue;
                     uint request = cmd.Seq;
                     cmd.IssueTime = cmd.Seq = ++sequence;
@@ -214,7 +241,8 @@ public sealed partial class Session
                     Log.Info($"AUTH ACCEPT tick={tick} slot={cmd.Player} request={request} seq={sequence} kind={cmd.Kind}");
                 }
                 ulong hash = AuthorityStep(game, tick, orders);
-                var packet = AuthorityWire.Complete(tick, hash, orders);
+                var packet = AuthorityWire.Complete(tick, hash, orders,
+                    PlayerRoom && Mayors.RoomRound > 0 ? Mayors.RoomChoice(0) : null);
                 pacing?.Observe(tick, physics, orders.Count != 0,
                     (clock.ElapsedTicks - begin) * 1000.0 / Stopwatch.Frequency);
                 if (orders.Count != 0)
@@ -225,11 +253,15 @@ public sealed partial class Session
                 }
                 foreach (var peer in peers) peer.Publish(tick, hash, packet);
                 csv.WriteLine($"{tick},{clock.ElapsedMilliseconds}," + string.Join(",", peers.Select(p => p.VerifiedTick)));
+                if (PlayerRoom && tick > 0 && tick + 1 < limit && tick % 10 == 0)
+                    SaveCloudBoundary(game, tick + 1, false, peers, clock);
                 if (tick == 0)
                 {
                     WaitFor(() => peers.Any(p => p.Failure != null) || peers.All(p => p.VerifiedTick == 0), 15000);
                     if (peers.Any(p => p.Failure != null)) throw new InvalidDataException("Start verification failed");
                     Log.Info($"AUTH START verified={players} tick=0 hash={hash:X16}");
+                    if (PlayerRoom && !string.IsNullOrEmpty(CloudDirectory))
+                        Mark(Path.Combine(CloudDirectory, "started"), "1");
                     due = clock.Elapsed.TotalMilliseconds + 1000.0 / 30;
                 }
             }
@@ -246,6 +278,7 @@ public sealed partial class Session
             }
             if (PlayerRoom && !peers.Any(p => p.VerifiedTick == limit - 1))
                 throw new IOException("No participant verified the final tick");
+            if (PlayerRoom) SaveCloudBoundary(game, limit, true);
         }
         finally
         {

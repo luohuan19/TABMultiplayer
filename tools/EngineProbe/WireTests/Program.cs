@@ -40,11 +40,11 @@ static partial class Program
         finally { server.Stop(); }
     }
 
-    static void BadClient(Action<BinaryWriter> send, bool verified = true)
+    static void BadClient(Action<BinaryWriter> send, bool verified = true, bool room = false)
     {
         Pair((host, client) =>
         {
-            using var peer = new Peer(host, 1, 20);
+            using var peer = new Peer(host, 1, 20, room);
             peer.Start();
             var writer = new BinaryWriter(client.GetStream());
             if (verified)
@@ -65,6 +65,202 @@ static partial class Program
         var orders = Receive(input, 0, 2, ref next, out ulong hash);
         Require(hash == 42 && next == orders.Count && input.BaseStream.Position == packet.Length);
         return orders;
+    }
+
+    static byte[] MayorPayload(int round = 1, byte index = 0, string male = "a", string female = "b",
+                               string chosen = null)
+    {
+        using var stream = new MemoryStream();
+        using var w = new BinaryWriter(stream);
+        w.Write(index);
+        w.Write(male);
+        w.Write(female);
+        w.Write(chosen ?? (index == 0 ? male : female));
+        w.Write(round);
+        return stream.ToArray();
+    }
+
+    static void MayorElections()
+    {
+        NetCommand Vote(byte slot, byte index) => new NetCommand {
+            Player = slot, Kind = 3, Seq = slot, Data = MayorPayload(index: index)
+        };
+        MayorBallot Open() => new MayorBallot(MayorPayload(), MayorPayload(index: 1));
+        int NoTie() => throw new Exception("Unexpected mayor tiebreak");
+        var ballot = Open();
+        var wrong = Vote(1, 0);
+        wrong.Data = MayorPayload(round: 2);
+        Require(!ballot.Cast(wrong));
+        wrong.Data = MayorPayload(male: "unknown");
+        Require(!ballot.Cast(wrong) && ballot.Voted == 0);
+        Require(ballot.Cast(Vote(1, 1)) && ballot.Cast(Vote(1, 0)));
+        Require(ballot.Decide(3, NoTie) == null && ballot.Decide(1, NoTie).Data[0] == 1);
+        Require(ballot.Decide(1, NoTie) == null && !ballot.Cast(Vote(2, 0)));
+        for (int n = 1; n <= MaxPlayers; n++)
+        for (int bits = 0; bits < 1 << n; bits++)
+        {
+            ballot = Open();
+            int active = (1 << n) - 1, seconds = 0, flips = 0;
+            for (int i = 0; i < n; i++)
+            {
+                Require(ballot.Decide(active, NoTie) == null);
+                byte pick = (byte)((bits >> i) & 1);
+                seconds += pick;
+                Require(ballot.Cast(Vote((byte)(i + 1), pick)));
+            }
+            var result = ballot.Decide(active, () => { flips++; return bits & 1; });
+            Require(result.Data[0] == (seconds * 2 == n ? bits & 1 : seconds * 2 > n ? 1 : 0));
+            Require(flips == (seconds * 2 == n ? 1 : 0) && ballot.Decide(active, NoTie) == null);
+        }
+        ballot = Open();
+        Require(ballot.Cast(Vote(1, 1)) && ballot.Cast(Vote(2, 0)));
+        Require(ballot.Decide(7, NoTie) == null);
+        Require(ballot.Decide(2, NoTie).Player == 2 && ballot.SecondCount == 0);
+    }
+
+    static void MayorCodec()
+    {
+        var first = MayorPayload();
+        var offer = Complete(12, 42, new List<NetCommand>(), first);
+        using (var reader = new BinaryReader(new MemoryStream(offer)))
+        {
+            uint seq = 0;
+            byte[] seen = null;
+            var commands = Receive(reader, 12, 6, ref seq, out ulong hash, room: true, offer: p => seen = p);
+            Require(hash == 42 && seq == 0 && seen.AsSpan().SequenceEqual(first) && commands.Count == 0);
+        }
+        Reject(() => Decode(offer));
+        Reject(() => Complete(12, 42, new List<NetCommand>(), MayorPayload(index: 1)));
+        var second = MayorPayload(int.MaxValue, 1, new string('甲', 40), new string('乙', 40));
+        Require(ValidMayor(first, out int round) && round == 1 && !ValidHud(CmdKind.ChooseMayor, first));
+        Require(ValidMayor(second, out round) && round == int.MaxValue);
+        Require(!ValidMayor(null, out round) && round == 0);
+        for (int i = 0; i < second.Length; ++i)
+            Require(!ValidMayor(second[..i], out _));
+
+        List<NetCommand> Read(bool room, params NetCommand[] orders)
+        {
+            var packet = Complete(1, 42, new List<NetCommand>(orders));
+            using var r = new BinaryReader(new MemoryStream(packet));
+            uint seq = 0;
+            var decoded = Receive(r, 1, 2, ref seq, out ulong hash, room: room);
+            Require(seq == orders.Length && hash == 42 && r.BaseStream.Position == packet.Length);
+            return decoded;
+        }
+        var vote = new NetCommand { Player = 1, Kind = (ushort)CmdKind.ChooseMayor, Data = second, IssueTime = 1, Seq = 1 };
+        var hud = new NetCommand { Player = 2, Kind = (ushort)CmdKind.HudExecute, Data = new byte[69], IssueTime = 2, Seq = 2 };
+        Require(Read(true, vote, hud)[0].Data.AsSpan().SequenceEqual(second));
+        Reject(() => Read(false, vote));
+        Reject(() => Read(true, vote, new NetCommand {
+            Player = 2, Kind = (ushort)CmdKind.ChooseMayor, Data = first, IssueTime = 2, Seq = 2 }));
+
+        var badText = MayorPayload();
+        badText[2] = badText[6] = 0xff;
+        var longPrefix = MayorPayload(male: "aa", chosen: "a");
+        longPrefix[1] = 0x81;
+        longPrefix[2] = 0;
+        foreach (var bad in new[] {
+            MayorPayload(0), MayorPayload(-1), MayorPayload(index: 2),
+            MayorPayload(male: ""), MayorPayload(female: ""), MayorPayload(chosen: ""),
+            MayorPayload(female: "a"), MayorPayload(index: 1, chosen: "a"), MayorPayload(chosen: "z"),
+            MayorPayload(male: "a\n"), MayorPayload(female: "b\u0085"), MayorPayload(chosen: "a\0"),
+            MayorPayload(female: new string('乙', 41)), badText, longPrefix, first[..^1], new byte[369],
+            new byte[] { 0, 1, 97, 1, 98, 1, 97, 1, 0, 0, 0, 1 }
+        })
+        {
+            Require(!ValidMayor(bad, out round) && round == 0);
+            vote.Data = bad;
+            Reject(() => Read(true, vote));
+        }
+
+        BadClient(w => Submit(w, 1, CmdKind.ChooseMayor, first));
+        BadClient(w => Submit(w, 1, CmdKind.ChooseMayor, first), verified: false, room: true);
+        BadClient(w => Submit(w, 1, CmdKind.ChooseMayor, badText), room: true);
+        BadClient(w => Submit(w, 1, CmdKind.ChooseMayor, new byte[369]), room: true);
+        Pair((host, client) =>
+        {
+            using var peer = new Peer(host, 1, 20, room: true);
+            peer.Start();
+            var w = new BinaryWriter(client.GetStream());
+            peer.Publish(0, 42, Complete(0, 42, new List<NetCommand>()));
+            Ack(w, 0, 42);
+            Submit(w, 1, CmdKind.ChooseMayor, first);
+            Submit(w, 1, CmdKind.ChooseMayor, first);
+            Require(SpinWait.SpinUntil(() => peer.Duplicates == 1, 3000));
+            Require(peer.TakeVote()?.Kind == (ushort)CmdKind.ChooseMayor && peer.TakeVote() == null && peer.Take() == null);
+        });
+    }
+
+    static byte[] Waiting(int round, byte voted, byte active, uint serial)
+    {
+        using var b = new MemoryStream();
+        using var w = new BinaryWriter(b);
+        w.Write(VoteWaitHeader);
+        w.Write(round);
+        w.Write(voted);
+        w.Write(active);
+        w.Write(serial);
+        return b.ToArray();
+    }
+
+    static void VoteHeartbeats()
+    {
+        void DecodeWait(byte[] heartbeat, long tick = 2, bool room = true)
+        {
+            using var packet = new MemoryStream();
+            packet.Write(heartbeat);
+            packet.Write(Complete(tick, 42, new List<NetCommand>()));
+            packet.Position = 0;
+            using var reader = new BinaryReader(packet);
+            uint seq = 10;
+            int seen = 0;
+            var orders = Receive(reader, tick, 2, ref seq, out ulong hash,
+                _ => throw new Exception("Heartbeat treated as an echo"), room,
+                (round, voted, active, serial) =>
+                {
+                    Require(round == 1 && voted == 2 && active == 3 && serial == 1);
+                    seen++;
+                });
+            Require(seen == 1 && seq == 10 && hash == 42 && orders.Count == 0);
+        }
+        var valid = Waiting(1, 2, 3, 1);
+        DecodeWait(valid);
+        Reject(() => DecodeWait(valid, room: false));
+        Reject(() => DecodeWait(valid, tick: 0));
+        Reject(() => DecodeWait(Waiting(0, 0, 3, 1)));
+        Reject(() => DecodeWait(Waiting(1, 0, 0, 1)));
+        Reject(() => DecodeWait(Waiting(1, 0, 4, 1)));
+        Reject(() => DecodeWait(Waiting(1, 2, 1, 1)));
+        Reject(() => DecodeWait(Waiting(1, 0, 3, 0)));
+        BadClient(w => VoteReply(w, 1));
+        BadClient(w => VoteReply(w, 1), room: true);
+
+        Pair((host, client) =>
+        {
+            using var peer = new Peer(host, 1, 240, room: true, players: 2);
+            peer.Start();
+            Reject(() => peer.VoteHeartbeat(1, 0, 3));
+            peer.Publish(0, 42, Complete(0, 42, new List<NetCommand>()));
+            var writer = new BinaryWriter(client.GetStream());
+            Ack(writer, 0, 42);
+            Require(SpinWait.SpinUntil(() => peer.VerifiedTick == 0, 3000));
+            Reject(() => peer.VoteHeartbeat(1, 0, 2)); // Our seat is absent.
+            Reject(() => peer.VoteHeartbeat(1, 0, 7));
+            peer.VoteHeartbeat(1, 0, 3);
+            VoteReply(writer, 2);
+            Require(SpinWait.SpinUntil(() => peer.Failure == "Unexpected voting reply", 3000));
+            Require(peer.VerifiedTick == 0 && peer.TakeVote() == null);
+        });
+        Pair((host, client) =>
+        {
+            using var peer = new Peer(host, 1, 240, room: true);
+            peer.Start();
+            peer.Publish(0, 42, Complete(0, 42, new List<NetCommand>()));
+            for (int i = 0; i < VoteWindow; ++i) peer.VoteHeartbeat(1, 0, 1);
+            Require(peer.PendingVoteReplies == VoteWindow && peer.Failure == null);
+            peer.VoteHeartbeat(1, 0, 1);
+            Require(peer.Failure == "Voting reply timeout");
+        });
     }
 
     // Real transport, synthetic empty ticks. The last socket never consumes a
@@ -152,6 +348,10 @@ static partial class Program
         SeatInterpolationTests.Run();
         EntityTests.Run();
         RoomChecks();
+        MayorCodec();
+        MayorElections();
+        RoomPasswordTests.Run();
+        VoteHeartbeats();
         DesktopSeats();
         var cmd = new NetCommand { Player = 1, Kind = 2, IssueTime = 1, Seq = 1, Data = new byte[69] };
         var orders = new List<NetCommand> { cmd };
@@ -199,7 +399,7 @@ static partial class Program
             Ack(writer, 0, 42);
             for (int i = 0; i < 2; i++) Submit(writer, 1, CmdKind.HudRightClick, new byte[69]);
             Require(SpinWait.SpinUntil(() => peer.Duplicates == 1, 2000));
-            Require(peer.Take()?.Player == 2 && peer.Take() == null);
+            Require(peer.Take(3, 3) == null && peer.Take(4, 3)?.Player == 2 && peer.Take(4, 3) == null);
             peer.Publish(1, 42, Complete(1, 42, new List<NetCommand>()));
             Ack(writer, 1, 43);
             Require(SpinWait.SpinUntil(() => peer.Failure != null, 2000));

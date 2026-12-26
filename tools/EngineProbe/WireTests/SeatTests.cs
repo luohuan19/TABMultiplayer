@@ -44,6 +44,93 @@ static partial class Program
             });
     }
 
+    static void MayorVotes(SeatConnection client, TcpClient host)
+    {
+        using var peer = new Peer(host, 2, 240, room: true, players: 2);
+        peer.Start();
+        uint seq = 0;
+        void Frame(int tick, NetCommand command = null)
+        {
+            var orders = new List<NetCommand>();
+            if (command != null)
+            {
+                command.IssueTime = command.Seq = ++seq;
+                orders.Add(command);
+            }
+            peer.Publish(tick, 42, Complete(tick, 42, orders));
+            Require(SpinWait.SpinUntil(() => client.TryReceive(out _, out _, out _), 3000));
+            Require(client.Ack(tick, 42));
+            Require(SpinWait.SpinUntil(() => peer.VerifiedTick == tick, 3000));
+        }
+        NetCommand Take(uint id, bool ballot = false)
+        {
+            NetCommand command = null;
+            Require(SpinWait.SpinUntil(() => (command = ballot ? peer.TakeVote() : peer.Take()) != null, 3000));
+            Require(command.Seq == id && command.Player == 2);
+            return command;
+        }
+
+        var first = MayorPayload();
+        Require(!client.Submit(CmdKind.ChooseMayor, first) && client.PendingMayorRound == 0);
+        Frame(0);
+        Require(!client.Submit(CmdKind.ChooseMayor, MayorPayload(index: 2)));
+        var hud = new byte[69];
+        for (int i = 0; i < PendingLimit; i++) Require(client.Submit(CmdKind.HudExecute, hud));
+        Require(!client.Submit(CmdKind.HudExecute, hud));
+        Require(client.Submit(CmdKind.ChooseMayor, first));
+        first[0] = 255;
+        Require(client.PendingMayorRound == 1 && client.Outstanding == PendingLimit + 1);
+        Require(!client.Submit(CmdKind.ChooseMayor, MayorPayload(index: 1)));
+        Require(!client.Submit(CmdKind.ChooseMayor, MayorPayload(2)));
+        // ACK 1 follows all submissions on the same FIFO. Both queue limits
+        // must hold before the engine thread consumes any of the requests.
+        Frame(1);
+        var vote = Take(PendingLimit + 1, ballot: true);
+        Require(vote.Kind == (ushort)CmdKind.ChooseMayor && vote.Data[0] == 0 && peer.TakeVote() == null);
+        Require(client.MayorProgress(1) == "");
+        // While the game thread is paused, the socket threads alone answer
+        // more than a full window of heartbeats. No simulated ACKs or ticks.
+        for (int i = 0; i <= VoteWindow; i++)
+        {
+            peer.VoteHeartbeat(1, 2, 3);
+            Require(SpinWait.SpinUntil(() => peer.PendingVoteReplies == 0 && client.MayorProgress(1) == "已投 1/2 票", 3000));
+            Require(client.MayorProgress(2) == "" && client.Buffered == 0 && peer.VerifiedTick == 1);
+            Require(client.PendingMayorRound == 1 && client.Outstanding == PendingLimit + 1);
+        }
+        var order = Take(1);
+        for (uint i = 2; i <= PendingLimit; ++i) Require(Take(i).Kind == (ushort)CmdKind.HudExecute);
+        Require(peer.Take() == null);
+
+        // The final decision names another voter and chooses the other ID.
+        vote.Player = 1;
+        vote.Data = MayorPayload(index: 1);
+        Frame(2, vote);
+        Require(client.PendingMayorRound == 0 && client.Outstanding == PendingLimit);
+        Require(client.MayorProgress(1) == "" && client.TakeReceiveGap() == 0);
+        Require(!client.Submit(CmdKind.ChooseMayor, MayorPayload()) && !client.Submit(CmdKind.HudExecute, hud));
+        // A save can span many read timeouts between elections. Its replies
+        // share the pause sequence but cannot change a vote or acknowledge a tick.
+        for (int i = 0; i <= VoteWindow; i++)
+        {
+            peer.SaveHeartbeat();
+            Require(SpinWait.SpinUntil(() => peer.PendingVoteReplies == 0, 3000));
+            Require(client.Buffered == 0 && peer.VerifiedTick == 2 && client.MayorProgress(1) == "");
+        }
+        Frame(3, order);
+        Require(client.Outstanding == PendingLimit - 1);
+        Require(client.Submit(CmdKind.ChooseMayor, MayorPayload(2)) && client.PendingMayorRound == 2);
+        var next = Take(PendingLimit + 2, ballot: true);
+        peer.VoteHeartbeat(2, 2, 3);
+        Require(SpinWait.SpinUntil(() => client.MayorProgress(2) == "已投 1/2 票", 3000));
+        peer.VoteHeartbeat(2, 2, 2);
+        Require(SpinWait.SpinUntil(() => client.MayorProgress(2) == "已投 1/1 票", 3000));
+        Frame(4, next);
+        Require(client.PendingMayorRound == 0 && client.Outstanding == PendingLimit - 1);
+        Require(!client.Submit(CmdKind.ChooseMayor, MayorPayload(2)) && client.Failure == null);
+        peer.RejectMayorVote();
+        Require(peer.Failure != null && peer.TakeVote() == null);
+    }
+
     static void DesktopSeats()
     {
         RoomEchoChecks();
@@ -126,6 +213,16 @@ static partial class Program
                 test(client, host);
             }
 
+            Connect(MayorVotes);
+            foreach (var invalid in new[] { Waiting(1, 0, 1, 1), Waiting(1, 0, 3, 2) })
+                Connect((client, host) =>
+                {
+                    var stream = host.GetStream();
+                    stream.Write(Complete(0, 42, new List<NetCommand>()));
+                    stream.Write(invalid);
+                    Require(SpinWait.SpinUntil(() => client.Failure == "Unexpected voting heartbeat", 3000));
+                    Require(client.MayorProgress(1) == "");
+                });
             Connect((client, host) =>
             {
                 using var peer = new Peer(host, 2, ticks, room: true);

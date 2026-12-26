@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# Private one-room helper. Never export the local runtime, tickets, or game data.
+set -euo pipefail
+umask 077
+cd "$HOME/tabmp-check"
+export DOCKER_HOST=unix:///var/run/docker.sock
+n=${1:-1}
+ticks=${2:-1800}
+usage() {
+    echo '用法 bash tools/try-room-v37.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
+    echo "查看状态 bash tools/try-room-v37.sh --status" >&2
+    exit 2
+}
+public_port=25565
+room_status() {
+    local active_id live_c opened cutoff now route
+    active_id=$(readlink current 2>/dev/null || true)
+    if [[ ! $active_id =~ ^logs/room-[[:alnum:]]{8}$ || ! -f $active_id/container.id ]]; then
+        if flock -n 9; then
+            echo '当前没有已发布的房间。'
+        else
+            echo '测试房间正在准备或关闭。等待原窗口显示房间就绪或关闭即可。'
+        fi
+        return 0
+    fi
+    live_c=$(cat "$active_id/container.id")
+    if [[ ! $live_c =~ ^[0-9a-f]{64}$ || "$(docker inspect --format '{{index .Config.Labels "tabmp.room"}} {{.State.Running}}' "$live_c" 2>/dev/null)" != "$active_id true" ]]; then
+        echo "席位目录仍在，但房间容器未在运行。请检查 $active_id 的运行摘要。"
+        return 0
+    fi
+    echo "已有测试房间，日志在 $active_id。无需重复开房。"
+    if docker exec -u 1000:1000 -w /home/probe "$live_c" bash -c 'grep -q "AUTH START" active/room-*/tmp*/0/bin/logs/TABMP_replay*.log 2>/dev/null || grep -Eq "^[0-9]+," active/room-*/world-0/replay-*/progress.csv 2>/dev/null' </dev/null; then
+        echo '对局已开始，已使用的席位无法重新加入。'
+        return 0
+    fi
+    if [[ ! -s $active_id/seat-1.zip ]]; then echo '未找到本局席位，请确认房间仍在等待玩家。'; return 0; fi
+    opened=$(stat -c %Y "$active_id/seat-1.zip")
+    cutoff=$((opened+600))
+    now=$(date +%s)
+    if ((now+30>=cutoff)); then
+        echo '本局入场时间即将结束或已经结束，请等待本局关闭。'
+        return 0
+    fi
+    route='自动 SSH 转发'
+    if [[ -s $active_id/public.log ]] && grep -qx "PUBLIC $public_port" "$active_id/public.log" && [[ -n "$(ss -Hlt "sport = :$public_port")" ]]; then
+        route="公网直连（TCP $public_port）或自动 SSH 转发"
+    fi
+    echo "席位已发布，预计约 $(date -d "@$cutoff" '+%H:%M:%S %Z') 截止入场，请预留游戏载入时间。"
+    echo "打开 JoinRoom.exe，选择${route}，点击「只检查连接」确认席位可用。"
+}
+exec 9>>tools/room.lock
+if [[ $n = --status && $# = 1 ]]; then room_status; exit 0; fi
+if [[ ! $n =~ ^[1-6]$ || ! $ticks =~ ^[1-9][0-9]{2,5}$ ]] || (( ticks < 240 || ticks > 100000 )); then usage; fi
+flock -n 9 || { room_status; exit 2; }
+nb=()
+public_mode=0
+public_ip=${TABMP_PUBLIC_IP:-}
+if [[ ${3:-} == --public ]]; then
+    [[ $# == 3 ]] || usage
+    public_mode=1
+    [[ -n $public_ip ]] || { echo '未设置公网地址。'; exit 2; }
+    command -v openssl >/dev/null
+    bind_ip=$(ip -j -4 addr show dev eth0 | python3 -c 'import sys,json,ipaddress; ip,=[a["local"] for iface in json.load(sys.stdin) for a in iface["addr_info"] if a["family"]=="inet" and a["scope"]=="global"];print(ipaddress.IPv4Address(ip))')
+    if [[ -n "$(ss -Hlt "sport = :$public_port")" ]]; then echo "TCP $public_port 已被使用，未修改其他服务。"; exit 2; fi
+elif (( $# > 2 )); then
+    shift 2
+    [[ $1 == --netbird && $# -le 7 ]] || usage
+    shift
+    if (( $# == 0 )); then usage; fi
+    ip4=$(ip -j -4 addr show dev wt0 | python3 -c 'import sys,json,ipaddress; a,=[a["local"] for i in json.load(sys.stdin) for a in i["addr_info"] if a["family"]=="inet" and ipaddress.ip_address(a["local"]) in ipaddress.ip_network("100.64.0.0/10")]; print(a)')
+    nb=(--netbird "$ip4")
+    python3 -c 'import sys,ipaddress; sys.exit(not all(ipaddress.IPv4Address(ip) in ipaddress.ip_network("100.64.0.0/10") for ip in sys.argv[1:]))' "$@" || usage
+    for source in "$@"; do nb+=(--allow "$source"); done
+fi
+if [[ -n "$(docker ps -q --filter label=tabmp.check=managed)" ]]; then echo "已有隔离测试在运行，本次未开房。"; exit 2; fi
+if [[ -e current || -L current ]]; then echo '上次席位目录未释放，请检查 current。'; exit 2; fi
+if (( $(df -m . | tail -1 | awk '{print $4}') < 5500 )); then echo '磁盘可用空间不足，未启动容器。'; exit 2; fi
+if (( $(awk '/MemAvailable/{print $2}' /proc/meminfo) < 4250000 )); then echo '可用内存不足，未启动容器。'; exit 2; fi
+cloud_id=${TABMP_CLOUD_ID:-}
+workers=${TABMP_CLOUD_THREADS:-0}
+delay=${TABMP_CLOUD_DELAY:-0}
+quick=${TABMP_CLOUD_QUICK:-0}
+[[ $delay =~ ^[0369]$ && $workers =~ ^[023468]$ && $quick =~ ^[012]$ ]] || usage
+if (( workers == 0 )); then workers=3; elif (( workers > 4 )); then workers=4; fi
+if [[ -n $cloud_id ]]; then
+    [[ $cloud_id =~ ^[0-9a-f]{32}$ && -d cloud/$cloud_id/input && ! -e cloud/$cloud_id/room ]] || usage
+    base=cloud/$cloud_id
+fi
+expected=${TABMP_ROOM_SHA256:-}
+[[ $expected =~ ^[0-9a-f]{64}$ ]] || { echo '尚未配置房间包校验值。'; exit 2; }
+pkg=tools/TABMP-catchup.7-room-v37.zip
+test "$(sha256sum "$pkg" | cut -d ' ' -f1)" = "$expected" || { echo '实验包校验失败，未创建房间。'; exit 1; }
+image=$(cat tools/runtime-10/image.id)
+[[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
+test "$(docker image inspect --format '{{.Id}} {{index .Config.Labels "tabmp.role"}}' tabmp-local:wine48-v1)" = "$image wine48-v1"
+d=$(mktemp -d logs/room-XXXXXXXX)
+echo "正在从本机缓存创建隔离房间。日志在 $d。请保持当前窗口打开。"
+bridge= c= room= gateway=
+# Wine maps original slot names through the Unix locale. The minimal
+# image otherwise uses POSIX, which cannot name a Chinese save on disk.
+probe() {
+    docker exec -i -u 1000:1000 -w /home/probe -e HOME=/home/probe -e LC_ALL=C.UTF-8 -e WINEARCH=win64 \
+        -e WINEPREFIX=/home/probe/prefix -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mshtml= "$c" "$@"
+}
+cleanup() {
+    status=$?; trap - EXIT HUP INT TERM; set +e
+    if [[ -L current && "$(readlink current)" == "$d" ]]; then unlink current; fi
+    if [ -n "$gateway" ]; then kill -TERM "$gateway" 2>/dev/null; wait "$gateway" 2>/dev/null; fi
+    if [ -n "$bridge" ]; then kill -TERM "$bridge" 2>/dev/null; wait "$bridge" 2>/dev/null; fi
+    for i in $(seq "$n"); do unlink "$d/seat-$i.zip" 2>/dev/null; done
+    if [[ $c =~ ^[0-9a-f]{64}$ && "$(cat "$d/container.id")" == "$c" && "$(docker inspect --format '{{index .Config.Labels "tabmp.room"}}' "$c" 2>/dev/null)" == "$d" ]]; then
+        if [[ $room =~ ^/home/probe/active/room-[a-z0-9_-]+$ ]]; then
+            probe sh -c 'grep -hE "AUTH (ADMIT|FINAL|REJECT|START|PROBE|ORDER|READY|MAYOR|OPTIONS)|CLOUD SAVE|CLOCK PROBE stopped|SEAT stopped|Room expired|Loading failed|Applying the recorded start state failed" "$1"/world-0/logs/TABMP_replay*.log "$1"/tmp*/0/bin/logs/TABMP_replay*.log "$1"/world-0/replay-*/probe-replay.log 2>/dev/null | tail -80' sh "$room" </dev/null >"$d/authority.log"
+            if grep -q 'Room expired' "$d/authority.log"; then echo '十分钟内席位未到齐，房间已过期。请重新开房。'; fi
+        fi
+        if [[ -n $cloud_id && -s $base/room ]] && probe test -s cloud/latest </dev/null; then
+            if ! collected=$(bash tools/cloud-host-v37.sh collect "$cloud_id" </dev/null); then
+                echo '存档归档失败，请取回上次保存。' >&2
+                status=1
+            elif [[ $collected == finished ]]; then
+                echo TABMP_FINAL
+            fi
+        fi
+        docker stop -t 6 "$c" >/dev/null
+    fi
+    echo "测试房间已关闭。运行摘要保留在 $d。"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
+docker run --rm --init --network none -d --label tabmp.check=managed --label "tabmp.room=$d" --label "tabmp.cloud=$cloud_id" \
+    --memory=5g --memory-swap=5g --cpus=3.5 --pids-limit=512 --shm-size=256m \
+    --security-opt=no-new-privileges=true "$image" sleep 12500 > "$d/container.id"
+c=$(cat "$d/container.id")
+test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{len .NetworkSettings.Networks}} {{len .Mounts}} {{.Image}}' "$c")" = "none 1 0 $image"
+echo '正在断网容器内载入共享基地。'
+tar -C runtime -cf - gog-lq | probe tar -xf - --no-same-owner
+source_dir=/home/probe/tries/trial03
+room_env=()
+if [[ -n $cloud_id ]]; then
+    printf '%s\n' "$c" >"$base/container"
+    printf '%s\n' "$d" >"$base/room"
+    probe mkdir -m 700 cloud </dev/null
+    source_dir=/home/probe/cloud/prepared
+    tar -C "$base" -cf - input | probe tar -C cloud -xf - --no-same-owner
+    private=${TABMP_CLOUD_PRIVATE:-0}
+    [[ $private =~ ^[01]$ ]] || usage
+    if [[ $private == 1 ]]; then
+        [[ -f $base/password && -s $base/password && ! -L $base/password ]] || exit 1
+        probe sh -ec 'umask 077; cat >cloud/password' <"$base/password"
+        unlink "$base/password"
+    else
+        [[ ! -e $base/password && ! -L $base/password ]] || exit 1
+    fi
+    room_env=('TABMP_CLOUD_STORAGE=Z:\home\probe\cloud' "TABMP_CLOUD_PRIVATE=$private" "TABMP_CLOUD_DELAY=$delay")
+else
+    probe tar -xzf - --no-same-owner tries/trial03 < logs/headless-03/recordings.tar.gz
+fi
+probe sh -c 'cat > test.zip; unzip -q test.zip -d bin; cd bin; sha256sum --quiet -c SHA256SUMS' < "$pkg"
+probe bash -se <<'PREPARE'
+(cd gog-lq && sha256sum -c --quiet SHA256SUMS)
+timeout 30s wineserver -w
+documents="$WINEPREFIX/drive_c/users/ubuntu/Documents"
+if test -L "$documents"; then unlink "$documents"; fi
+docs="$documents/My Games/They Are Billions"
+mkdir -p "$docs"; cp gog-lq/Configuration.txt "$docs/Configuration.txt"
+PREPARE
+unzip -p "$pkg" room_bridge.py > "$d/room_bridge.py"
+if [[ -n $cloud_id ]]; then
+    if ! probe env "TABMP_CLOUD_QUICK=$quick" bash bin/cloud-prepare.sh /home/probe/gog-lq/game /home/probe/cloud </dev/null >"$d/import.log" 2>&1; then
+        if probe sh -c 'grep -qh "is locked for this account" cloud/prepare-logs-*/engine/*record*.log' </dev/null; then
+            echo TABMP_THEME_LOCKED
+        elif probe sh -c 'grep -qh "CLOUD IMPORT multiple bases" cloud/prepare-logs-*/engine/*record*.log' </dev/null; then
+            echo TABMP_MULTI_BASE
+        else
+            echo TABMP_PREPARE_FAILED
+        fi
+        exit 1
+    fi
+fi
+probe env "${room_env[@]}" python3 -B bin/room.py /home/probe/gog-lq/game "$source_dir" /home/probe/active --players "$n" --ticks "$ticks" --server-workers "$workers" --smooth </dev/null >"$d/room.log" 2>&1 &
+pid=$!
+for _ in {1..330}; do
+    grep -q "^SEAT  $n " "$d/room.log" && break
+    kill -0 "$pid" 2>/dev/null || { cat "$d/room.log"; exit 1; }
+    sleep 1
+done
+port=$(awk '/^PORT  /{print $2}' "$d/room.log")
+[[ $port =~ ^[0-9]{1,5}$ ]]
+room=$(awk '/^ROOM  /{print $2}' "$d/room.log")
+[[ $room =~ ^/home/probe/active/room-[a-z0-9_-]+$ ]]
+for i in $(seq "$n"); do
+    probe cat "$room/seats/seat-$i.zip" </dev/null > "$d/seat-$i.zip"
+    unzip -tq "$d/seat-$i.zip" >/dev/null
+done
+python3 -B "$d/room_bridge.py" "$c" "$port" "${nb[@]}" </dev/null >"$d/bridge.log" 2>&1 &
+bridge=$!
+for _ in {1..60}; do grep -q '^BRIDGE ' "$d/bridge.log" && break; kill -0 "$bridge" 2>/dev/null || break; sleep .2; done
+grep -q '^BRIDGE ' "$d/bridge.log" || { cat "$d/bridge.log"; exit 1; }
+if (( public_mode )); then
+    unzip -p "$pkg" public_room.py > "$d/public_room.py"
+    python3 -B "$d/public_room.py" --bind "$bind_ip" --public "$public_ip" --port "$public_port" --target "$port" --seats "$d" </dev/null >"$d/public.log" 2>&1 &
+    gateway=$!
+    for _ in {1..120}; do
+        grep -qxF "PUBLIC $public_port" "$d/public.log" && break
+        kill -0 "$gateway" 2>/dev/null || break
+        sleep .2
+    done
+    grep -qxF "PUBLIC $public_port" "$d/public.log" && kill -0 "$gateway" || { echo "无法启动加密公网入口。"; exit 1; }
+fi
+ln -sT "$d" current
+if [[ -n $cloud_id ]]; then echo TABMP_READY; fi
+echo "房间已就绪，用时 ${SECONDS} 秒。预计约 $(date -d "+10 minutes" "+%H:%M:%S %Z") 截止入场。请保持此窗口打开并预留载入时间。"
+echo '可在启动器设置画面帧率上限。开局后按 Ctrl+Shift+I 切换帧率和主机延迟显示。'
+if (( public_mode )); then
+    echo "本次公网入口 $public_ip:$public_port 已在主机监听，仍需云防火墙允许 TCP $public_port。"
+    echo '房主用 v3.7 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
+    echo '可先点「只检查连接」。公网失败时，同一窗口可改选「自动 SSH 转发」，无需重开房间。'
+    echo '队友用公网直连（TLS 加密）和各自的私有席位 ZIP。无需填写地址、端口或 SSH。'
+elif (( ${#nb[@]} )); then
+    echo "房主打开 v3.7 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
+    echo "队友选择 NetBird 直连，填 $ip4，使用房主私发的对应席位 ZIP，无需运行 SSH。"
+else
+    echo '房主打开 v3.7 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
+fi
+if (( n > 1 || ${#nb[@]} )); then
+    for i in $(seq "$n"); do echo "scp mc:tabmp-check/current/seat-$i.zip ."; done
+fi
+rc=0; wait "$pid" || rc=$?
+tail -2 "$d/room.log"
+if [[ $rc == 0 ]]; then
+    probe python3 - "$room" <<'STATS' | tee "$d/timing.log" || echo '本局已完成，未生成帧间隔摘要。'
+from pathlib import Path
+import sys
+file, = Path(sys.argv[1]).glob('world-0/replay-*/progress.csv')
+rows = [list(map(int, row.split(','))) for row in file.read_text().splitlines()][30:]
+times = [row[1] for row in rows]
+gaps = sorted(b-a for a,b in zip(times,times[1:]))
+if gaps and times[-1]>times[0]:
+    rate = 1000*len(gaps)/(times[-1]-times[0])
+    p95 = gaps[int(.95*(len(gaps)-1))]
+    print(f'服务器稳定阶段每秒 {rate:.2f} 个逻辑帧，发帧间隔 P95 为 {p95} 毫秒，最大 {gaps[-1]} 毫秒，超过 50 毫秒的间隔有 {sum(d>50 for d in gaps)} 次。')
+    for column in range(2,len(rows[0])):
+        behind, tick = max((row[0]-row[column],row[0]) for row in rows)
+        print(f'席位 {column-1} 最多有 {behind} 个逻辑帧未确认，出现在第 {tick} 帧。')
+STATS
+fi
+exit "$rc"

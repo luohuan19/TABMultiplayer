@@ -74,7 +74,10 @@ public sealed partial class Session
             throw new IOException("The game did not select the private save directory");
     }
 
-    internal string SeatStatus => displayStatus ?? (ticket == null ? "TABMP 云端测试 · 正在载入" :
+    internal string SeatStatus => Mayors.RoomRound > 0 && seat != null
+        ? "执政官投票 · " + (seat.PendingMayorRound == Mayors.RoomRound ? "已投票，等待队友" : "请选择一位候选人") +
+            "  " + seat.MayorProgress(Mayors.RoomRound)
+        : displayStatus ?? (ticket == null ? "TABMP 云端测试 · 正在载入" :
         $"TABMP 云端测试 · 席位 {ticket.Slot}/{ticket.Players} · " +
         (checkedTick < 0 ? "等待开局校验" : "开局校验通过"));
 

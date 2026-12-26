@@ -1888,6 +1888,10 @@ internal sealed partial class MainForm : Form
 		_installLine = Theme.L(InstallSummary(out var ok), 30, 642, Theme.Small, ok ? Theme.Sub : Theme.Bad, 712);
 		panel.Controls.Add(_installLine);
 		BuildRouteControls(panel, firstDirectControl);
+		Button cloudRoom = Theme.Btn(Txt.CloudRoom, 248, 18, 136, 30);
+		Theme.Tip.SetToolTip(cloudRoom, Txt.CloudRoomHint);
+		cloudRoom.Click += delegate { OpenCloudRoom(); };
+		panel.Controls.Add(cloudRoom);
 		return panel;
 		Panel Sub(string title, int y, int h)
 		{
@@ -1896,6 +1900,76 @@ internal sealed partial class MainForm : Form
 			panel7.Controls.Add(Theme.L(title, 12, 8, Theme.Small, Theme.Sub));
 			hp.Controls.Add(panel7);
 			return panel7;
+		}
+	}
+
+	/// <summary>The cloud client has its own Mod build and must run in a separate process.</summary>
+	private void OpenCloudRoom()
+	{
+		string directory = Path.Combine(_modDir, "CloudRoom");
+		string launcher = Path.Combine(directory, "JoinRoom.exe");
+		if (!File.Exists(launcher))
+		{
+			MessageBox.Show(this, Txt.MissingCloudRoom, Txt.CloudRoom, MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
+			return;
+		}
+		try
+		{
+			var start = new ProcessStartInfo(launcher)
+			{
+				WorkingDirectory = directory,
+				UseShellExecute = false
+			};
+			// Read the current selection on click. The About page can change it.
+			if (GameFolder.IsGameDir(_gameDir))
+				start.Arguments = "--game-dir \"" + GameFolder.Normalize(_gameDir) + "\"";
+			SaveSettings();
+			CloudOptions(start, _s, _info.SaveDir);
+			start.EnvironmentVariables["TABMP_CLOUD_MAP_TEXT"] = string.Join(" · ", _gTheme.Text, _gDur.Text, _gPop.Text);
+			using Process client = Process.Start(start);
+		}
+		catch (Exception error)
+		{
+			MessageBox.Show(this, Txt.CloudRoomFailed + "\n\n" + error.Message, Txt.CloudRoom,
+				MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
+		}
+	}
+
+	// The adjacent launcher is a separate process. Only the active role's
+	// password belongs in its private environment, never the full config.
+	internal static void CloudOptions(ProcessStartInfo start, LauncherSettings settings, string saveDir)
+	{
+		var config = new Config();
+		ApplyPlay(config, settings);
+		var env = start.EnvironmentVariables;
+		foreach (string key in env.Keys.Cast<string>().Where(k => k.StartsWith("TABMP_CLOUD_", StringComparison.OrdinalIgnoreCase)).ToArray())
+			env.Remove(key);
+		void Number(string key, int value) => env["TABMP_CLOUD_" + key] = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+		env["TABMP_CLOUD_WINDOW"] = string.IsNullOrEmpty(config.Window) ? "game" : config.Window;
+		if (!string.IsNullOrEmpty(config.Password)) env["TABMP_CLOUD_PASSWORD"] = config.Password;
+		Number("MONITOR", config.Monitor);
+		Number("THREADS", config.Parallel);
+		Number("DELAY", config.AutoDelay ? 0 : config.InputDelay);
+		Number("PLAYERS", config.Players);
+		env["TABMP_CLOUD_MODE"] = settings.HostGame == "new" ? "new" : "load";
+		Number("MULTI", settings.MultiColony ? 1 : 0);
+		env["TABMP_CLOUD_NAME"] = string.IsNullOrWhiteSpace(config.NewGameName) ? "TABMP co-op" : config.NewGameName.Trim();
+		Number("THEME", config.NewTheme);
+		env["TABMP_CLOUD_SEED"] = config.NewSeed ?? "";
+		Number("DURATION", settings.NewDur);
+		Number("POPULATION", settings.NewPop);
+		Number("SCALE", (int)Math.Round(config.MapScale * 4));
+		Number("SPREAD", config.ZombieSpread);
+		Number("TYPES", config.ZombieTypes);
+		Number("EXTRAS", config.ZombieExtras);
+		Number("QUICK", settings.QuickNoResearch ? 2 : settings.QuickStart ? 1 : 0);
+		// Used only to preselect the local file in the host window.
+		if (!string.IsNullOrEmpty(saveDir))
+		{
+			env["TABMP_CLOUD_SAVEDIR"] = saveDir;
+			if (settings.HostGame == "load" && !string.IsNullOrWhiteSpace(config.HostSave) &&
+				config.HostSave.IndexOfAny(Path.GetInvalidFileNameChars()) < 0)
+				env["TABMP_CLOUD_SAVE"] = Path.Combine(saveDir, config.HostSave + ".zxsav");
 		}
 	}
 

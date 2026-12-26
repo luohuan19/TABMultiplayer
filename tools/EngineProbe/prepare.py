@@ -29,7 +29,8 @@ def prepare(root):
     for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe',
                  'AuthorityWire', 'AuthorityBenchmark', 'EntityChecks', 'OrderTrace', 'Extension',
                  'AuthorityPacing', 'SeatPacing', 'SeatFrameStats', 'SeatFrameLimiter',
-                 'DesktopSeat', 'SeatConnection', 'RoomProbe'):
+                 'DesktopSeat', 'SeatConnection', 'RoomProbe', 'MayorBallot', 'RoomMayors',
+                 'CloudImport', 'CloudSave', 'RoomPassword'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -49,6 +50,7 @@ def prepare(root):
          'if (ReplayClock.Streaming) _lastTick = Cfg.MaxTicks - 1;'),
         ('public void QueueCommand(CmdKind kind, byte[] data)\n\t{',
          'if (ProbeSubmit != null) { ProbeSubmit(kind, data); return; }'),
+        ('private void StartContinueLoad()\n\t{', 'if (TryCloudLoad()) return;'),
     ]:
         if text.count(anchor) != 1:
             raise ValueError(f'Expected one Session hook for {anchor}')
@@ -72,17 +74,46 @@ def prepare(root):
     def before(file, anchor, code, tabs=3):
         patch_once(file, anchor, code + '\n' + '\t' * tabs + anchor)
 
+    # The room reuses the native shared-colony window and between-ticks
+    # dispatcher. Offline recordings and ordinary LAN votes keep their hooks.
+    mayors = lab / 'TABMP.MP/Mayors.cs'
+    patch_once(mayors, 'public static class Mayors\n', 'public static partial class Mayors\n')
+    before(mayors, 'yield return item;', 'foreach (var op in OfferPatch(item)) yield return op;')
+    patch_once(lab / 'TABMP.MP/Lockstep.cs', 'public sealed class Lockstep : ILockstep',
+               'public sealed partial class Lockstep : ILockstep')
+    before(mayors, 'if (Session.Instance.CatchingUp) return false;',
+           'if (ReplayClock.Seat) { RoomClick(__instance, __0); return false; }', 2)
+    # The ordinary game catches errors from its choice callback. A room
+    # cannot acknowledge the decision unless the native callback succeeded.
+    before(mayors, 'Log.Error("ChooseMayor apply failed", ex2.InnerException ?? ex2);',
+           'if (ReplayClock.Streaming) { Replay.Active = active; throw; }')
+    before(session, 'Log.Error("Between-ticks event failed", e);',
+           'if (ReplayClock.Streaming && c.Kind == (ushort)CmdKind.ChooseMayor) throw;', 4)
     # A room ZIP is an external input even though it uses the replay loader.
+    patch_once(session, 'private string ReplaySlot => _restoring?.Save.Name ?? RecSave;',
+               'private string ReplaySlot => _restoring?.Save.Name ?? _cloudSlot ?? RecSave;')
+    patch_once(session, 'if (_autoDone || Cfg.Mode != Mode.Host ||',
+               'if (_autoDone || (Cfg.Mode != Mode.Host && !(CloudImport.Creating && _replayLoadStarted)) ||')
+    patch_once(session, '_runDir = Path.Combine(RunsDir(), "rec-" + text +',
+               '_runDir = CloudImport.Creating ? Cfg.Continue : Path.Combine(RunsDir(), "rec-" + text +')
+    for error in ('Log.Warn($"Game setup: map theme {Cfg.NewTheme}',
+                  'Log.Warn("Game setup: map theme " + Prop(theme, "Name")',
+                  'Log.Error("Game setup: starting the new game failed",',
+                  'Log.Error("Saving the start state failed",'):
+        line, = (line for line in session.read_text(encoding='utf-8').splitlines()
+                 if line.lstrip().startswith(error))
+        patch_once(session, line, line + '\n' + line[:len(line)-len(line.lstrip())] +
+                   'if (CloudImport.Creating) Environment.Exit(3);')
     save_filter = lab / 'TABMP.Net/SaveFilter.cs'
     patch_once(save_filter, 'public static volatile bool Enforce;',
                'internal static bool Installed;\n\tpublic static volatile bool Enforce;')
     before(save_filter, 'Log.Info("Save filter: installed', 'Installed = true;', 2)
     patch_once(session, 'SaveFilter.Enforce = IsClient && Cfg.SaveFilter;',
-               'SaveFilter.Enforce = ReplayClock.Seat || (IsClient && Cfg.SaveFilter);')
+               'SaveFilter.Enforce = CloudImport.Active || ReplayClock.Seat || (IsClient && Cfg.SaveFilter);')
     before(session, 'Log.Error("Loading failed", ex.InnerException ?? ex);',
-           'if (ReplayClock.Seat) FailSeat(ex.InnerException ?? ex);')
+           'if (ReplayClock.Seat || CloudImport.Active) FailSeat(ex.InnerException ?? ex);')
     before(session, 'SetStatus("Loading the start state failed',
-           'if (ReplayClock.Seat) FailSeat(new TimeoutException("Seat load timed out"));')
+           'if (ReplayClock.Seat || CloudImport.Active) FailSeat(new TimeoutException("Seat load timed out"));')
     before(session, 'Log.Error("Applying the recorded start state failed", ex);',
            'if (ReplayClock.Seat) FailSeat(ex);')
     patch_once(session, 'if (_replay != null && (missing != 0 || extra != 0))',
@@ -184,7 +215,9 @@ def prepare(root):
                '\t\t\tOverlay.Update(__instance);\n'
                '\t\t\tstats?.EndOverlay(Driver.WallMs);')
     patch_once(driver, 'DeferredRanFor = i;',
-               'DeferredRanFor = i;\n\t\tif (ReplayClock.Seat && !s.SeatBoundary(i)) return false;')
+               'DeferredRanFor = i;\n\t\tif (ReplayClock.Seat && !s.SeatBoundary(i)) return false;\n'
+               '\t\tif (s.Replaying && ls is Lockstep roomQueue && Mayors.RoomRound > 0) '
+               's.RoomBetweenTicks(i, roomQueue);')
     before(driver, 'List<NetCommand> list = ls.Take(i);',
            'if (ReplayClock.SmoothSeat) VisualWallMs = s.SeatVisualStart(wallNow);', 2)
     # Reuse the driver's actual physics threshold, including the tolerance.

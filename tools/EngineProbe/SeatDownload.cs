@@ -46,6 +46,7 @@ internal sealed class SeatDownload : IDisposable
             FileName = scp, WorkingDirectory = directory, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardError = true, Arguments = RoomTunnel.Options + " -B " + remote + " seat.zip"
         };
+        RoomTunnel.CleanEnvironment(info);
         var errors = new StringBuilder();
         int stderrClosed = 0;
         using (var child = Process.Start(info))

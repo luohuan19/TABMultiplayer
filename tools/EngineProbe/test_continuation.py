@@ -18,6 +18,15 @@ def command(tick, phase=0, kind=1):
 
 
 class ContinuationChecks(TestCase):
+    def test_mayor_choice_at_cut_stays_in_the_tail(self):
+        body = b'\x00\x01A\x01B\x01A' + struct.pack('<i', 2)
+        mayor = BATCH.pack(4, 0, 1) + COMMAND.pack(1, 3, 4, 4, len(body)) + body
+        prefix, tail = split_commands(command(3) + mayor, 9, 4)
+        self.assertEqual(prefix, (command(3), [(3, 0, 1, 3)]))
+        self.assertEqual(tail, (mayor, [(4, 1, 3, 4)]))
+        with self.assertRaises(ValueError):
+            split_commands(mayor + BATCH.pack(5, 0, 1) + mayor[BATCH.size:], 9, 5)
+
     def test_split_preserves_whole_batches_including_first_tick_after_cut(self):
         prefix, tail = command(3), command(4) + command(8)
         a, b = split_commands(prefix + tail, 9, 4)

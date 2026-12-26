@@ -14,6 +14,20 @@ from roundtrip import BATCH, COMMAND, ENTITY, HEADER, check_dispatch, difference
 
 
 class RoundTripChecks(TestCase):
+    def test_phase_zero_choice_and_legacy_between_tick_mayors(self):
+        body = b'\x00\x01A\x01B\x01A'
+        data = (BATCH.pack(1, 1, 1) + COMMAND.pack(0, 3, 0, 1, 1) + b'\x01'
+                + BATCH.pack(2, 2, 1) + COMMAND.pack(0, 3, 0, 2, len(body)) + body
+                + BATCH.pack(4, 0, 1) + COMMAND.pack(1, 3, 3, 3, len(body) + 4)
+                + body + struct.pack('<i', 3))
+        events = read_hud(data, 5)
+        self.assertEqual(events, [(4, 1, 3, 3)])
+        line = 'PROBE HUD tick=4 player=1 kind=3 seq=3'
+        check_dispatch(events, line)
+        for log in ('', line + '\nChooseMayor apply failed', line + '\nChooseMayor: no mayor window open'):
+            with self.assertRaises(ValueError):
+                check_dispatch(events, log)
+
     def test_orders_are_dispatched_in_order(self):
         move = COMMAND.pack(0, 2, 114, 0, 2) + b'ab'
         build = COMMAND.pack(0, 1, 115, 1, 1) + b'c'

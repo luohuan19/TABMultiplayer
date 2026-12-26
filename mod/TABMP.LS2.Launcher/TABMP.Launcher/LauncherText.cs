@@ -78,6 +78,14 @@ internal static class LauncherText
 	public static string Game => UiText.Chinese ? "游戏" : "Game";
 	public static string Host => UiText.Chinese ? "我要开房" : "Host a game";
 	public static string Join => UiText.Chinese ? "加入房间" : "Join a game";
+	public static string CloudRoom => UiText.Chinese ? "云端房间" : "Cloud room";
+	public static string CloudRoomHint => UiText.Chinese
+		? "打开云端房间窗口，使用席位包或 SSH 加入由服务器运行的游戏。"
+		: "Open the cloud room window to join a server-hosted game with a seat ZIP or SSH.";
+	public static string MissingCloudRoom => UiText.Chinese
+		? "缺少 CloudRoom\\JoinRoom.exe。请完整解压包含云端房间的 Mod 安装包。"
+		: "Missing CloudRoom\\JoinRoom.exe. Extract the complete mod package with cloud room support.";
+	public static string CloudRoomFailed => UiText.Chinese ? "无法打开云端房间。" : "Could not open the cloud room window.";
 	public static string HostSettings => UiText.Chinese ? "房间设置" : "Host settings";
 	public static string Players => UiText.Chinese ? "玩家人数" : "Players";
 	public static string TwoPlayers => UiText.Chinese ? "2 人（推荐）" : "2 players (recommended)";

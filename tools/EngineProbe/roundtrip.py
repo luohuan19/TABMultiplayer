@@ -8,6 +8,7 @@ import shutil
 import struct
 import subprocess
 from tempfile import mkdtemp
+import unicodedata
 
 from check_replay import ROW, check_clock, compare
 
@@ -19,9 +20,39 @@ ENTITY = struct.Struct('<QiII')
 PAIR = ('session.zxsav', 'session.zxcheck')
 
 
+def mayor_round(payload):
+    """Check the phase-zero choice written by AuthorityWire and return its round."""
+    if not payload or payload[0] > 1:
+        raise ValueError('Invalid mayor index')
+    # Each BinaryWriter UTF-8 string has a canonical one-byte length here.
+    ids = []
+    offset = 1
+    for _ in range(3):
+        if offset >= len(payload):
+            raise ValueError('Truncated mayor ID')
+        size = payload[offset]
+        offset += 1
+        if not 1 <= size <= 120 or offset + size > len(payload):
+            raise ValueError('Invalid mayor ID length')
+        name = bytes(payload[offset:offset+size]).decode('utf-8')
+        if any(unicodedata.category(c) == 'Cc' for c in name):
+            raise ValueError('Invalid mayor ID character')
+        ids.append(name)
+        offset += size
+    if ids[0] == ids[1] or ids[payload[0]] != ids[2]:
+        raise ValueError('Mayor choice does not match the candidates')
+    if len(payload) - offset != 4:
+        raise ValueError('Missing or malformed mayor round')
+    number, = struct.unpack_from('<i', payload, offset)
+    if number <= 0:
+        raise ValueError('Invalid mayor round')
+    return number
+
+
 def batches(data, ticks):
     """Yield each complete batch, including the original bytes for a lossless split."""
     stream = memoryview(data)
+    last_mayor_tick, last_round = -1, 0
     while stream:
         before = stream
         if len(stream) < BATCH.size:
@@ -38,11 +69,18 @@ def batches(data, ticks):
             stream = stream[COMMAND.size:]
             if size < 0 or size > len(stream):
                 raise ValueError('Invalid command length')
-            stream = stream[size:]
             if kind in (1, 2):
                 if phase or not size:
                     raise ValueError('Invalid HUD order')
                 events.append((tick, player, kind, seq))
+            elif kind == 3 and phase == 0:
+                # Legacy between-tick mayor choices have no round suffix.
+                number = mayor_round(stream[:size])
+                if tick <= last_mayor_tick or number <= last_round:
+                    raise ValueError('Duplicate or out-of-order mayor choice')
+                last_mayor_tick, last_round = tick, number
+                events.append((tick, player, kind, seq))
+            stream = stream[size:]
         yield tick, count, events, before[:len(before) - len(stream)]
 
 
@@ -50,7 +88,7 @@ def read_hud(data, ticks):
     """Reject truncated command tails even if the normal replay reader ignored them."""
     events = [event for _, _, group, _ in batches(data, ticks) for event in group]
     if not events:
-        raise ValueError('No HUD orders in recording')
+        raise ValueError('No phase-zero orders in recording')
     return events
 
 
@@ -58,10 +96,11 @@ def check_dispatch(events, log):
     pattern = r'PROBE HUD tick=(\d+) player=(\d+) kind=(\d+) seq=(\d+)'
     actual = [tuple(map(int, match)) for match in re.findall(pattern, log)]
     if actual != events:
-        raise ValueError('Dispatched HUD orders differ from commands.bin')
+        raise ValueError('Dispatched orders differ from commands.bin')
     if any(failure in log for failure in ('Command execution failed', 'Replay: no HUD',
-                                         'Replay of HudExecute failed', 'Replay of HudRightClick failed')):
-        raise ValueError('HUD command execution error')
+                                         'Replay of HudExecute failed', 'Replay of HudRightClick failed',
+                                         'ChooseMayor apply failed', 'ChooseMayor: no mayor window open')):
+        raise ValueError('Command execution error')
 
 
 def snapshot(data):
@@ -107,7 +146,7 @@ def verify(directory, ticks):
         log = (folder / f'probe-{mode}.log').read_text(encoding='utf-8-sig', errors='replace')
         elapsed, _ = check_clock(log, ticks, recording=mode == 'record')
         check_dispatch(events, log)
-        print(f'{directory.name} {mode}: {ticks} ticks in {elapsed} ms, {len(events)} HUD orders')
+        print(f'{directory.name} {mode}: {ticks} ticks in {elapsed} ms, {len(events)} orders')
     if (directory / 'hashes.bin').stat().st_size != ticks * ROW.size:
         raise ValueError('Unexpected recording length')
     with (directory / 'hashes.bin').open('rb') as ref, (replay / 'hashes.bin').open('rb') as result:

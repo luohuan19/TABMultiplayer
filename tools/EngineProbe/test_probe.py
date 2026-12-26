@@ -82,28 +82,14 @@ class IsolatedBuild(TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = Path(__file__).resolve().parents[2]
-            for rel in ('mod/TABMP.LS2/TABMP/Boot.cs', 'mod/TABMP.LS2/TABMP.LS2.csproj',
-                        'mod/TABMP.LS2.Launcher/TABMP.LS2.Launcher.csproj',
-                        'tools/EngineProbe/SceneDrawProbe.cs', 'tools/EngineProbe/NullPlatform.cs',
-                        'mod/TABMP.LS2/TABMP.MP/Bot.cs', 'mod/TABMP.LS2/TABMP.Sim/DeepState.cs',
-                        'mod/TABMP.LS2/TABMP.MP/Session.cs', 'tools/EngineProbe/AuthorityProbe.cs',
-                        'mod/TABMP.LS2/TABMP.Sim/Driver.cs',
-                        'tools/EngineProbe/AuthorityWire.cs', 'tools/EngineProbe/SeatConnection.cs',
-                        'tools/EngineProbe/RoomProbe.cs',
-                        'mod/TABMP.LS2/TABMP.Net/SaveFilter.cs',
-                        'tools/EngineProbe/DesktopSeat.cs', 'mod/TABMP.LS2/TABMP.MP/Queue.cs',
-                        'mod/TABMP.LS2/TABMP/Patches.cs', 'mod/TABMP.LS2/TABMP/Overlay.cs',
-                        'tools/EngineProbe/AuthorityBenchmark.cs', 'tools/EngineProbe/EntityChecks.cs',
-                        'tools/EngineProbe/OrderTrace.cs', 'tools/EngineProbe/Extension.cs',
-                        'tools/EngineProbe/AuthorityPacing.cs', 'tools/EngineProbe/SeatPacing.cs',
-                        'tools/EngineProbe/SeatFrameStats.cs', 'tools/EngineProbe/SeatFrameLimiter.cs',
-                        'mod/TABMP.LS2/TABMP.Sim/Smooth.cs',
-                        'mod/TABMP.LS2/TABMP.MP/Replay.cs', 'mod/TABMP.LS2/TABMP.MP/Builds.cs',
-                        'mod/TABMP.LS2/TABMP.Sim/Profiler.cs', 'mod/TABMP.LS2/TABMP.Sim/Checksum.cs',
-                        'tools/EngineProbe/ProbeRecording.cs',
-                        'tools/EngineProbe/Continuation.cs', 'tools/EngineProbe/ReplayClock.cs'):
-                (root / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source / rel, root / rel)
+            # Give prepare the actual input sources, including the standalone
+            # client files it must keep out of the diagnostic DLL.
+            for pattern in ('tools/EngineProbe/*.cs', 'mod/TABMP.LS2*/*.csproj',
+                            'mod/TABMP.LS2/*.cs', 'mod/TABMP.LS2/TABMP*/*.cs'):
+                for file in source.glob(pattern):
+                    target = root / file.relative_to(source)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(file, target)
             before = (root / 'mod/TABMP.LS2/TABMP/Boot.cs').read_bytes()
             copy = prepare(root)
             self.assertNotEqual(copy, prepare(root))
@@ -118,11 +104,33 @@ class IsolatedBuild(TestCase):
             self.assertTrue((mod / 'DesktopSeat.cs').exists())
             self.assertTrue((mod / 'SeatConnection.cs').exists())
             self.assertTrue((mod / 'RoomProbe.cs').exists())
+            self.assertTrue((mod / 'MayorBallot.cs').exists())
+            self.assertTrue((mod / 'RoomMayors.cs').exists())
+            self.assertTrue((mod / 'CloudImport.cs').exists())
+            self.assertTrue((mod / 'CloudSave.cs').exists())
+            self.assertIn('RoomClick(__instance, __0)', (mod / 'TABMP.MP/Mayors.cs').read_text())
+            self.assertNotIn('RoomClick(', (root / 'mod/TABMP.LS2/TABMP.MP/Mayors.cs').read_text())
             self.assertFalse((mod / 'SeatDownload.cs').exists())
             self.assertFalse((mod / 'RoomTunnel.cs').exists())
+            self.assertFalse((mod / 'CloudHost.cs').exists())
+            project = ElementTree.parse(source / 'tools/EngineProbe/JoinRoom.csproj')
+            client = {file.get('Include') for file in project.findall('.//Compile')}
+            self.assertIn('CloudHost.cs', client)
+            self.assertNotIn('CloudSave.cs', client)
+            self.assertNotIn('CloudImport.cs', client)
             seat = (mod / 'TABMP.MP/Session.cs').read_text()
             self.assertIn('if (ReplayClock.Seat) Lock.Preload(new Dictionary<long, List<NetCommand>>(), -1L)', seat)
-            self.assertIn('SaveFilter.Enforce = ReplayClock.Seat ||', seat)
+            self.assertIn('SaveFilter.Enforce = CloudImport.Active || ReplayClock.Seat ||', seat)
+            self.assertIn('if (TryCloudLoad()) return;', seat)
+            self.assertIn('?? _cloudSlot ?? RecSave', seat)
+            self.assertIn('CloudImport.Creating && _replayLoadStarted', seat)
+            self.assertIn('_runDir = CloudImport.Creating ? Cfg.Continue :', seat)
+            locked = seat.index('is locked for this account')
+            self.assertLess(seat.index('if (CloudImport.Creating) Environment.Exit(3);', locked),
+                            seat.index('SetProp(p, "ThemeType"'))
+            recording = (mod / 'ProbeRecording.cs').read_text()
+            self.assertIn('!CloudImport.ValidInput(cfg.Continue)', recording)
+            self.assertLess(recording.index('CloudImport.TryPrepare(session)'), recording.index('SetLocalPaused(false)'))
             self.assertIn('if (ReplayClock.Seat) CheckSeatSaveDirectory(path);', seat)
             self.assertEqual((mod / 'TABMP/Patches.cs').read_text().count('return !ReplayClock.Seat;'), 3)
             self.assertEqual((mod / 'TABMP.MP/Queue.cs').read_text().count('Session.BlockSeatCancel()'), 2)

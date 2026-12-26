@@ -194,6 +194,32 @@ class BenchmarkTest(TestCase):
             with self.assertRaises(ValueError):
                 check_journal(bad, 3)
 
+    def test_mayor_choices_use_distinct_rounds_and_normal_authority_sequence(self):
+        def choice(index=1, first=b'A', second=b'B', chosen=b'B', number=1):
+            return (bytes([index]) + b''.join(bytes([len(s)]) + s for s in (first, second, chosen))
+                    + struct.pack('<i', number))
+
+        name = '乙'.encode() * 40
+        one = order(kind=3, payload=choice(second=name, chosen=name))
+        two = order(tick=2, kind=3, seq=2, payload=choice(0, chosen=b'A', number=2))
+        self.assertEqual(check_journal(one + two + order(tick=3, seq=3), 4),
+                         [(1, 1, 3, 1), (2, 1, 3, 2), (3, 1, 2, 3)])
+        for bad in (b'', choice(2), choice(first=b''), choice(second=b''), choice(chosen=b''),
+                    choice(0), choice(chosen=b'C'), choice(first=b'B'), choice(first=b'\xff'),
+                    choice(first=b'A\n'), choice(first=b'\xc2\x80'), choice(first=b'A' * 121),
+                    choice(number=0), choice(number=-1), choice() + b'x', choice()[:-1],
+                    b'\x01\x81\x00' + choice()[2:]):
+            with self.subTest(payload=bad), self.assertRaises(ValueError):
+                check_journal(order(kind=3, payload=bad), 4)
+        for bad in (order(kind=3, payload=choice(number=2)) + two,
+                    order(kind=3, payload=choice(number=3)) + two,
+                    order(kind=3, payload=choice(), player=7),
+                    one + order(seq=3, tick=2),
+                    BATCH.pack(1, 0, 2) + one[BATCH.size:] +
+                    order(seq=2, player=2, kind=3, payload=choice(number=2))[BATCH.size:]):
+            with self.subTest(journal=bad), self.assertRaises(ValueError):
+                check_journal(bad, 4)
+
     def test_reject_changed_mode_order_bucket_or_final_state(self):
         work = self.root / 'work'
         work.mkdir()

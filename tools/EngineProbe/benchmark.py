@@ -19,17 +19,17 @@ COMMAND_FIELDS = ['tick', 'player', 'kind', 'seq', 'dispatch_us', 'deferred_us',
 
 
 def check_journal(data, ticks):
-    """Validate the authority's HUD-only subset before handing it to the game."""
+    """Validate the authority's HUD and mayor orders before starting the engine."""
     events = read_hud(data, ticks)
     previous = sequence = 0
     for tick, count, group, raw in batches(data, ticks):
         if tick <= previous or len(group) != count:
-            raise ValueError('Expected ordered HUD batches after the opening tick')
+            raise ValueError('Expected ordered command batches after the opening tick')
         previous = tick
         last = 0
         offset = BATCH.size
         for _ in range(count):
-            player, _, issued, seq, size = COMMAND.unpack_from(raw, offset)
+            player, kind, issued, seq, size = COMMAND.unpack_from(raw, offset)
             sequence += 1
             if not last < player <= 6 or issued != sequence or seq != sequence:
                 raise ValueError('Invalid authority sequence or seat')
@@ -37,7 +37,9 @@ def check_journal(data, ticks):
             offset += COMMAND.size
             payload = raw[offset:offset+size]
             offset += size
-            # Same selection limit and payload layout as AuthorityWire.ReadHud.
+            if kind == 3:  # batches() already validated the payload and round.
+                continue
+            # Same selection limit and payload layout as AuthorityWire.ValidHud.
             if size < 69 or size > 69 + 128*8 or size != 69 + 8*int.from_bytes(payload[:4], 'little'):
                 raise ValueError('Invalid HUD selection size')
             *coords, flag, modifiers = struct.unpack_from('<2f20x6fBi', payload, size-57)
@@ -111,7 +113,7 @@ def read_commands(path, events, rows):
                 raise ValueError('Invalid or incomplete command timing trace')
             values = tuple(map(int, row))
             if values[:4] != event:
-                raise ValueError('Timed HUD orders differ from commands.bin')
+                raise ValueError('Timed orders differ from commands.bin')
             tick, _, kind, seq = event
             dispatch, deferred, lookup, overlap, diagnose, hud, site, refund = values[4:]
             # These are nested in dispatch. Site and refund can overlap inside the HUD call.

@@ -20,6 +20,13 @@ internal sealed class RoomTunnel : IDisposable
         "-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes " +
         "-o GatewayPorts=no -o ForwardAgent=no -o ForwardX11=no -o PermitLocalCommand=no";
 
+    internal static void CleanEnvironment(ProcessStartInfo info)
+    {
+        foreach (string key in new System.Collections.ArrayList(info.EnvironmentVariables.Keys))
+            if (key.StartsWith("TABMP_", StringComparison.OrdinalIgnoreCase))
+                info.EnvironmentVariables.Remove(key);
+    }
+
     internal static string Alias(string text)
     {
         if (text == null || !Regex.IsMatch(text, @"\A[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z"))
@@ -91,6 +98,7 @@ internal sealed class RoomTunnel : IDisposable
             Arguments = Options + string.Format(CultureInfo.InvariantCulture,
                 " -N -T -n -L 127.0.0.1:{0}:127.0.0.1:{1} {2}", Port, remotePort, alias)
         };
+        CleanEnvironment(info);
         ssh = Process.Start(info);
         AppDomain.CurrentDomain.ProcessExit += OnExit;
         ssh.ErrorDataReceived += (sender, args) => {

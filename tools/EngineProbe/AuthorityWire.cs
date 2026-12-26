@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 using TABMP.Net;
 
@@ -20,7 +21,14 @@ internal static class AuthorityWire
     internal const int LobbyMs = 180000;
     internal const int RoomMs = 600000;
     const int Magic = 0x02424154; // TAB, experiment 2
-    const byte Input = 1, Verified = 2, VerifiedWithEcho = 3;
+    const byte Input = 1, Verified = 2, VerifiedWithEcho = 3, VoteAlive = 4;
+    // Ordinary echoes are ~tick. No room can run to long.MaxValue.
+    internal const long VoteWaitHeader = long.MinValue;
+    const long SavingHeader = long.MinValue + 2;
+    const long CandidatesHeader = long.MinValue + 1;
+    // During one 10 s read timeout, allow five 2 s heartbeats plus
+    // immediate progress updates while the other five seats vote.
+    internal const int VoteWindow = 5 + MaxPlayers - 1;
     const int EchoInterval = 30;
     internal const int EchoWindow = Window / EchoInterval + 1;
     internal static bool EchoDue(long tick, long limit) =>
@@ -197,7 +205,7 @@ internal static class AuthorityWire
                     pending.RemoveAt(i);
                     if (!accepted) { entry.Socket.Close(); continue; }
                     int index = entry.Index;
-                    peers[index] = new Peer(entry.Socket, (byte)(index + 1), limit, room: true);
+                    peers[index] = new Peer(entry.Socket, (byte)(index + 1), limit, room: true, players: peers.Length);
                     admitted(index + 1);
                     if (++count == peers.Length) break;
                 }
@@ -215,12 +223,54 @@ internal static class AuthorityWire
         (kind == CmdKind.HudExecute || kind == CmdKind.HudRightClick)
         && size >= 69 && size <= 69 + 128 * 8;
 
-    static byte[] ReadHud(BinaryReader r, ushort kind)
+    const int MayorIdBytes = 120;
+    static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+    static bool MayorSize(int size) => size >= 1 + 3 * 2 + 4 && size <= 1 + 3 * (1 + MayorIdBytes) + 4;
+
+    // BinaryWriter.Write(string) uses a seven-bit byte count. All valid
+    // lengths fit in one byte, so reject extended and overlong encodings.
+    static string MayorId(byte[] data, ref int offset)
+    {
+        if (offset >= data.Length - 4) return null;
+        int length = data[offset++];
+        if (length < 1 || length > MayorIdBytes || length > data.Length - 4 - offset) return null;
+        string id = StrictUtf8.GetString(data, offset, length);
+        offset += length;
+        foreach (char c in id)
+            if (char.IsControl(c)) return null;
+        return id;
+    }
+
+    // Only checks the wire format. The engine thread must also match the
+    // current open round and its two real candidates before accepting it.
+    internal static bool ValidMayor(byte[] data, out int round)
+    {
+        round = 0;
+        if (data == null || !MayorSize(data.Length) || data[0] > 1) return false;
+        int i = 1;
+        try
+        {
+            string male = MayorId(data, ref i);
+            if (male == null) return false;
+            string female = MayorId(data, ref i);
+            if (female == null || male == female) return false;
+            if (MayorId(data, ref i) != (data[0] == 0 ? male : female) || i != data.Length - 4)
+                return false;
+        }
+        catch (DecoderFallbackException) { return false; }
+        int value = data[i] | data[i + 1] << 8 | data[i + 2] << 16 | data[i + 3] << 24;
+        if (value <= 0) return false;
+        round = value;
+        return true;
+    }
+
+    static byte[] ReadOrder(BinaryReader r, CmdKind kind, bool room)
     {
         int size = r.ReadInt32();
-        if (!HudSize((CmdKind)kind, size)) throw new InvalidDataException("Unsupported HUD request");
+        bool mayor = room && kind == CmdKind.ChooseMayor;
+        if (!(mayor ? MayorSize(size) : HudSize(kind, size))) throw new InvalidDataException("Unsupported room order");
         byte[] data = Exact(r, size);
-        if (!ValidHud((CmdKind)kind, data)) throw new InvalidDataException("Invalid HUD request");
+        if (!(mayor ? ValidMayor(data, out _) : ValidHud(kind, data))) throw new InvalidDataException("Invalid room order");
         return data;
     }
 
@@ -266,10 +316,28 @@ internal static class AuthorityWire
         return b.ToArray();
     }
 
-    internal static byte[] Complete(long tick, ulong hash, List<NetCommand> orders)
+    static bool ValidVoteWait(int round, int voted, int active, int players) =>
+        players > 0 && players <= MaxPlayers && round > 0 && active > 0 && active < (1 << players)
+        && (voted & ~active) == 0;
+
+    internal static void VoteReply(BinaryWriter w, uint serial)
+    {
+        w.Write(VoteAlive);
+        w.Write(serial);
+    }
+
+    internal static byte[] Complete(long tick, ulong hash, List<NetCommand> orders, byte[] candidates = null)
     {
         using var b = new MemoryStream();
         using var w = new BinaryWriter(b);
+        if (candidates != null)
+        {
+            if (!ValidMayor(candidates, out _) || candidates[0] != 0)
+                throw new InvalidDataException("Invalid mayor offer");
+            w.Write(CandidatesHeader);
+            w.Write(candidates.Length);
+            w.Write(candidates);
+        }
         w.Write(tick);
         w.Write(hash);
         NetCommand.WriteList(w, orders);
@@ -277,12 +345,40 @@ internal static class AuthorityWire
     }
 
     internal static List<NetCommand> Receive(BinaryReader r, long tick, int players,
-                                            ref uint sequence, out ulong hash, Action<long> echo = null)
+                                            ref uint sequence, out ulong hash, Action<long> echo = null, bool room = false,
+                                            Action<int, int, int, uint> voteWait = null, Action<byte[]> offer = null,
+                                            Action<uint> saving = null)
     {
         long header = r.ReadInt64();
-        while (header < 0 && echo != null)
+        while (header < 0)
         {
-            echo(~header);
+            if (header == CandidatesHeader)
+            {
+                if (!room || offer == null) throw new InvalidDataException("Unexpected mayor offer");
+                var candidates = ReadOrder(r, CmdKind.ChooseMayor, true);
+                if (candidates[0] != 0) throw new InvalidDataException("Invalid mayor offer");
+                offer(candidates);
+                header = r.ReadInt64();
+                break;
+            }
+            if (header == SavingHeader)
+            {
+                if (!room || tick == 0 || saving == null)
+                    throw new InvalidDataException("Unexpected saving heartbeat");
+                saving(r.ReadUInt32());
+            }
+            else if (header == VoteWaitHeader)
+            {
+                if (!room || tick == 0 || voteWait == null)
+                    throw new InvalidDataException("Unexpected voting heartbeat");
+                int round = r.ReadInt32(), voted = r.ReadByte(), active = r.ReadByte();
+                uint serial = r.ReadUInt32();
+                if (!ValidVoteWait(round, voted, active, players) || serial == 0)
+                    throw new InvalidDataException("Invalid voting heartbeat");
+                voteWait(round, voted, active, serial);
+            }
+            else if (echo != null) echo(~header);
+            else throw new InvalidDataException("Unexpected echo");
             header = r.ReadInt64();
         }
         if (header != tick) throw new InvalidDataException("Out of order frame");
@@ -291,6 +387,7 @@ internal static class AuthorityWire
         if (count > players) throw new InvalidDataException("Too many orders");
         var list = new List<NetCommand>(count);
         int last = 0;
+        bool hasMayor = false;
         for (int i = 0; i < count; i++)
         {
             var cmd = new NetCommand { Player = r.ReadByte(), Kind = r.ReadUInt16(),
@@ -298,7 +395,12 @@ internal static class AuthorityWire
             if (cmd.Player <= last || cmd.Player > players || cmd.Seq != ++sequence || cmd.IssueTime != sequence)
                 throw new InvalidDataException("Invalid authoritative sequence");
             last = cmd.Player;
-            cmd.Data = ReadHud(r, cmd.Kind);
+            if (cmd.Kind == (ushort)CmdKind.ChooseMayor)
+            {
+                if (hasMayor) throw new InvalidDataException("Multiple mayor decisions in one frame");
+                hasMayor = true;
+            }
+            cmd.Data = ReadOrder(r, (CmdKind)cmd.Kind, room);
             list.Add(cmd);
         }
         return list;
@@ -309,13 +411,19 @@ internal static class AuthorityWire
     internal sealed class Peer : IDisposable
     {
         readonly BlockingCollection<(byte[] Data, bool Final)> frames;
-        readonly BlockingCollection<NetCommand> pending = new BlockingCollection<NetCommand>(PendingLimit);
+        readonly BlockingCollection<(NetCommand Order, long Seen)> pending =
+            new BlockingCollection<(NetCommand, long)>(PendingLimit);
+        (NetCommand Order, long Seen) held;
+        readonly BlockingCollection<uint> heartbeats = new BlockingCollection<uint>(VoteWindow);
+        NetCommand pendingMayor;
+        uint voteSerial;
         readonly ulong[] hashes = new ulong[Window];
         readonly TcpClient socket;
         readonly NetworkStream stream;
         readonly byte slot;
         readonly long limit;
         readonly bool room;
+        readonly int players;
         long ack = -1, published = -1;
         int duplicates;
         string failure;
@@ -323,16 +431,18 @@ internal static class AuthorityWire
         internal long VerifiedTick => Interlocked.Read(ref ack);
         internal string Failure => Volatile.Read(ref failure);
         internal int Duplicates => Volatile.Read(ref duplicates);
+        internal int PendingVoteReplies => heartbeats.Count;
 
-        internal Peer(TcpClient client, byte player, long ticks, bool room = false)
+        internal Peer(TcpClient client, byte player, long ticks, bool room = false, int players = MaxPlayers)
         {
             socket = client;
             stream = socket.GetStream();
             slot = player;
             limit = ticks;
             this.room = room;
+            this.players = players;
             // Allow room for replies without extending the verification window.
-            frames = new BlockingCollection<(byte[], bool)>(Window + (room ? EchoWindow : 0));
+            frames = new BlockingCollection<(byte[], bool)>(Window + (room ? EchoWindow + VoteWindow : 0));
         }
 
         internal void Start()
@@ -354,6 +464,13 @@ internal static class AuthorityWire
             while (VerifiedTick < limit - 1)
             {
                 byte message = r.ReadByte();
+                if (message == VoteAlive)
+                {
+                    uint reply = r.ReadUInt32();
+                    if (!room || !heartbeats.TryTake(out uint serial) || reply != serial)
+                        throw new InvalidDataException("Unexpected voting reply");
+                    continue;
+                }
                 if (message == Verified || message == VerifiedWithEcho)
                 {
                     long tick = r.ReadInt64();
@@ -371,7 +488,7 @@ internal static class AuthorityWire
                 if (VerifiedTick < 0) throw new InvalidDataException("Input before start verification");
                 uint id = r.ReadUInt32();
                 ushort kind = r.ReadUInt16();
-                var data = ReadHud(r, kind);
+                var data = ReadOrder(r, (CmdKind)kind, room);
                 if (id == 0 || id > last + 1) throw new InvalidDataException("Request gap");
                 if (id <= last)
                 {
@@ -379,8 +496,15 @@ internal static class AuthorityWire
                     continue;
                 }
                 last = id;
-                if (!pending.TryAdd(new NetCommand { Player = slot, Kind = kind, Seq = id, Data = data }))
-                    throw new InvalidDataException("Input queue full");
+                // HUD orders stay queued during a paused vote. A full HUD
+                // queue cannot prevent this seat from casting its ballot.
+                var cmd = new NetCommand { Player = slot, Kind = kind, Seq = id, Data = data };
+                if (kind == (ushort)CmdKind.ChooseMayor)
+                {
+                    if (Interlocked.CompareExchange(ref pendingMayor, cmd, null) != null)
+                        throw new InvalidDataException("Vote queue full");
+                }
+                else if (!pending.TryAdd((cmd, VerifiedTick))) throw new InvalidDataException("Input queue full");
             }
         }
 
@@ -396,9 +520,53 @@ internal static class AuthorityWire
             }
         }
 
-        internal NetCommand Take()
+        // Only the simulation thread drains the FIFO. Fix the scheduling
+        // reference at receipt, using the last verified tick for that seat.
+        // Time already spent in transit counts towards the chosen delay.
+        internal NetCommand Take(long tick = 0, int delay = 0)
         {
-            return Failure == null && pending.TryTake(out var cmd) ? cmd : null;
+            if (Failure != null || (held.Order == null && !pending.TryTake(out held))) return null;
+            if (delay > 0 && tick < held.Seen + 1 + delay) return null;
+            var order = held.Order;
+            held = default;
+            return order;
+        }
+
+        internal NetCommand TakeVote() => Failure == null ? Interlocked.Exchange(ref pendingMayor, null) : null;
+
+        internal void RejectMayorVote() => Fail("Invalid mayor vote");
+
+        // Enqueue on the normal single writer. The reply has its own bounded
+        // sequence and can never advance VerifiedTick or the frame window.
+        internal void SaveHeartbeat()
+        {
+            if (Failure != null) return;
+            long latest = Interlocked.Read(ref published);
+            if (!room || latest < 0 || latest >= limit - 1) return;
+            if (!heartbeats.TryAdd(++voteSerial)) { Fail("Save reply timeout"); return; }
+            using var packet = new MemoryStream();
+            using var writer = new BinaryWriter(packet);
+            writer.Write(SavingHeader);
+            writer.Write(voteSerial);
+            if (!frames.TryAdd((packet.ToArray(), false))) Fail("Frame queue full");
+        }
+
+        internal void VoteHeartbeat(int round, int votedMask, int activeMask)
+        {
+            if (Failure != null) return;
+            long latest = Interlocked.Read(ref published);
+            if (!room || latest < 0 || latest >= limit - 1 ||
+                !ValidVoteWait(round, votedMask, activeMask, players) || (activeMask & (1 << (slot - 1))) == 0)
+                throw new InvalidDataException("Invalid voting heartbeat");
+            if (!heartbeats.TryAdd(++voteSerial)) { Fail("Voting reply timeout"); return; }
+            using var packet = new MemoryStream();
+            using var writer = new BinaryWriter(packet);
+            writer.Write(VoteWaitHeader);
+            writer.Write(round);
+            writer.Write((byte)votedMask);
+            writer.Write((byte)activeMask);
+            writer.Write(voteSerial);
+            if (!frames.TryAdd((packet.ToArray(), false))) Fail("Frame queue full");
         }
 
         internal void Publish(long tick, ulong hash, byte[] frame)

@@ -36,8 +36,7 @@ internal static class ProbeRecording
     {
         if (string.IsNullOrEmpty(cfg.Continue) || cfg.Mode != Mode.Record || cfg.BotSeed == 0 ||
             cfg.ChecksumInterval != 1 || cfg.QuickStart || cfg.TwoProcess || cfg.Bot ||
-            Directory.GetFileSystemEntries(cfg.Continue).Length != Extensions.Length ||
-            Extensions.Any(ext => !File.Exists(Path.Combine(cfg.Continue, "session" + ext))))
+            !CloudImport.ValidInput(cfg.Continue))
             throw new InvalidOperationException("Use a fresh test copy of just the save pair and a nonzero bot seed.");
     }
 
@@ -45,6 +44,7 @@ internal static class ProbeRecording
     {
         if (session.Coop || !session.Recording || session.Lock.NextTick != 0)
             throw new InvalidOperationException("Not a fresh offline recording");
+        if (CloudImport.TryPrepare(session)) return;
         Boundary("loaded");
         session.SetLocalPaused(false);
     }
@@ -122,7 +122,7 @@ internal static class ProbeRecording
         try
         {
             foreach (string ext in Extensions)
-                File.Move(slot + ext, backup + ext);
+                if (!CloudImport.Active || File.Exists(slot + ext)) File.Move(slot + ext, backup + ext);
             G.M("Class39::method_25").Invoke(game, new object[] { Session.RecSave, null, false, true });
             long total = 0;
             foreach (string ext in Extensions)

@@ -1,0 +1,106 @@
+"""Check the distribution boundary without a game install, Go or .NET."""
+
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import package_cloud as package
+
+
+class CloudPackageTest(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.output = self.root / '普通 Mod'
+        self.output.mkdir()
+        for name in package.PROGRAM:
+            (self.output / name).write_bytes(b'normal')
+        self.destination = self.output / 'CloudRoom'
+        self.archive = self.root / 'server room.zip'
+        self.files = {name: name.encode() for name in package.FILES}
+        self.files['SHA256SUMS'] = b''.join(
+            hashlib.sha256(data).hexdigest().encode() + b'  ' + name.encode() + b'\n'
+            for name, data in sorted(self.files.items()))
+
+    def assertPayload(self, expected):
+        self.assertEqual({path.relative_to(self.destination).as_posix(): path.read_bytes()
+                          for path in self.destination.rglob('*') if path.is_file()}, expected)
+        for name in package.PROGRAM:
+            self.assertEqual((self.output / name).read_bytes(), b'normal')
+
+    def test_reuse_trusted_payload_without_building(self):
+        package.write_room(self.archive, self.files)
+        with patch.object(package, 'build_room', side_effect=AssertionError):
+            package.stage(self.output, self.archive)
+        self.assertPayload(self.files)
+        with self.assertRaises(FileExistsError):
+            package.stage(self.output, self.archive)
+        self.assertPayload(self.files)
+
+    def test_older_server_requires_neither_import_tool(self):
+        files = {name: self.files[name] for name in package.LEGACY_FILES}
+        for partial in (True, False):
+            if partial:
+                files['cloud_archive.py'] = b'partial'
+            else:
+                del files['cloud_archive.py']
+            files['SHA256SUMS'] = ('\n'.join(package.sums(files)) + '\n').encode('ascii')
+            with ZipFile(self.archive, 'w') as archive:
+                for name, data in files.items():
+                    archive.writestr(name, data)
+            if partial:
+                with self.assertRaises(ValueError):
+                    package.stage(self.output, self.archive)
+            else:
+                package.stage(self.output, self.archive)
+                self.assertPayload(files)
+
+    def test_reject_incomplete_tampered_or_unexpected_files_before_staging(self):
+        missing = self.files.copy()
+        del missing['JoinRoom.exe']
+        for files in [missing, self.files | {'JoinRoom.exe': b'altered'},
+                      self.files | {'seat-1.zip': b'ticket'},
+                      self.files | {'../outside': b'outside'}]:
+            with self.subTest(names=set(self.files) ^ set(files)):
+                with ZipFile(self.archive, 'w') as archive:
+                    for name, data in files.items():
+                        archive.writestr(name, data)
+                with self.assertRaises(ValueError):
+                    package.stage(self.output, self.archive)
+                self.assertFalse(self.destination.exists())
+                self.assertFalse((self.output / 'outside').exists())
+
+    def test_source_build_exports_only_matching_files(self):
+        lab = self.root / 'isolated'
+        here = self.root / 'tools' / 'EngineProbe'
+        for name in (*package.SCRIPTS, *package.NOTICES):
+            file = here / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes((package.HERE / name).read_bytes())
+
+        def fake_dotnet(args, cwd, check):
+            project = args[2]
+            target = project.parent / 'bin/Release/net48'
+            target.mkdir(parents=True)
+            for name in (('JoinRoom.exe',) if project.name == 'JoinRoom.csproj' else package.PROGRAM):
+                (target / name).write_bytes(b'cloud')
+            (target / 'DXVision.woven.dll').write_bytes(b'game')
+            (target / 'seat-1.zip').write_bytes(b'private')
+
+        with patch.object(package, 'HERE', here), patch.object(package, 'prepare', return_value=lab), \
+                patch.object(package.subprocess, 'run', side_effect=fake_dotnet):
+            package.stage(self.output)
+        server = self.root / (self.output.name + '-room.zip')
+        files = package.read_room(server)
+        self.assertPayload(files)
+        self.assertEqual(files['TABMP.Multiplayer.dll'], b'cloud')
+        self.assertNotIn('DXVision.woven.dll', files)
+        self.assertNotIn('seat-1.zip', files)
+        self.assertFalse(lab.exists())
+        with ZipFile(server) as archive:
+            self.assertTrue(archive.getinfo('run-headless.sh').external_attr >> 16 & 0o100)
+            self.assertTrue(archive.getinfo('cloud-prepare.sh').external_attr >> 16 & 0o100)

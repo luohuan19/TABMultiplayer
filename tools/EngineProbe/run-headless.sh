@@ -12,6 +12,11 @@ game=$(cd "$1" && pwd -P)
 recording=$(cd "$2" && pwd -P)
 ticks=$3
 start=0
+import_phase=${TABMP_CLOUD_IMPORT:-}
+if [[ -n $import_phase ]] && [[ ${4:-} != --record || $ticks != 1 || ! $import_phase =~ ^(convert|prepare|new)$ ]]; then
+    echo 'Use cloud-prepare.sh for tick-zero imports' >&2
+    exit 2
+fi
 case ${4:-} in
     '') export TABMP_ENGINE_PROBE=headless ;;
     --fast|--record|--capture|--recover|--resume|--authority|--benchmark|--extend|--sample|--warm-projectile) export TABMP_ENGINE_PROBE="headless-${4:2}" ;;
@@ -31,11 +36,20 @@ exe='They Are Billions Unofficial Multiplayer Mod.exe'
 inputs=("$recording"/session.zx{sav,check})
 timeout_base=240
 if [[ ${4:-} == --record ]]; then
-    if [[ -n $(find "$recording" -mindepth 1 -maxdepth 1 ! -name session.zxsav ! -name session.zxcheck -print -quit) ]]; then
+    if [[ $import_phase == new ]]; then
+        inputs=("$recording/settings.txt")
+        if [[ -n $(find "$recording" -mindepth 1 -maxdepth 1 ! -name settings.txt -print -quit) ]]; then
+            echo 'Generate a new game only from a fresh map settings directory' >&2
+            exit 2
+        fi
+    elif [[ -n $(find "$recording" -mindepth 1 -maxdepth 1 ! -name session.zxsav ! -name session.zxcheck -print -quit) ]]; then
         echo 'Record only into a fresh copy of the save pair' >&2
         exit 2
     fi
     args=(--record --bot-seed 451 --continue)
+    # Use the original launcher's host update order in the room header.
+    # Replay workers cannot enable tiled updates for a sequential recording.
+    if [[ -n $import_phase ]]; then args=(--multicore "${args[@]}"); fi
 elif [[ ${4:-} == --sample ]]; then
     if (( ticks < 240 )) || [[ ${TABMP_PROBE_BASELINE:-} != 1 ]] ||
        [[ -n $(find "$recording" -mindepth 1 -maxdepth 1 ! -name session.zxsav ! -name session.zxcheck \
@@ -95,6 +109,23 @@ timeout -k 5s "$((timeout_base + ticks / 10))s" wine "$exe" --auto --unattended 
     --game-dir "Z:${game//\//\\}" --window 800x600 --instance "$instance" \
     "${args[@]}" "Z:${recording//\//\\}" --max-ticks "$ticks" --ticks-per-frame 1 --no-draw-trace || status=$?
 if [[ ${4:-} == --record ]]; then
+    if [[ -n $import_phase ]]; then
+        log="$bin/logs/TABMP_record_woven_$instance.log"
+        if [[ -f $log ]]; then cp "$log" "$recording/probe-record.log"; fi
+        if (( status )); then exit "$status"; fi
+        grep -Fq "CLOUD IMPORT phase=$import_phase ticks=0" "$recording/probe-record.log"
+        if [[ -s $recording/hashes.bin || -s $recording/commands.bin ]]; then
+            echo 'Import unexpectedly advanced the game' >&2
+            exit 1
+        fi
+        if [[ $import_phase == convert ]]; then
+            test -s "$recording/checkpoint/session.zxsav"
+            test -s "$recording/checkpoint/session.zxcheck"
+        else
+            for name in session.zxsav session.zxcheck header.txt start.bin grid.bin; do test -s "$recording/$name"; done
+        fi
+        exit 0
+    fi
     if (( status )); then exit "$status"; fi
     test -s "$recording/checkpoint/session.zxsav"
     test -s "$recording/checkpoint/session.zxcheck"

@@ -1,6 +1,7 @@
 # Builds TABMP (the mod and its launcher) on Windows.
 #
 #   .\build.ps1 -GameDir "C:\GOG Games\They Are Billions"
+#   Add -WithCloudRoom to build both modes, or -CloudRoomZip <file> to use the server's matching room ZIP.
 #
 # Output: dist\TABMP-<version>\ (the files to play with) and dist\TABMP-<version>.zip (the release zip).
 #
@@ -10,10 +11,13 @@
 # keeps it in refs\ (never committed). -RefreshEngine makes it again (e.g. after a game update).
 param(
 	[string]$GameDir = $env:TAB_GAME_DIR,
-	[switch]$RefreshEngine
+	[switch]$RefreshEngine,
+	[switch]$WithCloudRoom,
+	[ValidateNotNullOrEmpty()][string]$CloudRoomZip
 )
 # Native tools (dotnet, git, gh) are checked by their exit codes; cmdlets that matter stop on errors themselves.
 $ErrorActionPreference = 'Continue'
+if ($CloudRoomZip) { $CloudRoomZip = (Resolve-Path -LiteralPath $CloudRoomZip -ErrorAction Stop).Path }
 Set-Location $PSScriptRoot
 
 function Fail($msg) { Write-Host "BUILD FAILED: $msg" -ForegroundColor Red; exit 1 }
@@ -30,6 +34,12 @@ if (-not $ver) { Fail "couldn't read the version from ModInfo.cs" }
 $edition = [regex]::Match($info, 'Edition = "((?:stability|catchup)\.\d+)"').Groups[1].Value
 if (-not $edition) { Fail "couldn't read the development build number" }
 $ver = "$ver-$edition"
+if ($WithCloudRoom -or $CloudRoomZip) {
+	$ver = "$ver-cloud"
+	if (Get-Command py -ErrorAction SilentlyContinue) { $python = 'py' }
+	elseif (Get-Command python -ErrorAction SilentlyContinue) { $python = 'python' }
+	else { Fail "install Python 3.9+ to package CloudRoom" }
+}
 Write-Host "TABMP $ver"
 
 # 1. The engine to compile against (refs\DXVision.woven.dll), made from your own game.
@@ -80,6 +90,15 @@ try {
 }
 foreach ($file in 'relay\tabmp-relay.exe', 'server\TABMP-server.zip') {
 	if (-not (Test-Path (Join-Path $target $file) -PathType Leaf)) { Fail "missing $file" }
+}
+if ($WithCloudRoom -or $CloudRoomZip) {
+	$cloudArgs = @('-B', 'tools\EngineProbe\package_cloud.py', $target)
+	if ($python -eq 'py') { $cloudArgs = @('-3') + $cloudArgs }
+	if ($CloudRoomZip) { $cloudArgs += @('--room-zip', $CloudRoomZip) }
+	& $python @cloudArgs
+	if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$target\CloudRoom\JoinRoom.exe" -PathType Leaf)) {
+		Fail "packaging CloudRoom"
+	}
 }
 Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
 try { [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path $out), (Join-Path (Resolve-Path 'dist') "TABMP-$ver.zip")) } catch { Fail $_ }

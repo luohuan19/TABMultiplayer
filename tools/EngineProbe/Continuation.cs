@@ -193,10 +193,13 @@ public sealed partial class Session
                     Player = r.ReadByte(), Kind = r.ReadUInt16(), IssueTime = r.ReadInt64(), Seq = r.ReadUInt32()
                 };
                 int length = r.ReadInt32();
-                if ((order.Kind != (ushort)CmdKind.HudExecute && order.Kind != (ushort)CmdKind.HudRightClick) ||
+                bool mayor = order.Kind == (ushort)CmdKind.ChooseMayor;
+                if ((!mayor && order.Kind != (ushort)CmdKind.HudExecute && order.Kind != (ushort)CmdKind.HudRightClick) ||
                     length <= 0 || length > file.Length - file.Position || length > CheckpointSave.Limit)
                     throw new InvalidDataException("Invalid HUD order");
                 order.Data = r.ReadBytes(length);
+                if (mayor && !AuthorityWire.ValidMayor(order.Data, out _))
+                    throw new InvalidDataException("Invalid mayor decision");
                 list.Add(order);
             }
             first = tick;

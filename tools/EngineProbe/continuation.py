@@ -27,7 +27,7 @@ def split_commands(data, ticks, cut):
     prefix, tail = [], []
     for tick, count, events, raw in batches(data, ticks):
         if tick < previous or count != len(events):
-            raise ValueError('Expected ordered phase-zero HUD commands only')
+            raise ValueError('Expected ordered phase-zero HUD or mayor commands only')
         previous = tick
         if tick < cut:
             offset += len(raw)
