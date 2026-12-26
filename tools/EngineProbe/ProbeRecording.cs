@@ -98,9 +98,19 @@ internal static class ProbeRecording
             session.Lock?.NextTick != ticks || EndGame.Active)
             throw new InvalidOperationException("Not at the requested save boundary");
         Boundary("saving");
-        var output = Path.Combine(session.Cfg.Continue, "checkpoint");
-        var pending = output + ".pending";
+        SavePair(game, session.Cfg.Continue, ticks);
+        session.Shutdown("headless recording complete");
+        Diag.Shutdown("headless recording complete");
+        Environment.Exit(0);
+    }
+
+    internal static void SavePair(DXGame game, string directory, long ticks, Action<string> capture = null)
+    {
+        var output = Path.Combine(directory, "checkpoint");
+        if (Directory.Exists(output)) throw new IOException("Use a fresh checkpoint directory");
+        var pending = output + ".pending-" + Guid.NewGuid().ToString("N");
         Directory.CreateDirectory(pending);
+        capture?.Invoke(pending);
         string slot = Path.Combine(Session.SaveDir(), Session.RecSave);
         // The game's slot name must stay the same. The isolated test slot
         // contains only the input copy. Keep it separate from new output.
@@ -132,8 +142,5 @@ internal static class ProbeRecording
                 }
         }
         Log.Info($"PROBE SAVED ticks={ticks} elapsedMs={elapsed.ElapsedMilliseconds}");
-        session.Shutdown("headless recording complete");
-        Diag.Shutdown("headless recording complete");
-        Environment.Exit(0);
     }
 }

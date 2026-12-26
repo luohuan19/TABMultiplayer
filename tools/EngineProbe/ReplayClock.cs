@@ -18,18 +18,23 @@ internal static class ReplayClock
     static bool accelerated;
     static bool headless;
     static bool recording;
+    static bool capture, resume, recover;
+    internal static bool RestoringCheckpoint => resume;
 
     public static void Install(Config cfg)
     {
         string mode = Environment.GetEnvironmentVariable("TABMP_ENGINE_PROBE");
         recording = mode == "headless-record";
-        headless = recording || mode == "headless" || mode == "headless-fast";
+        capture = mode == "headless-capture";
+        resume = mode == "headless-resume";
+        recover = mode == "headless-recover";
+        headless = recording || capture || resume || recover || mode == "headless" || mode == "headless-fast";
         if (!headless && mode != "clock" && mode != "clock-fast") return;
         if (cfg.Mode != (recording ? Mode.Record : Mode.Replay) || cfg.MaxTicks <= 0 || cfg.MaxTicks > 100000 ||
             cfg.LiveInput || cfg.CameraJitter != 0 || !cfg.QuitAtEnd || cfg.ResultDialog)
             throw new InvalidOperationException("The clock probe requires a bounded unattended offline run.");
         if (recording) ProbeRecording.Validate(cfg);
-        accelerated = mode == "clock-fast" || mode == "headless-fast";
+        accelerated = capture || resume || recover || mode == "clock-fast" || mode == "headless-fast";
         // Session.Pump can make the level ready in the middle of a desktop
         // frame. Keep pacing on there so Step only establishes its time anchor.
         // Enabling fast replay early lets that frame consume tick zero.
@@ -74,6 +79,13 @@ internal static class ReplayClock
             throw new InvalidOperationException($"Replay advanced {first} ticks before takeover");
         if (accelerated) Session.Instance.Cfg.Fast = true;
         if (recording) ProbeRecording.Begin(Session.Instance);
+        long handoff = -1;
+        long proofEnd = -1;
+        if (resume || recover)
+        {
+            handoff = Session.Instance.ArmContinuation(resume);
+            first = Driver.TicksRun;
+        }
         long previous = first;
         long progressAt = 0;
         bool reported = false;
@@ -87,12 +99,28 @@ internal static class ReplayClock
             long tick = Driver.TicksRun;
             if (tick == previous)
             {
+                if (tick == handoff && Driver.DeferredRanFor == tick)
+                {
+                    proofEnd = Session.Instance.BeginVerification(tick, resume);
+                    handoff = -1;
+                    progressAt = timer.ElapsedMilliseconds;
+                    continue;
+                }
+                if (tick == proofEnd && Driver.DeferredRanFor == tick)
+                {
+                    Session.Instance.ReleaseContinuation(tick, resume);
+                    proofEnd = -1;
+                    progressAt = timer.ElapsedMilliseconds;
+                    continue;
+                }
                 // One more driver call delivers the last deferred checksum.
                 // The stock replay exits from Pump on the following call.
                 if (headless && !recording && !reported && tick == limit && Driver.DeferredRanFor == tick)
                 {
                     ProbeRecording.Replayed(Session.Instance);
+                    if (capture) Session.Instance.CaptureContinuation(tick);
                     reported = true;
+                    progressAt = timer.ElapsedMilliseconds;
                 }
                 if (timer.ElapsedMilliseconds - progressAt > 15000)
                     throw new TimeoutException($"No tick progress at {tick}");

@@ -19,17 +19,18 @@ ENTITY = struct.Struct('<QiII')
 PAIR = ('session.zxsav', 'session.zxcheck')
 
 
-def read_hud(data, ticks):
-    """Reject truncated command tails even if the normal replay reader ignored them."""
+def batches(data, ticks):
+    """Yield each complete batch, including the original bytes for a lossless split."""
     stream = memoryview(data)
-    events = []
     while stream:
+        before = stream
         if len(stream) < BATCH.size:
             raise ValueError('Truncated command batch')
         tick, phase, count = BATCH.unpack_from(stream)
         stream = stream[BATCH.size:]
         if not 0 <= tick < ticks or phase > 2 or count == 0:
             raise ValueError('Invalid command batch')
+        events = []
         for _ in range(count):
             if len(stream) < COMMAND.size:
                 raise ValueError('Truncated command header')
@@ -42,6 +43,12 @@ def read_hud(data, ticks):
                 if phase or not size:
                     raise ValueError('Invalid HUD order')
                 events.append((tick, player, kind, seq))
+        yield tick, count, events, before[:len(before) - len(stream)]
+
+
+def read_hud(data, ticks):
+    """Reject truncated command tails even if the normal replay reader ignored them."""
+    events = [event for _, _, group, _ in batches(data, ticks) for event in group]
     if not events:
         raise ValueError('No HUD orders in recording')
     return events

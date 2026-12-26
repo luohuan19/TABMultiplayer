@@ -43,6 +43,29 @@ python3 -B roundtrip.py /home/probe/game /home/probe/recordings/drawcall /home/p
 
 快照由 `Checksum.Serialize` 编码，包含实体编号、类型、坐标和校验模块读取的全局字段。匹配仅覆盖这些观测项，不能证明引擎内部的全部状态一致。没有派发 HUD 指令的录制会被拒绝。输出目录含存档、日志与录制，不要提交到仓库。
 
+## 同一局在中途重启
+
+用 `roundtrip.py` 产生的 `initial` 目录作为输入。即使原生读档出现 `DRIFT`，也可以用第一段已经完整录制的 900 帧。保留原始的 `probe-saving.bin`、指令和校验文件。只使用自己生成的同一版本测试文件，诊断工具不接收网络提供的检查点。
+
+```bash
+export WINEPREFIX=/home/probe/prefix
+python3 -B continuation.py /home/probe/game /home/probe/results/roundtrip-示例/initial /home/probe/results --split 300
+```
+
+`--split N` 指定恢复后要模拟的第一帧。帧号从 0 开始。脚本仅支持按帧排序的阶段 0 移动和 HUD 执行指令。第 N 帧之前和第 N+8 帧起都要有指令。脚本在私有目录启动三个独立进程，使用相同种子和原始指令字节。
+
+1. `capture` 回放到第 N−1 帧，处理延迟校验并暂停。核对每帧总校验和 64 个分组。保存原生文件对和实体、静态墙、地图、全局值、时钟、市长轮次及寻路缓存。若有未完成的延迟任务或寻路请求，此次取样失败。
+2. `resume` 从中途存档及补充数据恢复。诊断副本为引擎的 AI 行为树创建接收对象，并恢复物理插值时间和更新计数。先独立计算并比较边界快照，再回放第 N 至 N+7 帧。只有连续 8 帧的总校验和所有分组都通过后，才读取 `tail/commands.bin`。验证期内发生的历史操作只从 `proof/commands.bin` 读取一次。工具检查绝对帧号，拒绝缺失、多余或顺序错误的记录。
+3. `recover` 从原始开局和前段指令重建第 N 帧之前的状态，执行同样的复核。此路径单独运行，无需读入中途存档。每条通过复核的路径还须匹配全部后续帧、指令派发顺序和未中断录制的最终快照。边界快照和最终快照只用于比较。
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 两条恢复路径均与未中断录制一致 |
+| 1 | 启动、数据、命令、边界或回放等检查失败，保留日志供诊断 |
+| 2 | 输出 `resume REJECTED` 和 `recover MATCH` 时，连续验帧拒绝了中途存档，从开局重放通过。用法错误也返回 2 |
+
+`clock` 记录模拟循环时间。`wall` 包含该进程的启动、读档、模拟和校验。两项都属于离线实验。测试未运行联机房间，不能直接推算玩家失步时的等待时间。本版 `clock.bin` 的格式版本为 2，必须用本版重新生成中途检查点。原始 `--record` 录制仍可复用。
+
 ## 实验模式
 
 实验副本读取进程环境变量 `TABMP_ENGINE_PROBE`。独立时钟只用于带 `--auto --unattended` 和正数 `--max-ticks` 的离线测试。除录制模式外使用 `--replay`。测试期间不要使用实时输入、随机相机或禁止自动退出。常规安装包不识别该变量。
@@ -53,6 +76,7 @@ python3 -B roundtrip.py /home/probe/game /home/probe/recordings/drawcall /home/p
 | `clock` | 保留桌面平台初始化，载入后在游戏线程接管原有逻辑驱动 |
 | `headless` | 以空平台执行启动和读档，接管后沿用 Mod 的每秒 30 帧节拍 |
 | `headless-record` | `run-headless.sh` 的 `--record` 分支使用固定机器人种子 451、`--record --continue` 和一个仅含存档对的新目录 |
+| `headless-capture`、`headless-resume`、`headless-recover` | 由 `continuation.py` 准备输入并启动，依次取样、验证中途存档、验证从开局重放的结果 |
 | `clock-fast`、`headless-fast` | 两种模式的不限速回放，用于检查追帧余量 |
 
 加载阶段仍会经过场景回调，空平台只接收并统计绘制请求，不创建图形设备。小地图加载必须收到有尺寸的位图，工具返回空白内存位图。模拟阶段由游戏主线程直接驱动 `Driver.OnFrame` 并等候异步逻辑结束。没有玩家会话、网络命令接收、房间管理或服务端存档轮换。不能从回放速度推断多人和后期性能。

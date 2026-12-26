@@ -25,7 +25,7 @@ def prepare(root):
 
     lab = project / 'mod' / 'TABMP.LS2'
     (lab / 'TABMP' / 'Boot.cs').write_text(prefix + anchor + body, encoding='utf-8')
-    for name in (*probes, 'NullPlatform', 'ProbeRecording'):
+    for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -35,6 +35,18 @@ def prepare(root):
         raise ValueError('Expected one Bot declaration')
     bot.write_text(text.replace('public static class Bot\n', 'public static partial class Bot\n'),
                    encoding='utf-8')
+
+    # The generic object reader only creates value types. The engine's AI
+    # snapshot is a class. Supply that specific destination during restore,
+    # without changing how the other modes or the regular Mod decode data.
+    deep = lab / 'TABMP.Sim' / 'DeepState.cs'
+    text = deep.read_text(encoding='utf-8')
+    call = 'Read(r, typeof(DXBehaviourData.SerializableData), null)'
+    if text.count(call) != 1:
+        raise ValueError('Expected one behaviour data reader')
+    replacement = ('Read(r, typeof(DXBehaviourData.SerializableData), '
+                   'ReplayClock.RestoringCheckpoint ? new DXBehaviourData.SerializableData() : null)')
+    deep.write_text(text.replace(call, replacement), encoding='utf-8')
 
     # Reference the user's existing engine without copying it into dist.
     csproj = lab / 'TABMP.LS2.csproj'

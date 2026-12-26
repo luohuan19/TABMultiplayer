@@ -73,8 +73,9 @@ class IsolatedBuild(TestCase):
             for rel in ('mod/TABMP.LS2/TABMP/Boot.cs', 'mod/TABMP.LS2/TABMP.LS2.csproj',
                         'mod/TABMP.LS2.Launcher/TABMP.LS2.Launcher.csproj',
                         'tools/EngineProbe/SceneDrawProbe.cs', 'tools/EngineProbe/NullPlatform.cs',
-                        'mod/TABMP.LS2/TABMP.MP/Bot.cs', 'tools/EngineProbe/ProbeRecording.cs',
-                        'tools/EngineProbe/ReplayClock.cs'):
+                        'mod/TABMP.LS2/TABMP.MP/Bot.cs', 'mod/TABMP.LS2/TABMP.Sim/DeepState.cs',
+                        'tools/EngineProbe/ProbeRecording.cs',
+                        'tools/EngineProbe/Continuation.cs', 'tools/EngineProbe/ReplayClock.cs'):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source / rel, root / rel)
             before = (root / 'mod/TABMP.LS2/TABMP/Boot.cs').read_bytes()
@@ -84,6 +85,10 @@ class IsolatedBuild(TestCase):
             mod = copy / 'mod/TABMP.LS2'
             self.assertTrue((mod / 'NullPlatform.cs').exists())
             self.assertTrue((mod / 'ProbeRecording.cs').exists())
+            self.assertTrue((mod / 'Continuation.cs').exists())
+            deep = Path('TABMP.Sim/DeepState.cs')
+            self.assertIn('ReplayClock.RestoringCheckpoint ?', (mod / deep).read_text())
+            self.assertNotIn('ReplayClock', (root / 'mod/TABMP.LS2' / deep).read_text())
             self.assertIn('partial class Bot', (mod / 'TABMP.MP/Bot.cs').read_text())
             self.assertNotIn('partial class Bot', (root / 'mod/TABMP.LS2/TABMP.MP/Bot.cs').read_text())
             self.assertEqual((mod / 'TABMP/Boot.cs').read_text(encoding='utf-8').count('ReplayClock.Install(cfg);'), 1)

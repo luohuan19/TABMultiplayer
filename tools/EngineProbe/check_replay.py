@@ -10,10 +10,11 @@ from pathlib import Path
 ROW = struct.Struct('<q65Q')
 
 
-def compare(reference, replay, ticks):
-    if ticks <= 0:
-        raise ValueError('Expected a positive tick count')
-    for tick in range(ticks):
+def compare(reference, replay, ticks, *, start=0):
+    if not 0 <= start < ticks:
+        raise ValueError('Expected a nonempty tick range')
+    reference.seek(start * ROW.size)
+    for tick in range(start, ticks):
         a = reference.read(ROW.size)
         b = replay.read(ROW.size)
         if len(a) != ROW.size or len(b) != ROW.size:
@@ -28,11 +29,11 @@ def compare(reference, replay, ticks):
         raise ValueError(f'Unexpected extra replay data after tick {ticks-1}')
 
 
-def check_clock(log, ticks, strict_images=False, *, recording=False):
+def check_clock(log, ticks, strict_images=False, *, recording=False, start=0):
     """Require an actual headless run, not an ordinary replay with a matching hash."""
-    start = re.findall(r'CLOCK PROBE took over at (\d+),', log)
-    if start != ['0'] or 'HEADLESS platform selected' not in log:
-        raise ValueError('No unique headless clock takeover at tick zero')
+    takeovers = re.findall(r'CLOCK PROBE took over at (\d+),', log)
+    if not 0 <= start < ticks or takeovers != [str(start)] or 'HEADLESS platform selected' not in log:
+        raise ValueError(f'No unique headless clock takeover at tick {start}')
     counters = re.findall(r'HEADLESS images=(\d+) drawRequests=(\d+) bitmaps=(\d+)', log)
     if len(counters) != 2 or counters[0][1:] != counters[1][1:]:
         raise ValueError(f'Missing counters or additional draw/bitmap requests during simulation {counters}')
@@ -42,10 +43,10 @@ def check_clock(log, ticks, strict_images=False, *, recording=False):
     if images < 0 or (strict_images and images):
         raise ValueError(f'Unexpected change in placeholder image requests {images}')
     samples = re.findall(r'CLOCK PROBE tick=(\d+) advanced=(\d+) elapsedMs=(\d+)', log)
-    if not samples or tuple(map(int, samples[-1][:2])) != (ticks, ticks):
+    if not samples or tuple(map(int, samples[-1][:2])) != (ticks, ticks - start):
         raise ValueError('Clock did not advance through the entire requested range')
     result = (f'PROBE SAVED ticks={ticks} elapsedMs=' if recording else
-              f'Replay finished: MATCH: all {ticks} compared ticks ')
+              f'Replay finished: MATCH: all {ticks - start} compared ticks ')
     if 'DIVERGED at tick' in log or result not in log:
         raise ValueError('No matching final result')
     elapsed = int(samples[-1][2])
@@ -59,6 +60,7 @@ if __name__ == '__main__':
     parser.add_argument('reference', type=Path)
     parser.add_argument('replay', type=Path)
     parser.add_argument('ticks', type=int)
+    parser.add_argument('--start', type=int, default=0, help='First absolute tick in the replay')
     parser.add_argument('--headless-log', type=Path,
                         help='Require headless takeover with no additional draws or bitmaps')
     parser.add_argument('--strict-images', action='store_true',
@@ -70,12 +72,13 @@ if __name__ == '__main__':
         if args.reference.samefile(args.replay):
             raise ValueError('Specify two distinct files')
         with args.reference.open('rb') as ref, args.replay.open('rb') as result:
-            compare(ref, result, args.ticks)
+            compare(ref, result, args.ticks, start=args.start)
+        count = args.ticks - args.start
         if args.headless_log:
             log = args.headless_log.read_text(encoding='utf-8-sig', errors='replace')
-            elapsed, images = check_clock(log, args.ticks, args.strict_images)
-            print(f'CLOCK  {elapsed/1000:.3f} s, {1000*args.ticks/elapsed:.3f} TPS, '
+            elapsed, images = check_clock(log, args.ticks, args.strict_images, start=args.start)
+            print(f'CLOCK  {elapsed/1000:.3f} s, {1000*count/elapsed:.3f} TPS, '
                   f'0 draws, 0 bitmaps, {images} placeholder image requests')
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    print(f'MATCH  {args.ticks} ordered ticks, including all 64 buckets per tick')
+    print(f'MATCH  {count} ordered ticks, including all 64 buckets per tick')

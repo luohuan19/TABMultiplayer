@@ -2,8 +2,8 @@
 # Run a bounded offline test in a prepared 64-bit Wine prefix.
 set -euo pipefail
 umask 077
-if [[ ( $# != 3 && ( $# != 4 || ( $4 != --fast && $4 != --record ) ) ) || ! $3 =~ ^[1-9][0-9]{0,5}$ ]] || (( 10#$3 > 100000 )); then
-    echo "Usage: $0 GAME_DIRECTORY RECORDING_COPY TICKS [--fast|--record] (1..100000)" >&2
+if [[ ( $# != 3 && $# != 4 ) || ! $3 =~ ^[1-9][0-9]{0,5}$ ]] || (( 10#$3 > 100000 )); then
+    echo "Usage: $0 GAME_DIRECTORY RECORDING_COPY TICKS [--fast|--record|--capture|--resume|--recover] (1..100000)" >&2
     exit 2
 fi
 
@@ -11,6 +11,20 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 game=$(cd "$1" && pwd -P)
 recording=$(cd "$2" && pwd -P)
 ticks=$3
+start=0
+case ${4:-} in
+    '') export TABMP_ENGINE_PROBE=headless ;;
+    --fast|--record|--capture|--recover|--resume) export TABMP_ENGINE_PROBE="headless-${4:2}" ;;
+    *) echo 'Unknown probe mode' >&2; exit 2 ;;
+esac
+if [[ ${4:-} == --resume || ${4:-} == --recover ]]; then
+    split=$(<"$recording/cut.txt")
+    if [[ ! $split =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$split >= ticks )); then
+        echo 'Expected 0 < cut < ticks' >&2
+        exit 2
+    fi
+    if [[ $4 == --resume ]]; then start=$split; fi
+fi
 bin=$(cd "${TABMP_PROBE_BIN:-$here}" && pwd -P)
 exe='They Are Billions Unofficial Multiplayer Mod.exe'
 : "${WINEPREFIX:?Set WINEPREFIX to the test prefix with .NET Framework 4.8 installed}"
@@ -38,20 +52,16 @@ fi
 
 unset DISPLAY WAYLAND_DISPLAY
 export WINEDLLOVERRIDES='mshtml=;winemenubuilder.exe=;d3dcompiler_43,d3dx9_43=n,b;d3d9,d3d11,dxgi,opengl32='
-export TABMP_ENGINE_PROBE=headless
-if [[ ${4:-} == --fast ]]; then
-    export TABMP_ENGINE_PROBE=headless-fast
-elif [[ ${4:-} == --record ]]; then
-    export TABMP_ENGINE_PROBE=headless-record
-fi
 export WINEDEBUG=${WINEDEBUG:--all,err+all}
 instance=probe$(date +%s)$$
 cd "$bin"
 # The default Wine Z: mapping points at the Linux filesystem root.
+status=0
 timeout -k 5s "$((240 + ticks / 10))s" wine "$exe" --auto --unattended \
     --game-dir "Z:${game//\//\\}" --window 800x600 --instance "$instance" \
-    "${args[@]}" "Z:${recording//\//\\}" --max-ticks "$ticks" --ticks-per-frame 1 --no-draw-trace
+    "${args[@]}" "Z:${recording//\//\\}" --max-ticks "$ticks" --ticks-per-frame 1 --no-draw-trace || status=$?
 if [[ ${4:-} == --record ]]; then
+    if (( status )); then exit "$status"; fi
     test -s "$recording/checkpoint/session.zxsav"
     test -s "$recording/checkpoint/session.zxcheck"
     cp "$bin/logs/TABMP_record_woven_$instance.log" "$recording/probe-record.log"
@@ -65,4 +75,5 @@ if (( ${#results[@]} != 1 )); then
 fi
 log="$bin/logs/TABMP_replay_woven_$instance.log"
 cp "$log" "${results[0]%/*}/probe-replay.log"
-python3 "$here/check_replay.py" "$recording/hashes.bin" "${results[0]}" "$ticks" --headless-log "$log"
+if (( status )); then exit "$status"; fi
+python3 "$here/check_replay.py" "$recording/hashes.bin" "${results[0]}" "$ticks" --start "$start" --headless-log "$log"
