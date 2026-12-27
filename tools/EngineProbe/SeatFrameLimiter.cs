@@ -21,7 +21,7 @@ internal sealed class SeatFrameLimiter : IDisposable
     internal SeatFrameLimiter(int fps, Func<double> clockMs, Action<double> sleepMs)
     {
         if (fps == 0) return;
-        if (fps != 60 && fps != 90 && fps != 120)
+        if (fps != 60 && fps != 80 && fps != 90 && fps != 120)
             throw new ArgumentOutOfRangeException(nameof(fps));
         periodMs = 1000.0 / fps;
         now = clockMs;

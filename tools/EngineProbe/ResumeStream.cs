@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
@@ -14,8 +15,10 @@ internal sealed class ResumeStream : Stream
     // 180 unverified frames, up to six full HUD orders per frame, plus
     // control messages. History is allocated only for actively used seats.
     internal const int Capacity = 2 * 1024 * 1024;
-    const int GraceMs = 12000;
-    readonly byte[] history = new byte[Capacity];
+    const int GraceMs = RoomProbe.RecoveryGraceMs;
+    readonly byte[] history;
+    readonly PacketHistory packets;
+    readonly int receiveCapacity;
     readonly object sending = new object();
     readonly object handoff = new object();
     readonly Func<int, Stream> dial;
@@ -24,11 +27,53 @@ internal sealed class ResumeStream : Stream
     byte[] tail;
     int tailIndex, restored;
     long written, consumed;
-    volatile bool recovering;
+    volatile bool recovering, terminalSent;
+    bool writingTerminal;
     int timeout;
 
-    internal ResumeStream(Stream initial, Func<int, Stream> dial = null)
+    // The authority queues the same immutable frame to every active seat.
+    // Retain references until acknowledged instead of making a 16 MiB copy
+    // per seat. Byte offsets still allow a cut anywhere in the first frame.
+    sealed class PacketHistory
     {
+        const int Entries = AuthorityWire.NativeWindow * 2 + AuthorityWire.VoteWindow + AuthorityWire.EchoWindow;
+        readonly Queue<(byte[] Data, long End, long Through)> records = new(Entries);
+        internal long Floor, Retired = -1;
+        long through;
+
+        internal void Remember(byte[] packet, long end, long tick)
+        {
+            long retired = Interlocked.Read(ref Retired);
+            while (records.Count != 0 && (records.Peek().Through <= retired ||
+                   records.Count == Entries || end - Floor > NativePacket.HistoryBytes))
+                Floor = records.Dequeue().End;
+            // A control record following K may still be unread at ACK K.
+            if (tick >= 0) through = tick;
+            records.Enqueue((packet, end, through));
+            if (tick >= 0) through++;
+        }
+
+        internal void Replay(Stream stream, long seen)
+        {
+            foreach (var packet in records)
+            {
+                if (packet.End <= seen) continue;
+                int n = (int)Math.Min(packet.Data.Length, packet.End - seen);
+                stream.Write(packet.Data, packet.Data.Length - n, n);
+            }
+        }
+
+        internal void Clear() => records.Clear();
+    }
+
+    internal ResumeStream(Stream initial, Func<int, Stream> dial = null, bool native = false,
+                          bool sharedPackets = false)
+    {
+        // Only the authority sends state payloads. A seat keeps the original
+        // command/ACK ring even when receiving the larger downstream history.
+        if (sharedPackets && native && dial == null) packets = new PacketHistory();
+        else history = new byte[native && dial == null ? NativePacket.HistoryBytes : Capacity];
+        receiveCapacity = native && dial != null ? NativePacket.HistoryBytes : Capacity;
         current = initial;
         this.dial = dial;
         timeout = initial.ReadTimeout;
@@ -66,18 +111,53 @@ internal sealed class ResumeStream : Stream
     static bool Interrupted(Exception ex) =>
         ex is IOException || ex is SocketException || ex is ObjectDisposedException || ex is TimeoutException;
 
+    internal void Retire(long tick)
+    {
+        if (packets != null) Interlocked.Exchange(ref packets.Retired, tick);
+    }
+
+    internal void WritePacket(byte[] packet, long tick) => Send(packet, 0, packet.Length, tick);
+
+    // The last ACK (or explicit FinishReply) is the final client write.
+    // Do not mistake the authority closing its socket immediately afterwards
+    // for another fault. The seat still marks FinalAckSent only on return.
+    internal void WriteTerminal(byte[] buffer, int count) => Send(buffer, 0, count, -1, true);
+
     public override void Write(byte[] buffer, int offset, int count)
     {
+        // Stream.Write callers may reuse the buffer immediately.
+        if (packets != null)
+        {
+            if (count < 0 || count > NativePacket.MaxStartBytes) throw new InvalidDataException("Invalid packet");
+            var copy = new byte[count];
+            Buffer.BlockCopy(buffer, offset, copy, 0, count);
+            Send(copy, 0, count, -1);
+        }
+        else Send(buffer, offset, count, -1);
+    }
+
+    void Send(byte[] buffer, int offset, int count, long tick, bool terminal = false)
+    {
         if (count == 0) return;
-        if (count < 0 || count > Capacity) throw new InvalidDataException("Room write outside history window");
+        if (count < 0 || count > (history?.Length ?? NativePacket.MaxStartBytes))
+            throw new InvalidDataException("Room write outside history window");
         lock (sending)
         {
             if (closed.IsSet) throw new ObjectDisposedException(nameof(ResumeStream));
-            int index = (int)(written % Capacity), n = Math.Min(count, Capacity - index);
-            Buffer.BlockCopy(buffer, offset, history, index, n);
-            if (n != count) Buffer.BlockCopy(buffer, offset + n, history, 0, count - n);
+            if (packets != null) packets.Remember(buffer, written + count, tick);
+            else
+            {
+                int index = (int)(written % history.Length), n = Math.Min(count, history.Length - index);
+                Buffer.BlockCopy(buffer, offset, history, index, n);
+                if (n != count) Buffer.BlockCopy(buffer, offset + n, history, 0, count - n);
+            }
             written += count;
-            try { current.Write(buffer, offset, count); }
+            if (terminal) writingTerminal = true;
+            try
+            {
+                current.Write(buffer, offset, count);
+                if (terminal) terminalSent = true;
+            }
             catch (Exception ex) when (Interrupted(ex) && !closed.IsSet)
             {
                 // The peer may have received a prefix of this write. Its
@@ -88,6 +168,38 @@ internal sealed class ResumeStream : Stream
                     if (!Monitor.Wait(sending, GraceMs + 5000)) throw new IOException("Room write recovery expired");
                 if (closed.IsSet) throw new IOException("Seat closed during recovery");
             }
+        }
+    }
+
+    // The authority sends nothing after its last frame. The renderer can
+    // still have many buffered frames to consume before acknowledging it.
+    // Keep the same sole reader responsible for recovery until the last
+    // client write. No acknowledgements or liveness traffic originate here.
+    internal void Drain()
+    {
+        if (dial == null) throw new InvalidOperationException("Expected a seat stream");
+        var watch = Stopwatch.StartNew();
+        byte[] probe = new byte[1];
+        const int deadline = 95000; // The authority bounds its entire drain at 90 s.
+        while (!closed.IsSet && !terminalSent)
+        {
+            int remaining = deadline - (int)watch.ElapsedMilliseconds;
+            if (remaining <= 0) throw new TimeoutException("Final acknowledgement timeout");
+            if (tail != null) throw new InvalidDataException("Unexpected data after room end");
+            int count = 0;
+            try
+            {
+                current.ReadTimeout = remaining;
+                count = current.Read(probe, 0, 1);
+            }
+            catch (Exception ex) when (Interrupted(ex)) { }
+            if (count != 0) throw new InvalidDataException("Unexpected data after room end");
+            // A successful write can overlap the peer's closing FIN. A
+            // failed writer releases this lock while waiting for recovery.
+            lock (sending)
+                if (closed.IsSet || terminalSent) return;
+            if (watch.ElapsedMilliseconds >= deadline) throw new TimeoutException("Final acknowledgement timeout");
+            Restore();
         }
     }
 
@@ -136,8 +248,8 @@ internal sealed class ResumeStream : Stream
                     writer.Write(consumed);
                     writer.Write(written);
                     long seen = reader.ReadInt64(), sent = reader.ReadInt64();
-                    if (seen < Math.Max(0L, written - Capacity) || seen > written ||
-                        sent < consumed || sent - consumed > Capacity)
+                    if (seen < (packets?.Floor ?? Math.Max(0L, written - history.Length)) || seen > written ||
+                        sent < consumed || sent - consumed > receiveCapacity)
                         throw new InvalidDataException("Seat recovery window exceeded");
 
                     // Opposite send order allows both sides to owe more than
@@ -145,8 +257,9 @@ internal sealed class ResumeStream : Stream
                     // the whole exchange succeeds.
                     void Replay()
                     {
-                        int start = (int)(seen % Capacity), count = (int)(written - seen);
-                        int n = Math.Min(count, Capacity - start);
+                        if (packets != null) { packets.Replay(next, seen); return; }
+                        int start = (int)(seen % history.Length), count = (int)(written - seen);
+                        int n = Math.Min(count, history.Length - start);
                         if (n != 0) next.Write(history, start, n);
                         if (n != count) next.Write(history, 0, count - n);
                     }
@@ -167,6 +280,9 @@ internal sealed class ResumeStream : Stream
                     }
                     Interlocked.Increment(ref restored);
                     recovering = false;
+                    // Replay already covered the complete pending write,
+                    // even if the writer has not yet woken up to return.
+                    if (writingTerminal) terminalSent = true;
                     Monitor.PulseAll(sending);
                     return;
                 }
@@ -192,7 +308,13 @@ internal sealed class ResumeStream : Stream
                 current.Dispose();
                 Monitor.PulseAll(handoff);
             }
-            lock (sending) Monitor.PulseAll(sending);
+            lock (sending)
+            {
+                // Failed native peers remain as lightweight tombstones for
+                // validation of the next process. Drop all packet ownership.
+                packets?.Clear();
+                Monitor.PulseAll(sending);
+            }
         }
         base.Dispose(disposing);
     }

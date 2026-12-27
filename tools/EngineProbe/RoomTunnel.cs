@@ -58,7 +58,7 @@ internal sealed class RoomTunnel : IDisposable
         if (s.Contains("cannot listen") || s.Contains("address already in use") || s.Contains("could not request local forwarding"))
             return "无法绑定本机转发端口。请重试以重新分配端口。";
         if (s.Contains("timed out") || s.Contains("timeout")) return "SSH 连接超时，请检查网络和服务器地址。";
-        if (s.Contains("refused")) return "连接被拒绝，请确认 SSH 服务和测试房间仍在运行。";
+        if (s.Contains("refused")) return "连接被拒绝，请确认 SSH 服务和云端房间仍在运行。";
         return "SSH 连接失败。请检查主机别名、免交互登录权限和网络。";
     }
 

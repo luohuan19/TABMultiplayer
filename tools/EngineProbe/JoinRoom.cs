@@ -16,12 +16,37 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using TABMP.MP;
 
+[assembly: AssemblyTitle("TABMP 云端房间")]
+[assembly: AssemblyProduct("TABMP Cloud Room")]
+[assembly: AssemblyVersion("4.0.0.0")]
+[assembly: AssemblyFileVersion("4.0.0.0")]
+[assembly: AssemblyInformationalVersion("4.0.0")]
+
 internal static class JoinRoom
 {
+    // Font(string, size) silently falls back to a Latin-only default on
+    // some installations. Choose the first installed Chinese family once.
+    static readonly Lazy<Font> ChineseFont = new Lazy<Font>(() =>
+    {
+        foreach (string name in new[] { "Microsoft YaHei UI", "Microsoft YaHei",
+            "DengXian", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "SimSun" })
+        {
+            try
+            {
+                using var family = new FontFamily(name);
+                if (family.IsStyleAvailable(FontStyle.Regular)) return new Font(family, 10f);
+            }
+            catch (ArgumentException) { } // GDI+ cannot find this family.
+        }
+        return new Font(SystemFonts.MessageBoxFont.FontFamily, 10f);
+    });
+
+    internal static Font RoomFont => ChineseFont.Value;
+
     const string Launcher = "They Are Billions Unofficial Multiplayer Mod.exe";
     const string Mod = "TABMP.Multiplayer.dll";
     const int MiB = 1024 * 1024;
-    static readonly int[] FpsOptions = { 0, 60, 90, 120 };
+    static readonly int[] FpsOptions = { 0, 60, 80, 90, 120 };
     static readonly string[] Files = { "header.txt", "session.zxsav", "session.zxcheck", "start.bin", "grid.bin" };
     static readonly string Source = AppDomain.CurrentDomain.BaseDirectory;
 
@@ -37,6 +62,7 @@ internal static class JoinRoom
     sealed class Request
     {
         public string Game, Zip, Ssh, Port, Room;
+        public string Player = Environment.GetEnvironmentVariable("TABMP_CLOUD_PLAYER");
         public Guid Client;
         public string Password = Environment.GetEnvironmentVariable("TABMP_CLOUD_PASSWORD");
         public IPAddress Address = IPAddress.Loopback;
@@ -45,12 +71,19 @@ internal static class JoinRoom
         public bool Tunnel => !Public && Ssh != null && IPAddress.IsLoopback(Address);
         public int Slot = 1;
         public int? Fps;
-        public bool Headless, TestOrders, Compact, Classic, Performance, CheckOnly;
+        public bool Headless, TestOrders, Compact, Classic, Performance, CheckOnly, Rejoin;
 
         public void Validate()
         {
             if (Performance && (Headless || Classic || CheckOnly || Compact))
                 throw new ArgumentException("--performance 不能与 --headless、--classic、--check-only 或 --compact 同时使用。");
+            if (Rejoin)
+            {
+                if (!NativeRecall.Enabled || (Headless && (Classic || Fps.HasValue)) || Public || Room != null ||
+                    Ssh != null || !string.IsNullOrEmpty(Zip) || !string.IsNullOrEmpty(Port))
+                    throw new ArgumentException("回席仅使用上次云端房间的原连接方式。");
+                return;
+            }
             if (Public && (!string.IsNullOrEmpty(Port) || !Address.Equals(IPAddress.Loopback)))
                 throw new ArgumentException("公网地址和端口由席位包指定。");
             if (Public && Preview != null && Preview.Gateway == null)
@@ -75,13 +108,13 @@ internal static class JoinRoom
 
     static string Number(int n) { return n.ToString(CultureInfo.InvariantCulture); }
 
-    static string Duration(int ticks) => ticks == 0 ? "不限时" : "最多 " + Number(ticks) + " 帧";
+    static string Duration(int ticks) => ticks == 0 ? "由云端控制结束时间" : "最多 " + Number(ticks) + " 帧";
 
     static int FrameLimit(string text)
     {
         foreach (int value in FpsOptions)
             if (text == Number(value)) return value;
-        throw new ArgumentException("--fps 只能设置为 0（不限）、60、90 或 120。");
+        throw new ArgumentException("--fps 只能设置为 0（不限）、60、80、90 或 120。");
     }
 
     static int Integer(string text, int min, int max, string label)
@@ -176,15 +209,15 @@ internal static class JoinRoom
         return new ZipArchive(input, ZipArchiveMode.Read);
     }
 
-    static void Extract(ZipArchive archive, Seat seat, string destination)
+    static void Extract(ZipArchive archive, NativeRecall previous, string destination)
     {
-        foreach (string name in Files)
-            using (var output = new FileStream(Path.Combine(destination, name), FileMode.CreateNew))
-                Copy(archive.GetEntry(name), output);
+        if (previous != null) previous.Restore(destination);
+        else
+            foreach (string name in Files)
+                using (var output = new FileStream(Path.Combine(destination, name), FileMode.CreateNew))
+                    Copy(archive.GetEntry(name), output);
         foreach (string name in new[] { "hashes.bin", "commands.bin" })
             new FileStream(Path.Combine(destination, name), FileMode.CreateNew).Dispose();
-        using (var output = new FileStream(Path.Combine(destination, "seat.txt"), FileMode.CreateNew))
-            output.Write(seat.Ticket, 0, seat.Ticket.Length);
     }
 
     static IPAddress NetBird(string text)
@@ -222,6 +255,13 @@ internal static class JoinRoom
     static byte[] inspectedImage;
     static Guid inspectedModule;
 
+    // SeatTicket was already present in the v3.9.5 client. A directory with
+    // files from both packages must not negotiate an old room using that DLL.
+    static bool RoomComponents(Assembly assembly) =>
+        assembly.GetType("TABMP.MP.SeatTicket") != null &&
+        assembly.GetType("TABMP.MP.NativePacket") != null &&
+        assembly.GetType(typeof(NativeRecall).FullName) != null;
+
     static Guid ModVersion(byte[] image)
     {
         lock (InspectionLock)
@@ -230,15 +270,80 @@ internal static class JoinRoom
             {
                 var assembly = Assembly.ReflectionOnlyLoad(image);
                 inspectedImage = image;
-                if (assembly.GetType("TABMP.MP.SeatTicket") != null)
+                if (RoomComponents(assembly))
                     inspectedModule = assembly.ManifestModule.ModuleVersionId;
             }
             else if (!inspectedImage.SequenceEqual(image))
                 throw new InvalidDataException("云端联机组件已更换，请关闭并重新打开加入程序。");
             if (inspectedModule == Guid.Empty)
-                throw new InvalidDataException("未找到匹配的云端联机组件，请重新解压完整安装包。");
+                throw new InvalidDataException("云端组件与 v4.0 不匹配。请将房主提供的同一份完整安装包解压到新目录。");
             return inspectedModule;
         }
+    }
+
+    internal static void CheckHostComponents()
+    {
+        if (!NativeRecall.Enabled)
+            throw new InvalidOperationException("已停用云端同步。请从主启动器打开云端房间后再开房。");
+        ModVersion(File.ReadAllBytes(Path.Combine(Source, Mod)));
+    }
+
+    // Merely finding last.bin does not establish that it belongs to this
+    // room, module or attempt. The actual return still verifies the files
+    // and asks the authority whether the original seat can be reclaimed.
+    internal static bool CanRecover(string hostId, string attempt = null)
+    {
+        if (!NativeRecall.Available) return false;
+        try
+        {
+            Guid module;
+            lock (InspectionLock) module = inspectedModule;
+            if (module == Guid.Empty) module = ModVersion(File.ReadAllBytes(Path.Combine(Source, Mod)));
+            return NativeRecall.AvailableFor(module, hostId, attempt);
+        }
+        catch (Exception) { return false; }
+    }
+
+    static int Return(Request request, string game, byte[] modBytes, Guid module,
+                      Action<string> progress, Action<string> report)
+    {
+        string host = Environment.GetEnvironmentVariable("TABMP_CLOUD_ROOM_ID");
+        var previous = NativeRecall.LastGame(module, host);
+        var seat = Parse(previous.Ticket);
+        if (!string.IsNullOrEmpty(host) && seat.Slot != 1)
+            throw new InvalidDataException("此房间没有可恢复的房主席位。");
+        request.Password = null;
+        request.Address = previous.Address;
+        request.Ssh = previous.Tunnel == null ? null : RoomTunnel.Alias(previous.Tunnel);
+        request.Public = previous.Gateway != null;
+        if (request.Public)
+        {
+            seat.PublicTicket = previous.Gateway;
+            seat.Gateway = PublicRoom.Parse(previous.Gateway);
+        }
+        if (request.Tunnel && seat.Port != previous.Port)
+            throw new InvalidDataException("上局隧道信息不完整。");
+        progress("正在验证上局席位 " + seat.Slot + " 是否已离线。无需重新输入密码。");
+        using var tunnel = request.Tunnel ? RoomTunnel.Start(request.Ssh, seat.Port) : null;
+        int port = tunnel?.Port ?? previous.Port;
+        string route;
+        try
+        {
+            route = RoomProbe.Check(request.Address, port, seat.Token, seat.Slot, seat.Players, seat.Ticks, module,
+                request.Public ? 12000 : 6000, seat.Gateway, returning: true,
+                onReleasing: () => progress("服务器正在等待上一次连接恢复。原席位释放后会自动重返，请保持窗口打开。"));
+        }
+        catch (InvalidDataException error)
+        {
+            throw new InvalidDataException("暂时无法重返上局。请确认房间仍在运行。若刚退出游戏，请等原连接释放后重试。", error);
+        }
+        if (request.CheckOnly)
+        {
+            progress("回席验证通过，原席位可以重新加入。验证线路为" + route + "。");
+            return 0;
+        }
+        progress("回席验证线路为" + route + "。正在核对并载入上局地图，随后将接收云端最新状态。");
+        return Launch(request, game, null, seat, modBytes, port, progress, report, previous);
     }
 
     static int Run(Request request, Action<string> progress, Action<string> report)
@@ -249,12 +354,17 @@ internal static class JoinRoom
         // Check the exact module that the game will load. Never load its dependencies into the GUI.
         byte[] modBytes = File.ReadAllBytes(Path.Combine(Source, Mod));
         Guid module = ModVersion(modBytes);
+        if (request.Rejoin) return Return(request, game, modBytes, module, progress, report);
+        string host = Environment.GetEnvironmentVariable("TABMP_CLOUD_HOST_ALIAS");
+        if (!string.IsNullOrEmpty(host) && (request.Room != null || request.Slot != 1 ||
+            (request.Ssh != null && request.Ssh != host)))
+            throw new InvalidOperationException("请从房主管理窗口使用本局的 1 号席位。");
         using var invite = request.Room == null ? null : new RoomInvite(request.Room, request.Password, request.Client);
         if (invite != null && request.CheckOnly)
         {
             progress("正在核对房间号、密码和空闲席位…");
             invite.Check();
-            progress("房间号和密码检查通过，本次检查未占用席位。加入时将自动核对游戏版本。");
+            progress("房间号和密码检查通过，本次检查未占用席位。加入时会自动选择游戏线路并核对版本。");
             return 0;
         }
         string zip = request.Zip;
@@ -267,6 +377,11 @@ internal static class JoinRoom
         using (var archive = OpenArchive(input))
         {
             var seat = ReadSeat(archive);
+            if (!string.IsNullOrEmpty(host))
+            {
+                progress("正在核对房主管理窗口对应的 1 号席位…");
+                CloudHost.VerifyHostSeat(host, Environment.GetEnvironmentVariable("TABMP_CLOUD_ROOM_ID"), input, seat.Slot);
+            }
             invite?.Verify(seat.Slot, seat.Gateway);
             if (request.Preview != null && (!seat.Ticket.SequenceEqual(request.Preview.Ticket) ||
                 !(seat.PublicTicket ?? Array.Empty<byte>()).SequenceEqual(request.Preview.PublicTicket ?? Array.Empty<byte>())))
@@ -275,6 +390,14 @@ internal static class JoinRoom
             {
                 if (seat.Gateway == null)
                     throw new InvalidDataException("此房间未启用公网入口，请检查开房模式和本局席位包。");
+                // A hand-picked archive is not authenticated by SSH or the
+                // pinned invite service. Only use its original public route,
+                // both here and in the game process (including re-entry).
+                if (seat.Gateway.Edge != null && invite == null && !download && string.IsNullOrEmpty(host))
+                {
+                    seat.PublicTicket = seat.Gateway.DirectTicket();
+                    seat.Gateway = PublicRoom.Parse(seat.PublicTicket);
+                }
                 request.Address = seat.Gateway.Address;
             }
             if (download && seat.Slot != request.Slot)
@@ -293,9 +416,10 @@ internal static class JoinRoom
             {
                 int port = request.Public ? seat.Gateway.Port : tunnel == null ? LocalPort(request.Port, seat) : tunnel.Port;
                 progress("正在核对房间、席位 " + seat.Slot + " 和游戏版本…");
+                string route;
                 try
                 {
-                    RoomProbe.Check(request.Address, port, seat.Token, seat.Slot, seat.Players, seat.Ticks, module,
+                    route = RoomProbe.Check(request.Address, port, seat.Token, seat.Slot, seat.Players, seat.Ticks, module,
                         request.Public ? 12000 : 6000, request.Public ? seat.Gateway : null);
                 }
                 catch (Exception error)
@@ -306,14 +430,87 @@ internal static class JoinRoom
                 }
                 if (request.CheckOnly)
                 {
-                    progress("连接检查通过，席位 " + seat.Slot + " 可用。本次检查未占用席位。");
+                    progress("连接检查通过，席位 " + seat.Slot + " 可用。本次检查未占用席位。验证线路为" + route + "。");
                     return 0;
                 }
-                progress("预检通过，正在载入席位 " + seat.Slot + " / " + seat.Players + "。请等待游戏窗口。");
+                progress("预检通过，验证线路为" + route + "。正在载入席位 " + seat.Slot + " / " + seat.Players + "。请等待游戏窗口。");
                 int result = Launch(request, game, archive, seat, modBytes, port, progress, report);
                 if (result == 0) invite?.Complete();
                 return result;
             }
+        }
+    }
+
+    // These preferences follow the local player into a fresh join or
+    // return process. Never persist a player name, credential or address.
+    static class DisplayChoices
+    {
+        static string FilePath()
+        {
+            string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrEmpty(root)) throw new IOException("未找到本地应用数据目录。");
+            return Path.Combine(root, "TABMP", "CloudRooms", "display-v4.dat");
+        }
+
+        internal static bool Load(Request request)
+        {
+            try
+            {
+                string file = FilePath();
+                if (!File.Exists(file) || (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) return false;
+                using var input = File.OpenRead(file);
+                if (input.Length != 3 || input.ReadByte() != 4) return false;
+                int fps = input.ReadByte(), flags = input.ReadByte();
+                if (Array.IndexOf(FpsOptions, fps) < 0 || flags < 0 || flags > 4) return false;
+                request.Fps = fps;
+                request.Compact = (flags & 1) != 0;
+                request.Classic = (flags & 2) != 0;
+                request.Performance = flags == 4;
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        internal static bool Save(Request request)
+        {
+            int fps = request.Fps ?? 0;
+            if (Array.IndexOf(FpsOptions, fps) < 0 || request.Performance && (request.Compact || request.Classic))
+                return false;
+            try
+            {
+                string file = FilePath();
+                Directory.CreateDirectory(Path.GetDirectoryName(file));
+                string pending = file + "." + Guid.NewGuid().ToString("N");
+                using (var output = new FileStream(pending, FileMode.CreateNew, FileAccess.Write))
+                {
+                    output.WriteByte(4);
+                    output.WriteByte((byte)fps);
+                    output.WriteByte((byte)((request.Compact ? 1 : 0) | (request.Classic ? 2 : 0) |
+                                            (request.Performance ? 4 : 0)));
+                }
+                try
+                {
+                    if (File.Exists(file)) File.Replace(pending, file, null);
+                    else File.Move(pending, file);
+                    return true;
+                }
+                finally { File.Delete(pending); }
+            }
+            catch (Exception) { return false; }
+        }
+    }
+
+    static void CopyDisplayOptions(ProcessStartInfo info, Request request)
+    {
+        if (request.Headless || !NativeRecall.Enabled) return;
+        if (!string.IsNullOrWhiteSpace(request.Player))
+            info.EnvironmentVariables["TABMP_SEAT_PLAYER"] = request.Player;
+        foreach (string key in new[] { "SHOW_MOVE", "SHOW_BUILD", "SHOW_GHOSTS", "SHOW_PINGS",
+                                      "PING_SOUND", "PING_SECONDS", "SHOW_INFO" })
+        {
+            string value = Environment.GetEnvironmentVariable("TABMP_CLOUD_" + key);
+            if (value != null && value.Length <= 2)
+                info.EnvironmentVariables["TABMP_SEAT_" + key] = value;
         }
     }
 
@@ -336,7 +533,7 @@ internal static class JoinRoom
     }
 
     static int Launch(Request request, string game, ZipArchive archive, Seat seat, byte[] modBytes, int port,
-                      Action<string> progress, Action<string> report)
+                      Action<string> progress, Action<string> report, NativeRecall previous = null)
     {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrEmpty(local)) throw new IOException("找不到本地应用数据目录。");
@@ -351,10 +548,22 @@ internal static class JoinRoom
                 File.Copy(Path.Combine(Source, name), Path.Combine(mod, name), false);
             using (var output = new FileStream(Path.Combine(mod, Mod), FileMode.CreateNew))
                 output.Write(modBytes, 0, modBytes.Length);
-            Extract(archive, seat, start);
-            if (request.Public)
-                using (var output = new FileStream(Path.Combine(start, "public.txt"), FileMode.CreateNew))
-                    output.Write(seat.PublicTicket, 0, seat.PublicTicket.Length);
+            Extract(archive, previous, start);
+            bool secure = NativeRecall.Enabled && NativeRecall.StageGame(start, ModVersion(modBytes), seat.Ticket,
+                request.Public ? seat.PublicTicket : null, request.Address, request.Tunnel ? seat.Port : port,
+                request.Tunnel ? request.Ssh : null,
+                seat.Slot == 1 ? Environment.GetEnvironmentVariable("TABMP_CLOUD_ROOM_ID") : null, previous);
+            if (!secure)
+            {
+                if (previous != null) throw new InvalidDataException("无法保护回席凭证，请使用原 Windows 用户重试。");
+                // Keep the original private, temporary handoff for platforms
+                // lacking user-bound data protection. Never put a return key here.
+                using (var output = new FileStream(Path.Combine(start, "seat.txt"), FileMode.CreateNew))
+                    output.Write(seat.Ticket, 0, seat.Ticket.Length);
+                if (request.Public)
+                    using (var output = new FileStream(Path.Combine(start, "public.txt"), FileMode.CreateNew))
+                        output.Write(seat.PublicTicket, 0, seat.PublicTicket.Length);
+            }
             var info = new ProcessStartInfo {
                 FileName = Path.Combine(mod, Launcher), WorkingDirectory = mod, UseShellExecute = false,
                 Arguments = "--auto --unattended --woven --game-dir \"" + game + "\"" +
@@ -363,17 +572,30 @@ internal static class JoinRoom
                     "\" --max-ticks " + Number(seat.Ticks) + " --ticks-per-frame 1 --no-draw-trace"
             };
             RoomTunnel.CleanEnvironment(info);
+            CopyDisplayOptions(info, request);
             info.EnvironmentVariables["TABMP_ENGINE_PROBE"] = request.Headless ? "headless-seat" : "desktop-authority";
+            info.EnvironmentVariables["TABMP_NATIVE_ROOM"] = NativeRecall.Enabled ? "1" : "0";
+            if (secure) info.EnvironmentVariables["TABMP_RECALL_STAGE"] = "1";
             info.EnvironmentVariables["TABMP_SEAT_ADDRESS"] = request.Address.ToString();
             info.EnvironmentVariables["TABMP_SEAT_PORT"] = Number(port);
             if (request.Public) info.EnvironmentVariables["TABMP_SEAT_PUBLIC"] = "1";
+            if (!request.Headless && Environment.GetEnvironmentVariable("TABMP_PROBE_VISUAL") == "1")
+                info.EnvironmentVariables["TABMP_PROBE_VISUAL"] = "1";
             if (!request.Headless) info.EnvironmentVariables["TABMP_SEAT_FPS"] = Number(request.Fps ?? 0);
             if (request.Classic) info.EnvironmentVariables["TABMP_SEAT_CLASSIC"] = "1";
             if (request.Performance) info.EnvironmentVariables["TABMP_SEAT_PERFORMANCE"] = "1";
-            if (request.TestOrders) info.EnvironmentVariables["TABMP_SEAT_ORDERS"] = "1";
+            if (request.TestOrders)
+            {
+                info.EnvironmentVariables["TABMP_SEAT_ORDERS"] = "1";
+                // A scripted economy already issues the ordinary HUD requests
+                // in the isolated room. Its headless seats still need to vote.
+                if (request.Headless && Environment.GetEnvironmentVariable("TABMP_PROBE_PLAY") == "1")
+                    info.EnvironmentVariables["TABMP_SEAT_BALLOT_ONLY"] = "1";
+            }
             using (var child = Process.Start(info))
             {
-                progress("游戏已启动，席位 " + seat.Slot + "，" + Duration(seat.Ticks) + "。请保持此窗口打开。");
+                progress("游戏已启动，席位 " + seat.Slot + "，" + Duration(seat.Ticks) + "。请保持此窗口打开。" +
+                    (NativeRecall.Enabled && !secure ? "当前系统无法保护回席信息，本次不能重返上局。" : ""));
                 child.WaitForExit();
                 string result = Path.Combine(start, "verified.txt");
                 // The engine only writes verified.txt after the server's
@@ -382,7 +604,9 @@ internal static class JoinRoom
                     long.TryParse(File.ReadAllText(result), NumberStyles.None, CultureInfo.InvariantCulture, out long actual) &&
                     actual > 0 && (seat.Ticks == 0 || actual <= seat.Ticks))
                 {
-                    progress("本机已通过全部 " + actual + " 帧校验。" + DisplayReport(mod));
+                    progress((NativeRecall.Enabled
+                        ? "云端对局已结束。本机已接收权威更新至第 " + actual + " 帧，游戏模拟由云端运行。"
+                        : "本机已通过全部 " + actual + " 帧校验。") + DisplayReport(mod));
                     return 0;
                 }
                 int code = child.ExitCode == 0 ? 3 : child.ExitCode;
@@ -393,6 +617,7 @@ internal static class JoinRoom
         finally
         {
             report(root);
+            NativeRecall.Discard(start);
             try { File.Delete(Path.Combine(start, "seat.txt")); }
             finally { if (request.Public) File.Delete(Path.Combine(start, "public.txt")); }
         }
@@ -468,6 +693,8 @@ internal static class JoinRoom
             foreach (string line in File.ReadLines(path))
             {
                 if (!line.Contains("SEAT stopped")) continue;
+                // The window adds the return instructions only for a matching local record.
+                if (line.Contains(RoomProbe.NativeResumeDeclined)) return RoomProbe.NativeResumeDeclined;
                 var mismatch = Regex.Match(line, @"(?:Authority mismatch|Invalid seat verification) at tick ([0-9]+)");
                 if (mismatch.Success) return "第 " + mismatch.Groups[1].Value + " 帧本机状态与服务器不一致。请保留诊断目录供排查。";
                 if (line.Contains("queue full")) return "本机未能及时处理服务器帧或确认消息。请尝试小窗口并检查网络。";
@@ -498,16 +725,16 @@ internal static class JoinRoom
         // Keep automated runs free of GUI initialisation, including under Wine without DISPLAY.
         try
         {
-            const string usage = "JoinRoom.exe (--game-dir <GOG> | --check-only) (--room <12345678> | --seat <ZIP> [--ssh <alias> | --netbird <IP> | --public] | " +
+            const string usage = "JoinRoom.exe (--game-dir <GOG> | --check-only) (--rejoin-last | --room <12345678> | --seat <ZIP> [--ssh <alias> | --netbird <IP> | --public] | " +
                                  "--ssh <alias> [--slot <1..6>] [--netbird <IP> | --public]) [--port <1..65535>] " +
-                                 "[[--performance | [--compact] [--classic]] [--fps <0|60|90|120>] | --headless [--test-orders]]";
+                                 "[[--performance | [--compact] [--classic]] [--fps <0|60|80|90|120>] | --headless [--test-orders]]";
             var options = new Dictionary<string, string>();
             for (int i = 0; i < args.Length; i++)
             {
                 string key = args[i];
                 if (options.ContainsKey(key)) throw new ArgumentException(usage);
                 if (key == "--headless" || key == "--test-orders" || key == "--compact" || key == "--classic" ||
-                    key == "--performance" || key == "--public" || key == "--check-only") options.Add(key, "");
+                    key == "--performance" || key == "--public" || key == "--check-only" || key == "--rejoin-last") options.Add(key, "");
                 else if ((key == "--game-dir" || key == "--seat" || key == "--port" || key == "--ssh" ||
                           key == "--netbird" || key == "--room" || key == "--slot" || key == "--fps") && ++i < args.Length && args[i].Length > 0)
                     options.Add(key, args[i]);
@@ -518,7 +745,9 @@ internal static class JoinRoom
             bool file = options.ContainsKey("--seat");
             bool check = options.ContainsKey("--check-only");
             bool invited = options.TryGetValue("--room", out var room);
-            if (check == options.ContainsKey("--game-dir") || (!file && !ssh && !invited) ||
+            bool rejoin = options.ContainsKey("--rejoin-last");
+            if (check == options.ContainsKey("--game-dir") || (!file && !ssh && !invited && !rejoin) ||
+                (rejoin && (file || ssh || direct || overInternet || invited || options.ContainsKey("--port") || options.ContainsKey("--slot"))) ||
                 (invited && (file || ssh || direct || overInternet || options.ContainsKey("--port") || options.ContainsKey("--slot"))) ||
                 (check && options.Keys.Any(k => k == "--classic" || k == "--compact" || k == "--headless" || k == "--fps")) ||
                 (overInternet && (direct || options.ContainsKey("--port") || (file && ssh))) ||
@@ -527,6 +756,7 @@ internal static class JoinRoom
                 throw new ArgumentException(usage);
             var request = new Request {
                 Game = check ? null : options["--game-dir"], CheckOnly = check, Zip = file ? options["--seat"] : null,
+                Rejoin = rejoin,
                 Ssh = ssh ? RoomTunnel.Alias(options["--ssh"]) : null,
                 Public = overInternet || invited, Room = room, Client = Guid.NewGuid(),
                 Address = direct ? NetBird(options["--netbird"]) : IPAddress.Loopback,
@@ -551,13 +781,19 @@ internal static class JoinRoom
         // Keep the client ID stable if a reply is lost and the user retries.
         readonly Guid client = Guid.NewGuid();
         readonly TextBox game = new TextBox(), zip = new TextBox { ReadOnly = true };
+        readonly TextBox player = new TextBox { MaxLength = 24,
+            Text = Environment.GetEnvironmentVariable("TABMP_CLOUD_PLAYER") ?? "" };
         readonly TextBox room = new TextBox { MaxLength = 8 };
         readonly Button pasteInvite = new Button { Text = "粘贴邀请", AutoSize = true };
-        readonly TextBox guestPassword = new TextBox { UseSystemPasswordChar = true, MaxLength = 256 };
+        readonly TextBox guestPassword = new TextBox { UseSystemPasswordChar = true, MaxLength = 256,
+            Text = Environment.GetEnvironmentVariable("TABMP_CLOUD_ROLE") == "join"
+                ? Environment.GetEnvironmentVariable("TABMP_CLOUD_PASSWORD") ?? "" : "" };
         readonly Button chooseZip = new Button { Text = "选择 ZIP", AutoSize = true };
         readonly TextBox alias = new TextBox { Text = "mc", MaxLength = 63 };
         readonly TextBox password = new TextBox { UseSystemPasswordChar = true, MaxLength = 256,
-            Text = Environment.GetEnvironmentVariable("TABMP_CLOUD_PASSWORD") ?? "" };
+            Text = Environment.GetEnvironmentVariable("TABMP_CLOUD_ROLE") == "host" &&
+                   string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TABMP_CLOUD_HOST_ALIAS"))
+                ? "" : Environment.GetEnvironmentVariable("TABMP_CLOUD_PASSWORD") ?? "" };
         readonly TextBox port = new TextBox { MaxLength = 5 }, address = new TextBox { MaxLength = 15 };
         readonly ComboBox route = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
         readonly ComboBox fps = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
@@ -566,13 +802,16 @@ internal static class JoinRoom
         readonly Button clear = new Button { AutoSize = true, Text = "清除已选 ZIP" };
         readonly CheckBox performance = new CheckBox { AutoSize = true, Text = "性能优先（1280×720，关闭单位插值）" };
         readonly CheckBox compact = new CheckBox { AutoSize = true, Text = "使用 800 × 600 小窗口" };
-        readonly CheckBox classic = new CheckBox { AutoSize = true, Text = "兼容模式（使用旧版绘制和追帧方式）" };
+        readonly CheckBox classic = new CheckBox { AutoSize = true, Text = "画面兼容模式（停用绘制调度优化和单位插值，仍使用当前房间协议）" };
         readonly TextBox command = new TextBox { ReadOnly = true, Dock = DockStyle.Fill };
         readonly TextBox results = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, Visible = false };
         readonly Label hint = Paragraph(), status = Paragraph(), seatInfo = Paragraph();
         readonly Button join = new Button { Text = "加入房间", AutoSize = true, Padding = new Padding(14, 3, 14, 3) };
+        readonly Button rejoin = new Button { Text = "重返上局", AutoSize = true, Padding = new Padding(8, 3, 8, 3) };
         readonly Button check = new Button { Text = "只检查连接", AutoSize = true, Padding = new Padding(8, 3, 8, 3) };
         readonly TableLayoutPanel fields = new TableLayoutPanel { Dock = DockStyle.Top, ColumnCount = 3, AutoSize = true };
+        DateTime launchUtc;
+        readonly string hostRoom = Environment.GetEnvironmentVariable("TABMP_CLOUD_ROOM_ID");
         readonly Label aliasLabel, portLabel, addressLabel, roomLabel, guestPasswordLabel, passwordLabel, zipLabel;
         Seat preview;
         bool Automatic => route.SelectedIndex == 0;
@@ -588,22 +827,41 @@ internal static class JoinRoom
         internal Window(string gameDirectory)
         {
             game.Text = gameDirectory;
-            Text = "TABMP 云端房间 v3.9.5";
-            Font = new Font("Microsoft YaHei UI", 10);
+            Text = "TABMP 云端房间 v4.0";
+            Font = RoomFont;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
             AutoScroll = true;
-            ClientSize = new Size(696, 590);
+            ClientSize = new Size(696, 680);
             MinimumSize = new Size(535, 390);
             Padding = new Padding(16);
             Controls.Add(fields);
+            if (NativeRecall.Enabled)
+            {
+                // Keep this independent of the form fields, which must stay
+                // disabled for the lifetime of the game and its tunnel.
+                var menu = new MenuStrip { Font = Font, Dock = DockStyle.Top, AutoSize = true };
+                var copy = new ToolStripMenuItem("复制性能摘要…") { AutoSize = true, Alignment = ToolStripItemAlignment.Right };
+                copy.Click += CopyPerformance;
+                menu.Items.Add(copy);
+                MainMenuStrip = menu;
+                Controls.Add(menu);
+            }
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            var protocol = Paragraph();
+            protocol.Text = NativeRecall.Enabled
+                ? "v4.0 云端同步 · 全员须使用与服务器相同的安装包，无法加入 v3.9.5 房间。"
+                : "诊断模式 · 云端同步已停用。仅限配套诊断房间，请从主启动器进入 v4.0。";
+            Wide(protocol);
             Wide(new Label { Text = "加入前请关闭其他游戏实例。只加入可信房主的房间。", AutoSize = true });
             Row("游戏目录", game, new Button { Text = "选择目录", AutoSize = true }, PickGame);
+            Row("玩家名（可留空）", player);
             route.Items.AddRange(new object[] { "自动 SSH 转发", "手动 SSH 隧道", "NetBird 直连", "公网直连（TLS 加密）" });
-            if (RoomInvite.Configured) route.Items.Add("房间号加入（TLS 加密）");
+            string hostAlias = Environment.GetEnvironmentVariable("TABMP_CLOUD_HOST_ALIAS");
+            bool invitations = NativeRecall.Enabled && string.IsNullOrEmpty(hostAlias) && RoomInvite.Configured;
+            if (invitations) route.Items.Add("房间号加入（TLS 加密）");
             Row("连接方式", route);
             roomLabel = Row("房间号", room, pasteInvite, PasteInvitation);
             guestPasswordLabel = Row("房间密码", guestPassword);
@@ -622,30 +880,53 @@ internal static class JoinRoom
                 fps.Items.Add(value == 0 ? "不限（默认）" : Number(value) + " FPS");
             fps.SelectedIndex = 0;
             Row("画面帧率上限", fps);
-            Wide(new Label { Text = "默认平滑显示单位移动，随模拟速度调整。游戏中按 Ctrl+Shift+J 切换。", AutoSize = true });
+            var keys = Paragraph();
+            keys.Text = "Ctrl+Shift+I 显示帧率和延迟 · Ctrl+Shift+J 切换单位插值（画面兼容模式下不可用）" +
+                (NativeRecall.Enabled ? "\r\n空格暂停或继续 · 按住 ~ 查看玩家 · Shift+中键标记 · Ctrl+Shift+P 跳到标记" +
+                    "\r\n保存和关房请使用房主窗口。" : "");
+            Wide(keys);
             Wide(performance);
             Wide(compact);
             Wide(classic);
             performance.CheckedChanged += delegate { compact.Enabled = classic.Enabled = !performance.Checked; };
             compact.CheckedChanged += delegate { performance.Enabled = !compact.Checked && !classic.Checked; };
             classic.CheckedChanged += delegate { performance.Enabled = !compact.Checked && !classic.Checked; };
+            var saved = new Request();
+            if (DisplayChoices.Load(saved))
+            {
+                fps.SelectedIndex = Array.IndexOf(FpsOptions, saved.Fps.Value);
+                compact.Checked = saved.Compact;
+                classic.Checked = saved.Classic;
+                performance.Checked = saved.Performance;
+            }
             Wide(seatInfo);
             Wide(status);
             Wide(results);
-            var actions = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+            var actions = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Dock = DockStyle.Fill };
             actions.Controls.Add(join);
             actions.Controls.Add(check);
-            string hostAlias = Environment.GetEnvironmentVariable("TABMP_CLOUD_HOST_ALIAS");
-            if (string.IsNullOrEmpty(hostAlias))
+            actions.Controls.Add(rejoin);
+            if (NativeRecall.Enabled && string.IsNullOrEmpty(hostAlias))
             {
                 var host = new Button { Text = "房主开房与存档", AutoSize = true, Padding = check.Padding };
                 host.Click += delegate {
-                    using var window = new CloudHost(game.Text.Trim(), alias.Text.Trim(), password.Text);
+                    RememberDisplay();
+                    // Joining a friend's game must never silently reuse the
+                    // friend's password when this player creates a room.
+                    string secret = Environment.GetEnvironmentVariable("TABMP_CLOUD_ROLE") == "host"
+                        ? Environment.GetEnvironmentVariable("TABMP_CLOUD_PASSWORD") ?? "" : "";
+                    using var window = new CloudHost(game.Text.Trim(), alias.Text.Trim(), secret, player.Text);
                     window.ShowDialog(this);
+                    RefreshReturn();
                 };
                 actions.Controls.Add(host);
             }
-            else alias.Text = hostAlias;
+            else if (!string.IsNullOrEmpty(hostAlias))
+            {
+                alias.Text = hostAlias;
+                alias.ReadOnly = true;
+                slot.Maximum = 1;
+            }
             Wide(actions);
             seatInfo.ForeColor = Color.FromArgb(32, 90, 126);
             clear.Click += delegate { zip.Clear(); preview = null; RefreshControls(); };
@@ -655,6 +936,7 @@ internal static class JoinRoom
             slot.ValueChanged += delegate { RefreshControls(); };
             join.Click += Join;
             check.Click += Join;
+            rejoin.Click += Join;
             AcceptButton = join;
             FormClosing += delegate(object sender, FormClosingEventArgs e) {
                 if (!fields.Enabled && e.CloseReason == CloseReason.UserClosing)
@@ -663,8 +945,58 @@ internal static class JoinRoom
                     MessageBox.Show(this, "请等待连接检查结束或先退出游戏。启动器会关闭本次自动创建的隧道。");
                 }
             };
-            route.SelectedIndex = !string.IsNullOrEmpty(hostAlias) ? 3 : RoomInvite.Configured ? 4 : gameDirectory.Length == 0 ? 0 : 3;
+            route.SelectedIndex = !string.IsNullOrEmpty(hostAlias) ? 3 : invitations ? 4 : gameDirectory.Length == 0 ? 0 : 3;
+            Activated += delegate { if (fields.Enabled) RefreshReturn(); };
+            RefreshReturn();
             if (ByRoom && gameDirectory.Length > 0) ActiveControl = room;
+            if (Environment.GetEnvironmentVariable("TABMP_CLOUD_REJOIN") == "1")
+            {
+                Shown += delegate {
+                    if (game.TextLength == 0) status.Text = "请先选择游戏目录，再点击“重返上局”。";
+                    else if (!CanRecover(hostRoom)) status.Text = "本机没有与此房间和版本匹配的回席资料。请从原电脑使用开局时的安装包重返。";
+                    else Join(rejoin, EventArgs.Empty);
+                };
+            }
+        }
+
+        async void CopyPerformance(object sender, EventArgs e)
+        {
+            var copy = (ToolStripMenuItem)sender;
+            if (!copy.Enabled) return;
+            copy.Enabled = false;
+            DateTime since = launchUtc;
+            const string title = "复制性能摘要";
+            try
+            {
+                string text;
+                try { text = await Task.Run(() => PerformanceSummary.Latest(since)); }
+                catch (PerformanceSummary.NoData missing)
+                {
+                    if (!IsDisposed) MessageBox.Show(this, missing.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+                catch (Exception)
+                {
+                    if (!IsDisposed) MessageBox.Show(this, "暂时无法读取本机游戏日志，请检查文件是否被占用，稍后再试。",
+                        title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (IsDisposed || MessageBox.Show(this, text + "\r\n\r\n只会复制以上性能数据。确定写入剪贴板吗？",
+                        title, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+                try { Clipboard.SetText(text, TextDataFormat.UnicodeText); }
+                catch (Exception)
+                {
+                    MessageBox.Show(this, "剪贴板暂时不可用。请关闭可能占用剪贴板的程序后重试。",
+                        title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                copy.Text = "性能摘要已复制";
+                await Task.Delay(1600);
+            }
+            finally
+            {
+                if (!IsDisposed) { copy.Text = "复制性能摘要…"; copy.Enabled = true; }
+            }
         }
 
         void Wide(Control control)
@@ -728,6 +1060,14 @@ internal static class JoinRoom
             }
         }
 
+        void RememberDisplay()
+        {
+            if (!DisplayChoices.Save(new Request {
+                Fps = FpsOptions[fps.SelectedIndex], Compact = compact.Checked,
+                Classic = classic.Checked, Performance = performance.Checked }))
+                status.Text = "无法记住画面设置，下次可在此窗口重新选择。";
+        }
+
         Request Selection()
         {
             return new Request {
@@ -743,8 +1083,16 @@ internal static class JoinRoom
             };
         }
 
+        void RefreshReturn()
+        {
+            rejoin.Visible = CanRecover(hostRoom);
+            rejoin.Enabled = !string.IsNullOrWhiteSpace(game.Text);
+        }
+
         void RefreshControls()
         {
+            // Do not decrypt the local profile on every password keystroke.
+            rejoin.Enabled = !string.IsNullOrWhiteSpace(game.Text);
             bool useFile = !ByRoom && zip.Text.Length != 0;
             roomLabel.Visible = room.Visible = pasteInvite.Visible = ByRoom;
             guestPasswordLabel.Visible = guestPassword.Visible = ByRoom;
@@ -755,12 +1103,14 @@ internal static class JoinRoom
             portLabel.Visible = port.Visible = !Automatic && !Public;
             portLabel.Text = Manual ? "本机端口" : "服务端端口";
             seats.Visible = !Manual && !ByRoom;
-            slot.Enabled = !useFile;
+            slot.Enabled = !useFile && !alias.ReadOnly;
             clear.Enabled = useFile;
             command.Visible = Manual && preview != null;
             command.Clear();
-            hint.Text = ByRoom
-                ? "点击「粘贴邀请」或输入 8 位房间号和密码。点击「加入房间」后，系统会分配队友席位并下载本局数据。"
+            hint.Text = alias.ReadOnly && Public
+                ? "房主固定使用本局 1 号席位。席位包留空即可通过 SSH 自动获取并核对，游戏走公网加密连接。"
+                : ByRoom
+                ? "粘贴邀请或输入 8 位房间号和密码。加入后会自动分配席位并下载本局数据。"
                 : Automatic
                 ? "请使用已有登录密钥和转发权限的 SSH 别名，并事先核对主机指纹。留空 ZIP 会按号码获取当前房间的席位。"
                 : Manual
@@ -799,20 +1149,32 @@ internal static class JoinRoom
             fields.Enabled = false;
             results.Visible = false;
             bool checkOnly = sender == check;
-            if (!checkOnly) join.Text = "重试";
+            bool returning = sender == rejoin;
+            if (!checkOnly) launchUtc = DateTime.UtcNow;
+            if (!checkOnly && !returning) join.Text = "重试";
             try
             {
-                var request = Selection();
+                var request = returning ? new Request {
+                    Rejoin = true, Game = game.Text.Trim().Trim('"'), Password = null,
+                    Fps = FpsOptions[fps.SelectedIndex], Compact = compact.Checked, Classic = classic.Checked,
+                    Performance = performance.Checked
+                } : Selection();
+                request.Player = player.Text;
+                if (!checkOnly) RememberDisplay();
                 request.CheckOnly = checkOnly;
                 if (checkOnly) request.Performance = false;
                 Action<string> progress = text => Invoke((Action)(() => status.Text = text));
                 int result = await Task.Run(() => Run(request, progress, path => root = path));
-                if (result == 0) join.Text = "加入房间";
+                if (result == 0 || returning) join.Text = "加入房间";
+                if (result != 0 && !checkOnly && CanRecover(hostRoom, returning ? null : root))
+                    status.Text += " 如果房间仍在等待入场或对局仍在运行，" + RoomProbe.ReturnHint;
             }
-            catch (Exception error) { status.Text = (checkOnly ? "检查失败。 " : "未能加入。 ") + error.Message; }
+            catch (Exception error) { status.Text = (checkOnly ? "检查失败。 " : returning ? "未能回席。 " : "未能加入。 ") + error.Message; }
             finally
             {
+                launchUtc = DateTime.MinValue;
                 fields.Enabled = true;
+                RefreshReturn();
                 results.Text = root;
                 results.Visible = root != null;
             }

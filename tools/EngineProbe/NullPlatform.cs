@@ -2,9 +2,11 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Threading;
 using DXVision;
 using HarmonyLib;
+using TABMP.Sim;
 
 namespace TABMP;
 
@@ -23,6 +25,7 @@ internal sealed class NullPlatform : DXPlatform, IDXRenderer, IDXNativeCursorMan
         foreach (string name in new[] { "Run", "Init" })
             h.Patch(AccessTools.Method(typeof(DXGame), name, new[] { typeof(DXPlatform), typeof(DXScreenParameters) }),
                 prefix: new HarmonyMethod(typeof(NullPlatform), nameof(Substitute)));
+        HeadlessMapLoad.Install(h);
         Log.Info("HEADLESS platform ready");
     }
 
@@ -161,5 +164,37 @@ internal sealed class NullPlatform : DXPlatform, IDXRenderer, IDXNativeCursorMan
         public override void PauseAll(bool pause) { }
         public override void SetSoundTime(object h, double second) { }
         public override void Update() { }
+    }
+}
+
+// The first three map drawer passes clone entities through the game's XML
+// serializer. Under Wine those parallel clones can crash during a cold load.
+// Keep the original ranges on the loading thread, before simulation starts.
+internal static class HeadlessMapLoad
+{
+    static MethodInfo[] ranges;
+
+    internal static void Install(Harmony h)
+    {
+        if (!ReplayClock.Native && !TABMP.MP.CloudImport.Active) return;
+        const string drawer = "ZX.GameSystems.ZXMapDrawer+<>c__DisplayClass58_0::method_";
+        ranges = new[] {
+            TABMP.Game.G.M(drawer + "0", typeof(int), typeof(int)),
+            TABMP.Game.G.M(drawer + "1", typeof(int), typeof(int)),
+            TABMP.Game.G.M(drawer + "2", typeof(int), typeof(int))
+        };
+        var loop = AccessTools.Method(typeof(DXHelper_Task), "For",
+            new[] { typeof(int), typeof(int), typeof(Action<int, int>), typeof(int), typeof(int) })
+            ?? throw new MissingMethodException("DXHelper_Task.For");
+        h.Patch(loop, prefix: new HarmonyMethod(typeof(HeadlessMapLoad), nameof(LoadRange)));
+    }
+
+    static bool LoadRange(int __0, int __1, Action<int, int> __2)
+    {
+        if (SimContext.InSim || SimContext.Active || Driver.TicksRun != 0 || __2 == null) return true;
+        // Method on a multicast delegate identifies only the last callback.
+        if (Array.IndexOf(ranges, __2.Method) < 0 || __2.GetInvocationList().Length != 1) return true;
+        __2(__0, __1); // Same [start, end) contract as Patches.For2_Prefix.
+        return false;
     }
 }

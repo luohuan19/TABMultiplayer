@@ -52,6 +52,24 @@ class InputHooks(TestCase):
         for path in (self.patches, self.snapshot):
             self.assertEqual(path.read_text(), self.before[path])
 
+    def delay_test(self):
+        prepare_input.apply(self.lab)
+        hud = self.hud.read_text(encoding='utf-8')
+        encode = hud[hud.index('public static int CommandId('):hud.index('/// <summary>True for commands that place')]
+        resolve = hud[hud.index('public static object CommandFromId(int id,'):hud.index("/// <summary>Reads a ZXCommandTarget")]
+        return DELAY_TEST.replace('/* encode */', encode).replace('/* resolve */', resolve)
+
+    @skipUnless(shutil.which('dotnet'), 'Requires .NET SDK')
+    def test_mine_choices_keep_the_selected_delay(self):
+        code = self.delay_test()
+        project = self.lab / 'mine'
+        project.mkdir()
+        (project / 'Mine.csproj').write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
+            '<OutputType>Exe</OutputType><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
+        (project / 'Program.cs').write_text(code, encoding='utf-8')
+        subprocess.run(['dotnet', 'run', '-c', 'Release'], cwd=project, timeout=90, check=True)
+
     @skipUnless(shutil.which('dotnet'), 'Requires .NET SDK')
     def test_serialized_bytes_and_held_orders(self):
         prepare_input.apply(self.lab)
@@ -82,6 +100,70 @@ class InputHooks(TestCase):
         (project / 'Program.cs').write_text(code)
         subprocess.run(['dotnet', 'run', '-c', 'Release'], cwd=project, timeout=90, check=True)
 
+
+DELAY_TEST = r'''
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Collections.Concurrent;
+using System.Linq;
+using System.Reflection;
+
+class Command { public int ID => 1155903583; }
+class Mine : Command { public int Delay { get; set; } }
+class Unrelated : Command { public int Delay => 2; }
+class Slotted : Command { public int NSlot => 3; }
+class DXEntity
+{
+    public List<Command> AvailableCommands { get; } = new();
+    public DXEntity Controller() => this;
+}
+class ReplayClock { public static bool Native; }
+class G
+{
+    public static Type T(string name) => name == "ZX.Commands.DelayActivation" ?
+        typeof(Mine) : throw new Exception(name);
+    public static MethodInfo M(string name) => typeof(DXEntity).GetMethod("Controller");
+}
+class Hud
+{
+    static MethodInfo _commandable, CommandById = typeof(Hud).GetMethod("Fallback");
+    static PropertyInfo _available, Cmd_ID = typeof(Command).GetProperty("ID");
+    static Type ZXEntityType = typeof(DXEntity);
+    static readonly ConcurrentDictionary<Type,PropertyInfo> _slotProps = new();
+    public static Command Fallback(int id) => null;
+    /* encode */
+    /* resolve */
+    static void Main()
+    {
+        var mine = new DXEntity();
+        var options = new[]{2,3,0,1}.Select(t=>new Mine{Delay=t}).ToArray();
+        mine.AvailableCommands.AddRange(options);
+        foreach (bool native in new[]{false,true,false,true})
+        {
+            ReplayClock.Native = native;
+            if (CommandId(null) != -1 || CommandId(new Unrelated()) != new Command().ID ||
+                CommandId(new Slotted()) != (new Command().ID ^ (4 * 16777619)))
+                throw new Exception("unrelated id changed");
+            if (options.Select(CommandId).Distinct().Count() != (native ? 4 : 1))
+                throw new Exception("mine button collision or ordinary id changed");
+            if (!native) continue;
+            foreach (var button in options)
+            {
+                mine.AvailableCommands.Reverse();
+                int id = CommandId(button);
+                if (!ReferenceEquals(button, CommandFromId(id, new[]{mine})))
+                    throw new Exception("wrong mine duration");
+                mine.AvailableCommands.Remove(button);
+                if (CommandFromId(id, new[]{mine}) != null)
+                    throw new Exception("missing button resolved to another duration");
+                mine.AvailableCommands.Add(button);
+            }
+        }
+        Console.WriteLine("PASS all four mine delays and ordinary command ids");
+    }
+}
+'''
 
 HARNESS_CLICK = r'''
 class Harness : Data {

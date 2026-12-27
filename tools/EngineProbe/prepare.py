@@ -6,12 +6,20 @@ from pathlib import Path
 import prepare_handlers
 import prepare_input
 import prepare_shared
+import prepare_reseed
+import prepare_queue
 import prepare_snapshot
 import prepare_interpolation
 import prepare_workers
 import prepare_localperf
+import prepare_checksum
 import prepare_tileperf
 import prepare_animationperf
+import prepare_end
+import prepare_dispatch
+import prepare_orderlog
+import prepare_hiteffects
+import prepare_power
 
 
 def prepare(root):
@@ -38,7 +46,12 @@ def prepare(root):
                  'AuthorityWire', 'AuthorityBenchmark', 'ViewDelta', 'ViewTrace', 'ViewLive', 'SpectatorFeed', 'SpectatorStats', 'EntityChecks', 'OrderTrace', 'Extension',
                  'AuthorityPacing', 'SeatPacing', 'SeatFrameStats', 'SeatFrameLimiter',
                  'DesktopSeat', 'SeatConnection', 'RoomProbe', 'MayorBallot', 'RoomMayors',
-                 'CloudImport', 'CloudSave', 'RoomPassword', 'ResumeStream'):
+                 'CloudImport', 'CloudSave', 'RoomPassword', 'ResumeStream', 'FrozenStats', 'FrozenDisplay',
+                 'NativePacket', 'NativeColony', 'NativeVisual', 'NativeGrid', 'NativeOrders', 'NativeOrderBinding', 'NativeSlot',
+                 'NativeEvents', 'NativeEffects', 'NativeEnd', 'NativeReturns', 'NativeRecall',
+                 'NativeAnimation', 'NativePlayTest', 'NativeMayors', 'NativeWorld', 'NativePacing', 'NativeSeat', 'NativeRecovery',
+                 'NativeSelection', 'NativeSupply', 'NativeMinimap', 'NativeSocial', 'NativeParticipants', 'NativePreferences',
+                 'NativeFanout', 'NativeWarnings', 'NativeFire', 'NativePower', 'NativeGarrison', 'CloudSnapshot'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -57,8 +70,9 @@ def prepare(root):
         ('_lastTick = ((_refHashes.Count == 0) ? (-1) : _refHashes.Keys.Max());',
          'if (ReplayClock.Streaming) _lastTick = AuthorityWire.Bound(Cfg.MaxTicks) - 1;'),
         ('public void QueueCommand(CmdKind kind, byte[] data)\n\t{',
+         'if (ReplayClock.Display) { OrderHeld("display"); return; }\n\t\t'
          'if (ProbeSubmit != null) { ProbeSubmit(kind, data); return; }'),
-        ('private void StartContinueLoad()\n\t{', 'if (TryCloudLoad()) return;'),
+        ('private void StartContinueLoad()\n\t{', 'if (TryFrozenLoad()) return;\n\t\tif (TryCloudLoad()) return;'),
     ]:
         if text.count(anchor) != 1:
             raise ValueError(f'Expected one Session hook for {anchor}')
@@ -91,10 +105,59 @@ def prepare(root):
     # The room reuses the native shared-colony window and between-ticks
     # dispatcher. Offline recordings and ordinary LAN votes keep their hooks.
     mayors = lab / 'TABMP.MP/Mayors.cs'
+    parameters = lab / 'TABMP.MP/ColonyParams.cs'
+    for kind, source in (('DXEntity', 'g.EntitiesOfType(t)'), ('T', 'g.EntitiesOfType<T>()')):
+        line = f'IEnumerable<{kind}> enumerable = {source};'
+        patch_once(parameters, line,
+                   f'if (NativeMayors.ParametersOnly) return Array.Empty<{kind}>();\n\t\t' + line)
+    # A display-only client borrows the loader but must never enter its
+    # record, replay or game simulation paths, even during the first frame.
+    before(session, 'if (!Recording && _preloadsLeft > 0)',
+           'if (ReplayClock.Display) { BeginFrozen(); return; }')
+    before(session, 'else if (Recording && State != SessionState.Saving && State != SessionState.Loading)',
+           'else if (ReplayClock.Display) FailSeat(new InvalidDataException("Unexpected display load"));', 2)
+    before(session, 'End("left the level");', 'if (ReplayClock.Display) FailSeat(new InvalidOperationException("Display closed before the report"));')
+    before(session, 'if (CatchingUp)\n\t\t{\n\t\t\tif (_replay != null && DXGame.Current.Paused)',
+           'if (ReplayClock.Display || ReplayClock.NativeSeat) return;', 2)
+    before(session, 'if (DateTime.UtcNow < _holdNoticeAt)', 'if (ReplayClock.Display) return;', 2)
+    # A cold graphics driver can still be creating textures when the regular
+    # menu retry fires. Never queue a second load over a private scene.
+    before(session, 'if (_loadRetries++ >= 2)',
+           'if (ReplayClock.Display || ReplayClock.NativeSeat) { '
+           'FailSeat(new TimeoutException("Display load timed out")); return; }', 2)
+    patch_once(session, 'Now - _loadRequestedAt < 45000.0',
+               'Now - _loadRequestedAt < (ReplayClock.Display || ReplayClock.NativeSeat ? 240000.0 : 45000.0)')
+    patch_once(session, 'if (Recording && _runDir != null)',
+               'if (Recording && !ReplayClock.Display && _runDir != null)')
+    before(mayors, 'if (Session.Instance.CatchingUp) return false;', 'if (ReplayClock.Display) return false;', 2)
     patch_once(mayors, 'public static class Mayors\n', 'public static partial class Mayors\n')
     before(mayors, 'yield return item;', 'foreach (var op in OfferPatch(item)) yield return op;')
     patch_once(lab / 'TABMP.MP/Lockstep.cs', 'public sealed class Lockstep : ILockstep',
                'public sealed partial class Lockstep : ILockstep')
+    patch_once(lab / 'TABMP.MP/Feedback.cs', 'Session.Instance != null && !Session.Instance.Replaying',
+               'Session.Instance != null && (ReplayClock.NativeSeat || !Session.Instance.Replaying)')
+    patch_once(lab / 'TABMP.MP/OrderMarkers.cs', 'Session.Instance != null && Session.Instance.Coop',
+               'Session.Instance != null && (ReplayClock.NativeSeat || Session.Instance.Coop)')
+    # Keep the solo simulation slot untouched. Names, colours, map pings
+    # and build previews use the zero-based index of the actual sender.
+    patch_once(session, 'public string PlayerNameOf(int slot)\n\t{',
+               'public string PlayerNameOf(int slot)\n\t{\n\t\tif (ReplayClock.NativeSeat) return NativeName(slot);')
+    patch_once(session, 'public void OnLocalPauseChanged(bool paused)\n\t{',
+               'public void OnLocalPauseChanged(bool paused)\n\t{\n'
+               '\t\tif (ReplayClock.NativeSeat) { NativePause(paused); return; }')
+    patch_once(lab / 'TABMP/Overlay.cs', '_listShown && instance != null && instance.Coop) ? instance.PlayerListText()',
+               '_listShown && instance != null && (instance.Coop || ReplayClock.NativeSeat)) ? '
+               '(ReplayClock.NativeSeat ? instance.NativePlayerList() : instance.PlayerListText())')
+    pings = lab / 'TABMP/Pings.cs'
+    patch_once(pings, 'instance.Replaying || _broken', '(instance.Replaying && !ReplayClock.NativeSeat) || _broken')
+    patch_once(pings, 'Show(instance.Me, pointF.Value, own: true);',
+               'Show(ReplayClock.NativeSeat ? instance.NativeIndex : instance.Me, pointF.Value, own: true);\n'
+               '\t\t\t\t\t\tif (ReplayClock.NativeSeat) instance.NativePing(pointF.Value);')
+    ghosts = lab / 'TABMP.MP/Ghosts.cs'
+    patch_once(ghosts, 'item.Key == s.Me)', 'item.Key == (ReplayClock.NativeSeat ? s.NativeIndex : s.Me))')
+    patch_once(ghosts, 's.CoopSendGhost(s.Me,',
+               'if (ReplayClock.NativeSeat) s.NativeGhost(s2.On, s2.Area, s2.Valid, s2.Bad0, s2.Bad1);\n'
+               '\t\t\telse s.CoopSendGhost(s.Me,')
     before(mayors, 'if (Session.Instance.CatchingUp) return false;',
            'if (ReplayClock.Seat) { RoomClick(__instance, __0); return false; }', 2)
     # The ordinary game catches errors from its choice callback. A room
@@ -158,21 +221,36 @@ def prepare(root):
     # Notices, the player list, and the classic two-line status keep their size.
     patch_once(lab / 'TABMP/Overlay.cs', '_infoW = 560f * _scale;',
                '_infoW = (ReplayClock.SmoothSeat ? 360f : 560f) * _scale;')
-    # GOG's veteran notification uses an exception filter that cannot
-    # be wrapped by Harmony on .NET Framework. Its only purpose is to
-    # silence other colonies. Shared-base seats never enable Colonies.
+    # The multi-colony notice filter cannot wrap GOG's veteran method.
+    # Colonies.InstallEarly precedes ReplayClock.Install, so consult the
+    # launch mode here. Ordinary recordings and benchmarks keep their hooks.
     before(lab / 'TABMP.MP/ColonyHud.cs', 'MethodInfo methodInfo4 = G.M(item3);',
-           'if (item3.Contains("Human") && System.Environment.GetEnvironmentVariable("TABMP_ENGINE_PROBE") '
-           'is "desktop-authority" or "headless-seat" or "headless-authority") continue;')
+           'if (item3 == "ZX.Entities.Human::method_41" &&\n'
+           '\t\t\t\t\t(System.Environment.GetEnvironmentVariable("TABMP_ENGINE_PROBE") switch\n'
+           '\t\t\t\t\t{\n'
+           '\t\t\t\t\t\t"desktop-authority" or "headless-seat" or "headless-authority" or "desktop-frozen" => true,\n'
+           '\t\t\t\t\t\t"headless-record" => System.Environment.GetEnvironmentVariable("TABMP_CLOUD_IMPORT") '
+           'is "new" or "convert" or "prepare",\n'
+           '\t\t\t\t\t\t"headless-benchmark" => System.Environment.GetEnvironmentVariable("TABMP_PROBE_NATIVE") == "1",\n'
+           '\t\t\t\t\t\t_ => false\n'
+           '\t\t\t\t\t})) continue;', 4)
     # Patches.Install logs individual Harmony failures and continues. A seat
     # must never start with a local-only cancel or repair button.
     patches = lab / 'TABMP/Patches.cs'
     for hook, flag in [('Queue.Patch(_h);', 'SeatCancelInstalled'),
+                       ('_h.Patch(Hud.ExecuteCommand, Pre("HudExecute_Prefix"));', 'FrozenExecuteInstalled'),
+                       ('_h.Patch(Hud.RightClick, Pre("HudRightClick_Prefix"));', 'FrozenRightInstalled'),
+                       ('_h.Patch(AccessTools.Method(typeof(DXGame), "UpdateGameLogic"), Pre("UpdateGameLogic_Prefix"));',
+                        'FrozenLogicInstalled'),
+                       ('_h.Patch(AccessTools.Method(typeof(DXGame), "LoadPhysics"), Pre("LoadPhysics_Prefix"));',
+                        'FrozenPhysicsInstalled'),
                        ('_h.Patch(Hud.RepairAll, Pre("RepairAll_Prefix"));', 'SeatRepairInstalled')]:
         patch_once(patches, hook, hook + '\n\t\t\tSession.' + flag + ' = true;')
+    patch_once(patches, 'Log.Error("Driver.OnFrame", e);',
+               'Log.Error("Driver.OnFrame", e);\n\t\t\tif (ReplayClock.Display || ReplayClock.NativeSeat) System.Environment.Exit(3);')
     # The seat loads a replay but takes live clicks. Keep the original
     # OrdersOnHold, Replay.Active and SimContext.InSim guards, the LAN
-    # serializer and the identity match on replay. Resolve the order inside
+    # serializer and the LAN identity match on replay. Resolve the order inside
     # the capture try block in case it disappeared while reading the queue.
     queue = lab / 'TABMP.MP/Queue.cs'
     patch_once(queue, 'return !(Session.Instance?.Replaying ?? true);',
@@ -234,6 +312,7 @@ def prepare(root):
     prepare_handlers.apply(lab)
     prepare_input.apply(lab)
     prepare_shared.apply(lab)
+    prepare_reseed.apply(lab)
     prepare_snapshot.apply(lab)
     # A large capture or room admission can legitimately have no game
     # frames for 30s. Don't suspend the Wine engine from the watchdog.
@@ -269,6 +348,9 @@ def prepare(root):
                    f'\n\t\tusing var measure = SeatFrameStats.TimeView(SeatFrameStats.Part.{phase});')
     # Leave normal replay unchanged as an independent check of the journal.
     driver = lab / 'TABMP.Sim' / 'Driver.cs'
+    patch_once(driver, 'instance.LateUpdate();',
+               'instance.LateUpdate();\n\t\tif (ReplayClock.Display) { instance.DisplayFrame(g); return; }\n'
+               '\t\tif (ReplayClock.NativeSeat) { if (Session.LockstepRunning) instance.NativeFrame(g); return; }')
     before(driver, 'if (@lock is CatchUpReplay) num = 4;',
            'if (ReplayClock.Seat) num = instance.SeatFrameBudget();')
     join = 'Engine.WaitForGameLogic.Invoke(g, null);'
@@ -317,6 +399,8 @@ def prepare(root):
         ('HudCall', 'Hud.RightClick.Invoke(obj, new object[1]);'),
     ):
         patch_once(replay, call, f'using (OrderTrace.Measure(OrderTrace.Part.{part})) {call}')
+    patch_once(replay, 'Hud.RightClick.Invoke(obj, new object[1]);',
+               'if (!NativeMinimap.Execute(obj, s)) Hud.RightClick.Invoke(obj, new object[1]);')
     for part, signature in (
         ('Overlap', 'public static bool SiteHasPlayerStructure(object boxedTarget, DXEntity builder, out string what)'),
         ('Site', 'public static bool SiteCheck(object e, int x, int y)'),
@@ -327,8 +411,8 @@ def prepare(root):
               '\t\t\t\t_refund.Invoke(Hud.LevelState(), new object[1] { obj });')
     patch_once(builds, refund, 'using (OrderTrace.Measure(OrderTrace.Part.Refund)) {\n'
                + '\t\t\t\t' + refund + '\n\t\t\t\t}')
-    # Only dispatch regular unit updates by load. Preserve the sprite pass
-    # and the engine's explicit reverse/shuffle determinism tests.
+    # Use the existing rank-stable load scheduler. The authority can also
+    # balance the near passes. Leave explicit reverse/shuffle tests alone.
     colour = 'TilePhase.RunColour(array[i], num, _runOrder, _tileEnts, body, ThreadsWanted);'
     patch_once(driver, colour,
                'if (!near && !_tileRev && _orderSeed == 0 && (ReplayClock.Optimize || ReplayClock.SmoothSeat) && ThreadsWanted > 1)\n'
@@ -344,6 +428,35 @@ def prepare(root):
     prepare_localperf.apply(lab)
     prepare_tileperf.apply(lab)
     prepare_animationperf.apply(lab)
+    prepare_end.apply(lab)
+    prepare_dispatch.apply(lab)
+    prepare_orderlog.apply(lab)
+    prepare_hiteffects.apply(lab)
+    prepare_checksum.apply(lab)
+    prepare_queue.apply(lab)
+    prepare_queue.bind_cancellations(lab)
+    # Only the cloud build can receive identity-bound HUD commands. Keep
+    # Serialize() unchanged for drag deduplication and LAN compatibility.
+    snapshot = lab / 'TABMP.MP' / 'HudSnapshot.cs'
+    patch_once(snapshot, 'public int Extra;', '''public int Extra;
+	internal uint SlotTag;
+	internal ulong SlotId;''')
+    patch_once(snapshot, 'hudSnapshot.Extra = binaryReader.ReadInt32();', '''if (binaryReader.BaseStream.Length - binaryReader.BaseStream.Position == NativePacket.SlotBytes + 4)
+		{
+			hudSnapshot.SlotTag = binaryReader.ReadUInt32();
+			hudSnapshot.SlotId = binaryReader.ReadUInt64();
+		}
+		hudSnapshot.Extra = binaryReader.ReadInt32();''')
+    # Resolve the live target before spending resources, invoking the HUD
+    # or marking this cell as built-on for the rest of the tick.
+    placement = 'if (Hud.IsPlacement(Hud.F_Command.GetValue(obj)))'
+    patch_once(replay, placement, '''if (ReplayClock.Native && !NativeSlot.Matches(Hud.F_Command.GetValue(obj), s))
+				{
+					NativeDispatch.Reject(NativeDispatch.Reason.SlotChanged);
+					return;
+				}
+				''' + placement)
+    prepare_power.apply(lab)
 
     # The generic object reader only creates value types. The engine's AI
     # snapshot is a class. Supply that specific destination during restore,
@@ -360,6 +473,8 @@ def prepare(root):
     # Reference the user's existing engine without copying it into dist.
     csproj = lab / 'TABMP.LS2.csproj'
     text = csproj.read_text(encoding='utf-8')
+    text = text.replace('<Reference Include="System.Windows.Forms" />',
+                        '<Reference Include="System.Windows.Forms" />\n    <Reference Include="System.Security" />')
     ref = '$(MSBuildThisFileDirectory)../../refs/DXVision.woven.dll'
     if text.count(ref) != 1:
         raise ValueError('Unexpected engine reference in TABMP.LS2.csproj')

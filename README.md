@@ -1,9 +1,19 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
+**[云端房间 v4.0 使用指南](docs/cloud-v4.zh-CN.md)** · 仅限 GOG 64 位 1.1.4 · 1～6 人共享基地 · 房间号和密码 · 本地存档续玩 · 断线重返
+
+In Cloud Room v4.0, one game server runs the simulation for a shared colony. Each desktop runs the game's interface and
+renders the incoming state. The host can start from a local save and download a new copy while play continues.
+With invitations enabled, teammates join with an eight-digit room number and password. Everyone needs the same build.
+See the [cloud build instructions](#云端房间整合包--cloud-room-build).
+
+五六人开房建议先选标准面积。上行有限的主机可以[配对第二台分发服务器](docs/cloud-v4-edge.zh-CN.md)。
+[验证记录](docs/cloud-v4-validation.zh-CN.md)分别列出了游戏模拟速度、网络耗时和画面测量条件。
+
 **0.20.2-catchup.7** · [简体中文使用说明](mod/dist-files/README-zh-CN.txt) · [优先内存修复](docs/memory-repair.zh-CN.md) · [后台追帧](docs/background-catchup.zh-CN.md) · [常规多人修复](docs/party-repair.zh-CN.md) · [NetBird 云端帧同步](relay/README.md)
 
-This experimental branch of [Tanaille/TABMultiplayer](https://github.com/Tanaille/TABMultiplayer)
-offers a choice between a short synchronized repair and single-client background replay.
+In the regular lobby of this [Tanaille/TABMultiplayer](https://github.com/Tanaille/TABMultiplayer) fork, you can choose
+between a short synchronized repair and single-client background replay.
 In memory mode the host sends unit corrections to affected clients, with one snapshot retry before a full resync.
 The prototype has passed simulations and still needs testing in the game. Use a copy of your save.
 Build it once on Windows and share the same zip with the group.
@@ -15,11 +25,10 @@ the internet or a LAN.
 > **Unofficial.** This mod is not made, affiliated with or endorsed by Numantian Games. "They Are Billions" is a
 > trademark of Numantian Games.
 >
-> **You need your own copy of the game.** Every player needs They Are Billions installed (GOG V1.1.4 or the Steam
-> version). The mod contains none of the game's code or files. It works with the game installed on each player's
-> PC.
+> **You need your own copy of the game.** Cloud Room v4.0 requires the 64-bit GOG 1.1.4 build on the server and on each
+> player's PC. The regular lobby supports both GOG 1.1.4 and Steam. The mod contains none of the game's code or files.
 
-## What it does
+## Regular lobby features
 
 This mod adds co-op multiplayer functionality to They Are Billions.
 
@@ -34,7 +43,9 @@ This mod adds co-op multiplayer functionality to They Are Billions.
 - **The launcher:** it remembers your settings, keeps a list of the maps you've played and builds bug reports.
   Automatic updates are disabled for this experimental build.
 
-## Installing and playing
+## 普通大厅安装与联机 / Installing and playing in the regular lobby
+
+「网络模式 → 中心服务器同步」使用普通大厅的 NetBird 中继。要让服务器运行游戏并使用 8 位房间号，请看[云端房间 v4.0 使用指南](docs/cloud-v4.zh-CN.md)。
 
 中文版直接双击 `They Are Billions Unofficial Multiplayer Mod.exe`。5～6 人共享基地时，建议先用“常规修复”和 3 帧输入延迟做对照。初次试用请用存档副本。选择“网络模式 → 中心服务器同步”可通过 NetBird 联机。房主从“打开服务端目录”取得 `server/TABMP-server.zip`，在云主机部署一次后，用启动器测试连接并开房。详见[中心服务器说明](relay/README.md)。
 
@@ -50,7 +61,7 @@ This mod adds co-op multiplayer functionality to They Are Billions.
 
    **Join:** pick Join and paste the invite link, or type the host's address, port and (optional) password manually.
 
-Every player needs the same TABMP build. GOG and Steam players can play together. For NetBird,
+Every player needs the same TABMP build. GOG and Steam players can play together in the regular lobby. For NetBird,
 use private addresses as described in the [relay guide](relay/README.md). For direct public hosting,
 allow the launcher through the Windows firewall and open its router port. UPnP usually does this
 automatically. If UPnP fails or the host uses a double-NATed network topology they will need to manually configure port
@@ -153,23 +164,25 @@ sharing invitations, the lobby, the hidden helper and in-game status.
 
 构建机需另装 Python 3.9 或更高版本。Windows 玩家完整解压 `dist/TABMP-<version>-cloud.zip` 后，运行根目录的启动器，点击「云端房间」。玩家无需安装 Python。普通联机和 NetBird 中继继续使用根目录的 Mod，云端房间单独使用 `CloudRoom/` 中的程序。请保留这个子目录。
 
-**v3.9.5 云端房间支持 1～6 人共享基地。** 房主选「房主开房与存档」，用已配置的 SSH 别名在服务器新建地图或载入本地存档。开房后点「加入房间」，沿用预选的公网直连和 1 号席位。多人房在开房前选择一种邀请方式。
+**[v4.0 云端房间](docs/cloud-v4.zh-CN.md)支持 1～6 人共享基地。** 所有人都需安装 GOG 64 位 1.1.4。房主需启用 Windows OpenSSH 客户端，核对并信任服务器指纹，配置可免交互登录的 SSH 别名。房主选「房主开房与存档」，在服务器新建地图或载入本地存档。开房后点「加入房间」，在新窗口沿用预选的公网直连和 1 号席位，确认游戏目录后再点一次「加入房间」。多人房在开房前选择一种邀请方式。
 
 | 房主 | 队友在「云端房间」的操作 |
 | --- | --- |
 | 配套整合包默认勾选「房间号邀请」。沿用启动器密码，未填时自动生成。房间就绪后点「复制邀请」私发给队友。 | 选「房间号加入（TLS 加密）」，点「粘贴邀请」或填 8 位房间号和密码，选好游戏目录后点「加入房间」。无需 SSH、手选席位或接收 ZIP。 |
 | 取消勾选，或使用未配置房间号的整合包。点「导出队友席位包」，逐人私发本局 ZIP。 | 选「公网直连（TLS 加密）」，选择自己的 ZIP，若设了密码则填写。 |
 
-「只检查连接」不占位。房间号模式检查密码和空位，正式加入时再检查游戏版本。所有人需在服务器开始等人后 **10 分钟内完成载入和入场**，请预留下载时间。游戏默认不限时，保留执政官投票、暂停、保存续玩和保存结束。32 位存档 ID 供房主接管和取档。
+「只检查连接」不占位。房间号模式检查密码和空位，正式加入时再检查游戏版本。所有人需在服务器开始等人后 **10 分钟内完成载入和入场**，所有首次加入方式在剩余不足 30 秒时停止预检，请预留下载时间。游戏默认不限时，保留执政官投票、暂停、保存续玩和保存结束。32 位存档 ID 供房主接管和取档。
 
-**等待入场时，房主可以点「取消开房」，即便无人加入也能立即发起。** 房主误关游戏后，等 1 号席位释放再点「加入房间」。开局后仍用「保存并结束房间」，原进程可尝试恢复短暂断线，进程退出后无法重进。暂不支持中途加入或独立基地。
+等待入场时可以「取消开房」，房主误关游戏可等 1 号席位释放再进。开局后，队友在原电脑点「重返上局」，房主可在管理窗口点「重返房间」。游戏重启后从服务器取当前状态，无需全员重载。管理窗口误关可用原 SSH 别名和存档 ID 接管。房间号仅用于首次入场。详见[回席、暂停和保存](tools/EngineProbe/README.zh-CN.md#房主管理和续玩)。
 
-服务器需部署 `tabmp-check/tools/cloud-host-v395.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#v395-中文启动器开房)。
+云端运行一个 GOG 引擎，玩家本机加载原游戏画面和操作界面。按 `Ctrl+Shift+I` 查看画面 FPS、客户端收到并应用的 TPS 和往返延迟。建议五六人先用标准面积，原版速度目标为 30 TPS，地图规模和后期尸潮仍会影响模拟速度。独立基地继续使用原联机大厅。
+
+服务器需部署 `tabmp-check/tools/cloud-host-v400.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#v40-中文启动器开房)。
 
 | Build | Windows PowerShell | Linux |
 | --- | --- | --- |
 | 一起构建客户端和房间程序 | `.\build.cmd -GameDir "C:\GOG Games\They Are Billions" -WithCloudRoom` | `./build.sh --with-cloud-room` |
-| 复用已部署的房间包 | `.\build.cmd -CloudRoomZip ".\dist\TABMP-catchup.7-room-v395.zip"` | `./build.sh --cloud-room-zip dist/TABMP-catchup.7-room-v395.zip` |
+| 复用上一步生成的房间包 | `.\build.cmd -CloudRoomZip ".\dist\TABMP-0.20.2-catchup.7-cloud-room.zip"` | `./build.sh --cloud-room-zip dist/TABMP-0.20.2-catchup.7-cloud-room.zip` |
 
 The source build also writes `dist/TABMP-<version>-cloud-room.zip`. Use that exact room ZIP for the
 [authority server](tools/EngineProbe/README.zh-CN.md) so the server and clients have matching module IDs.

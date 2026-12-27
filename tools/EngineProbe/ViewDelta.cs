@@ -5,11 +5,12 @@ using Snapshot = TABMP.Sim.Checksum.Snapshot;
 
 namespace TABMP.MP;
 
-// Offline display data only. The entity hash deliberately excludes globals,
+// Display data for live and offline use. The entity hash excludes globals,
 // physics and ownership. It must never substitute for a seat's simulation ACK.
 internal static class ViewDelta
 {
     const uint Magic = 0x31564d54; // TMV1, little endian
+    const uint MotionMagic = 0x32564d54; // TMV2, native deltas only
     const int Header = 40;
     internal const int MaxRows = 262144;
     internal const int MaxBytes = 8 * 1024 * 1024;
@@ -88,14 +89,46 @@ internal static class ViewDelta
 
     internal static byte[] Encode(Snapshot previous, Snapshot current)
     {
+        Validate(previous, current);
+        using var data = new MemoryStream(previous == null ? Header + current.Count * 20 : 1024);
+        using var w = new BinaryWriter(data);
+        Write(w, previous, current);
+        return data.ToArray();
+    }
+
+    // Native frames already have an expandable stream. Write the length and
+    // rows in place to avoid building a second packet and copying it twice.
+    internal static void WriteFramed(BinaryWriter w, Snapshot previous, Snapshot current) =>
+        WriteFramed(w, previous, current, false);
+
+    internal static void WriteMotionFramed(BinaryWriter w, Snapshot previous, Snapshot current) =>
+        WriteFramed(w, previous, current, previous != null);
+
+    static void WriteFramed(BinaryWriter w, Snapshot previous, Snapshot current, bool motion)
+    {
+        Validate(previous, current);
+        var stream = w.BaseStream;
+        long prefix = stream.Position;
+        w.Write(0);
+        Write(w, previous, current, motion);
+        long end = stream.Position;
+        stream.Position = prefix;
+        w.Write(checked((int)(end - prefix - sizeof(int))));
+        stream.Position = end;
+    }
+
+    static void Validate(Snapshot previous, Snapshot current)
+    {
         Check(current != null && current.Tick >= 0 && Hash(current.Buf, current.Count) == current.EntityHash);
         if (previous != null)
             Check(previous.Tick >= 0 && previous.Tick == current.Tick - 1 &&
                   Hash(previous.Buf, previous.Count) == previous.EntityHash);
+    }
 
-        using var data = new MemoryStream(previous == null ? Header + current.Count * 20 : 1024);
-        using var w = new BinaryWriter(data);
-        w.Write(Magic);
+    static void Write(BinaryWriter w, Snapshot previous, Snapshot current, bool motion = false)
+    {
+        long start = w.BaseStream.Position;
+        w.Write(motion ? MotionMagic : Magic);
         w.Write(current.Tick);
         w.Write(previous?.Tick ?? -1L);
         w.Write(previous?.EntityHash ?? 0UL);
@@ -105,6 +138,8 @@ internal static class ViewDelta
         {
             for (int i = 0; i < current.Count; i++) WriteRow(w, current.Buf[i]);
         }
+        else if (motion)
+            WriteMotion(w, previous, current);
         else
         {
             int source = 0, target = 0;
@@ -165,8 +200,123 @@ internal static class ViewDelta
             }
             FlushCopies();
         }
-        Check(data.Length <= MaxBytes);
-        return data.ToArray();
+        Check(w.BaseStream.Position - start <= MaxBytes);
+    }
+
+    // A native room already has an authenticated packet and a verified
+    // previous frame. Use one bit for a stationary row and a common width
+    // for the pair of signed coordinate deltas. No velocity history is
+    // needed. An ordinary keyframe is a complete baseline for a return.
+    static readonly byte[] BitCounts = MakeBitCounts();
+
+    static byte[] MakeBitCounts()
+    {
+        var result = new byte[256];
+        for (int i = 1; i < result.Length; i++) result[i] = (byte)(1 + result[i >> 1]);
+        return result;
+    }
+
+    static int Code(uint bits) => bits < 256 ? BitCounts[bits] :
+        bits < 65536 ? Math.Min(14, 8 + BitCounts[bits >> 8]) : 15;
+    static uint Zig(int delta) => unchecked((uint)((delta << 1) ^ (delta >> 31)));
+    static uint Unzig(uint code) => unchecked((code >> 1) ^ (0u - (code & 1)));
+
+    // Consume/produce little-endian words, low bits first. Each operation
+    // takes at most 32 bits and leaves fewer than 32 in the accumulator.
+    struct Bits
+    {
+        ulong pending;
+        int used;
+
+        internal void Put(BinaryWriter w, uint value, int width)
+        {
+            pending |= (ulong)value << used;
+            used += width;
+            if (used < 32) return;
+            w.Write(unchecked((uint)pending));
+            pending >>= 32;
+            used -= 32;
+        }
+
+        internal void Copies(BinaryWriter w, int n)
+        {
+            if (n == 0) return;
+            // 1 + escape(4) + copy(2) + count minus one(18).
+            if (n > 25) Put(w, 1u | ((uint)(n - 1) << 7), 25);
+            else Put(w, 0, n);
+        }
+
+        internal void Finish(BinaryWriter w)
+        {
+            if (used != 0) w.Write((uint)pending);
+        }
+
+        internal uint Get(BinaryReader r, int width)
+        {
+            if (used < width)
+            {
+                pending |= (ulong)r.ReadUInt32() << used;
+                used += 32;
+            }
+            uint value = (uint)(pending & ((1UL << width) - 1));
+            pending >>= width;
+            used -= width;
+            return value;
+        }
+
+        internal bool ZeroPadding => pending == 0;
+    }
+
+    static void WriteMotion(BinaryWriter w, Snapshot previous, Snapshot current)
+    {
+        Bits bits = default;
+        int source = 0, target = 0, copies = 0;
+        while (source < previous.Count || target < current.Count)
+        {
+            if (source < previous.Count && (target == current.Count ||
+                previous.Buf[source].Id < current.Buf[target].Id ||
+                (previous.Buf[source].Id == current.Buf[target].Id &&
+                 previous.Buf[source].Type != current.Buf[target].Type)))
+            {
+                bits.Copies(w, copies);
+                copies = 0;
+                bits.Put(w, 1 | (1 << 5), 7);
+                source++;
+                continue;
+            }
+            ref Row row = ref current.Buf[target++];
+            if (source == previous.Count || row.Id < previous.Buf[source].Id)
+            {
+                bits.Copies(w, copies);
+                copies = 0;
+                bits.Put(w, 1 | (2 << 5), 7);
+                bits.Put(w, unchecked((uint)row.Id), 32);
+                bits.Put(w, (uint)(row.Id >> 32), 32);
+                bits.Put(w, unchecked((uint)row.Type), 32);
+                bits.Put(w, row.X, 32);
+                bits.Put(w, row.Y, 32);
+                continue;
+            }
+            ref Row old = ref previous.Buf[source++];
+            uint x = Zig(unchecked((int)(row.X - old.X)));
+            uint y = Zig(unchecked((int)(row.Y - old.Y)));
+            if ((x | y) == 0) { copies++; continue; }
+            bits.Copies(w, copies);
+            copies = 0;
+            int code = Code(x | y);
+            uint tag = 1u | ((uint)code << 1);
+            if (code <= 13)
+                bits.Put(w, tag | (x << 5) | (y << (5 + code)), 5 + 2 * code);
+            else
+            {
+                int width = code == 14 ? 16 : 32;
+                bits.Put(w, tag, 5);
+                bits.Put(w, x, width);
+                bits.Put(w, y, width);
+            }
+        }
+        bits.Copies(w, copies);
+        bits.Finish(w);
     }
 
     internal sealed class Reader
@@ -184,29 +334,47 @@ internal static class ViewDelta
             Id = r.ReadUInt64(), Type = r.ReadInt32(), X = r.ReadUInt32(), Y = r.ReadUInt32()
         };
 
-        internal void Apply(byte[] packet)
+        internal void Apply(byte[] packet) => Apply(packet, 0, packet?.Length ?? 0);
+
+        // Bound the reader to just the borrowed segment. A truncated row
+        // must not consume the colony or visual data following that segment.
+        internal void Apply(byte[] packet, int offset, int length) => Apply(packet, offset, length, false);
+
+        internal void ApplyMotion(byte[] packet, int offset, int length) => Apply(packet, offset, length, true);
+
+        void Apply(byte[] packet, int offset, int length, bool motion)
         {
-            Check(packet != null && packet.Length >= Header && packet.Length <= MaxBytes);
+            Check(packet != null && length >= Header && length <= MaxBytes &&
+                  offset >= 0 && offset <= packet.Length - length);
             try
             {
-                using var r = new BinaryReader(new MemoryStream(packet, false));
-                Check(r.ReadUInt32() == Magic);
+                using var r = new BinaryReader(new MemoryStream(packet, offset, length, false));
+                uint magic = r.ReadUInt32();
                 long tick = r.ReadInt64(), previous = r.ReadInt64();
                 ulong basis = r.ReadUInt64(), expected = r.ReadUInt64();
                 int count = r.ReadInt32();
                 bool key = previous == -1;
                 Check(tick > Tick && count >= 0 && count <= MaxRows);
-                if (key) Check(basis == 0 && packet.Length == Header + 20 * count);
-                else Check(Tick >= 0 && previous == Tick && previous == tick - 1 && basis == EntityHash &&
-                           count <= Count + (packet.Length - Header) / 21);
+                if (key) Check(magic == Magic && basis == 0 && length == Header + 20 * count);
+                else
+                {
+                    Check(Tick >= 0 && previous == Tick && previous == tick - 1 && basis == EntityHash);
+                    if (motion)
+                        Check(magic == MotionMagic && (length & 3) == 0 &&
+                              count <= Count + (length - Header) * 8 / 167);
+                    else
+                        Check(magic == Magic && count <= Count + (length - Header) / 21);
+                }
 
                 if (scratch.Length < count)
                     scratch = new Row[Math.Min(MaxRows, Math.Max(count, scratch.Length * 2))];
                 if (key)
                     for (int i = 0; i < count; i++) scratch[i] = ReadRow(r);
+                else if (motion)
+                    ReadMotion(r, count);
                 else
                     ReadChanges(r, count);
-                Check(r.BaseStream.Position == packet.Length && Hash(scratch, count) == expected);
+                Check(r.BaseStream.Position == length && Hash(scratch, count) == expected);
 
                 // Publish only a complete, verified buffer. A corrupt delta
                 // leaves both the current frame and its recovery point intact.
@@ -222,6 +390,59 @@ internal static class ViewDelta
             {
                 throw new InvalidDataException("Truncated entity view", e);
             }
+        }
+
+        void ReadMotion(BinaryReader r, int count)
+        {
+            Bits bits = default;
+            int source = 0, target = 0;
+            while (source < Count || target < count)
+            {
+                if (bits.Get(r, 1) == 0)
+                {
+                    Check(source < Count && target < count);
+                    scratch[target++] = Rows[source++];
+                    continue;
+                }
+                int code = (int)bits.Get(r, 4);
+                if (code != 0)
+                {
+                    Check(source < Count && target < count);
+                    int width = code < 14 ? code : code == 14 ? 16 : 32;
+                    uint x = bits.Get(r, width), y = bits.Get(r, width);
+                    Check(Code(x | y) == code);
+                    var row = Rows[source++];
+                    row.X = unchecked(row.X + Unzig(x));
+                    row.Y = unchecked(row.Y + Unzig(y));
+                    scratch[target++] = row;
+                    continue;
+                }
+                switch (bits.Get(r, 2))
+                {
+                    case 0:
+                        int n = (int)bits.Get(r, 18) + 1;
+                        Check(n > 25 && n <= Count - source && n <= count - target);
+                        Array.Copy(Rows, source, scratch, target, n);
+                        source += n;
+                        target += n;
+                        break;
+                    case 1:
+                        Check(source < Count);
+                        source++;
+                        break;
+                    case 2:
+                        Check(target < count);
+                        scratch[target++] = new Row
+                        {
+                            Id = bits.Get(r, 32) | ((ulong)bits.Get(r, 32) << 32),
+                            Type = unchecked((int)bits.Get(r, 32)),
+                            X = bits.Get(r, 32), Y = bits.Get(r, 32)
+                        };
+                        break;
+                    default: throw new InvalidDataException("Unknown motion edit");
+                }
+            }
+            Check(bits.ZeroPadding);
         }
 
         void ReadChanges(BinaryReader r, int count)

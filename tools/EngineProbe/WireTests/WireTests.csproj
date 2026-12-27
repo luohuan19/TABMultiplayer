@@ -17,6 +17,12 @@
     <Compile Include="../SeatConnection.cs" />
     <Compile Include="../SeatPacing.cs" />
     <Compile Include="../SeatFrameStats.cs" />
+    <Compile Include="../FrozenStats.cs" />
+    <Compile Include="../NativePacket.cs" />
+    <Compile Include="../NativeFanout.cs" />
+    <Compile Include="../NativeReturns.cs" />
+    <Compile Include="../NativeRecovery.cs" />
+    <Compile Include="../NativeSocial.cs" />
     <Compile Include="../SeatFrameLimiter.cs" />
     <Compile Include="../SeatInterpolation.cs" />
     <Compile Include="../AuthorityPacing.cs" />

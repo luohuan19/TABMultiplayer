@@ -74,7 +74,7 @@ static partial class Program
         listener.Start();
         Stream Connect(TcpClient socket, PublicRoom target, int timeout, Action<string> stage)
         {
-            Require(target.SameEndpoint(gateway));
+            Require(target.Edge == null && target.SameEndpoint(gateway));
             socket.Connect((IPEndPoint)listener.LocalEndpoint);
             return target.Protect(socket.GetStream(), timeout, stage);
         }
@@ -155,6 +155,8 @@ static partial class Program
         var gateway = Parse(text);
         Require(gateway.Address.ToString() == host && gateway.Port == 8212);
         InviteChecks(certificate, pin, gateway);
+        var distributed = EdgeChecks(certificate, pin, text, pass);
+        InviteChecks(certificate, pin, distributed);
         foreach (string bad in new[] {
             "0.0.0.0", "10.0.0.1", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.1.1",
             "172.31.255.255", "192.0.0.1", "192.0.2.1", "192.88.99.2", "192.168.1.2", "198.18.1.1",

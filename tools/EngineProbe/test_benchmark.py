@@ -11,8 +11,8 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from authority import START
-from benchmark import (check_journal, intervals, live_readers, main, prepare, read_commands, read_live,
-                       read_timings, read_view, summary, verify)
+from benchmark import (check_journal, check_native_seats, intervals, live_readers, main, prepare, read_commands, read_live,
+                       read_timings, read_view, summary, timed_orders, verify)
 from check_replay import ROW
 from roundtrip import BATCH, COMMAND, ENTITY, HEADER
 
@@ -37,6 +37,20 @@ def order(tick=1, player=1, kind=2, seq=1, payload=bytes(69)):
 
 
 class BenchmarkTest(TestCase):
+    def test_native_fanout_requires_exact_receipts(self):
+        line = ('NATIVE FANOUT seats=5 rttMs=40 ticks=360 bytes=18350000 acks=1800 '
+                'p95Us=42000 maxUs=70000 maxPending=3,3,2,3,3')
+        self.assertIsNone(check_native_seats('', 360, 0, 40))
+        self.assertEqual(check_native_seats('[INF] ' + line + '\r\n', 360, 5, 40), line)
+        for bad in ('', line + '\n' + line, line.replace('acks=1800', 'acks=1799'),
+                    line.replace('ticks=360', 'ticks=359'), line.replace('bytes=18350000', 'bytes=42'),
+                    line.replace('seats=5', 'seats=4'), line.replace('rttMs=40', 'rttMs=0'),
+                    line.replace('maxUs=70000', 'maxUs=10'), line[:-2], line[:-1] + '0', line[:-1] + '361'):
+            with self.subTest(summary=bad), self.assertRaises(ValueError):
+                check_native_seats(bad, 360, 5, 40)
+        with self.assertRaises(ValueError):
+            check_native_seats(line, 360, 0, 0)
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -485,6 +499,71 @@ class BenchmarkTest(TestCase):
         with self.assertRaises(FileNotFoundError):
             prepare(self.world, work)
 
+    def test_native_room_orders_remain_in_the_verified_journal(self):
+        identity = '游侠'.encode()
+        cancel = struct.pack('<QiB', 41, 0, len(identity)) + identity
+        repair = order(player=1, kind=6, payload=b'')
+        second = order(player=2, kind=8, seq=2, payload=cancel)
+        both = BATCH.pack(1, 0, 2) + repair[BATCH.size:] + second[BATCH.size:]
+        expected = [(1, 1, 6, 1), (1, 2, 8, 2)]
+        self.assertEqual(check_journal(both, 2, native=True), expected)
+        (self.journal / 'commands.bin').write_bytes(both)
+        work = self.root / 'work'
+        work.mkdir()
+        self.assertEqual(prepare(self.world, work, native=True), (2, expected, self.final))
+        self.assertEqual((work / 'commands.bin').read_bytes(), both)
+        for legacy in (repair, order(kind=8, payload=cancel), both):
+            with self.assertRaises(ValueError):
+                check_journal(legacy, 2)
+        for bad in (b'', both[:-1], order(kind=6, payload=b'x'), order(kind=8, payload=cancel[:-1]),
+                    order(kind=8, payload=bytes(13)), order(kind=6, payload=b'', player=0),
+                    order(kind=7), order(kind=6, payload=b'', seq=2), order() + second,
+                    BATCH.pack(1, 1, 1) + repair[BATCH.size:],
+                    BATCH.pack(1, 0, 2) + repair[BATCH.size:] + order(seq=2)[BATCH.size:]):
+            with self.subTest(data=bad), self.assertRaises(ValueError):
+                check_journal(bad, 2, native=True)
+
+    def test_native_journal_selection_uses_v4_limits_and_still_checks_coordinates(self):
+        def selection(count):
+            return struct.pack('<i', count) + bytes(count * 8 + 65)
+
+        for size in (129, 4096):
+            batch = order(payload=selection(size))
+            self.assertEqual(check_journal(batch, 2, native=True), [(1, 1, 2, 1)])
+            with self.assertRaises(ValueError):
+                check_journal(batch, 2)
+        invalid = bytearray(selection(4096))
+        struct.pack_into('<f', invalid, len(invalid)-57, float('nan'))
+        for data in (selection(4097), selection(4096)[:-8], invalid):
+            with self.assertRaises(ValueError):
+                check_journal(order(payload=data), 2, native=True)
+
+    def test_native_journal_slot_identity_precedes_feedback(self):
+        def snapshot(count=1, tag=b'BNS1', identity=0xffffffffffffffff, flag=1, keys=0x107):
+            slot = struct.pack('<4sQ', tag, identity) if tag else b''
+            return (struct.pack('<i', count) + bytes(8 * count + 60) +
+                    bytes([flag]) + slot + struct.pack('<I', keys))
+
+        plain = order(kind=1, payload=snapshot(tag=None))
+        expected = [(1, 1, 1, 1)]
+        self.assertEqual(check_journal(plain, 2), expected)
+        self.assertEqual(check_journal(plain, 2, native=True), expected)
+        for payload in (snapshot(0), snapshot(4096), snapshot(tag=b'GAR1')):
+            batch = order(kind=1, payload=payload)
+            self.assertEqual(check_journal(batch, 2, native=True), expected)
+            with self.assertRaises(ValueError):
+                check_journal(batch, 2)
+            with self.assertRaises(ValueError):
+                check_journal(order(kind=2, payload=payload), 2, native=True)
+        invalid = bytearray(snapshot())
+        struct.pack_into('<f', invalid, 20, float('nan'))
+        for index, payload in enumerate((
+                snapshot(4097), snapshot(0, b'GAR1'), snapshot(2, b'GAR1'), snapshot(tag=b'BNS2'),
+                snapshot(identity=0), snapshot(flag=2), snapshot(keys=0x108), invalid,
+                snapshot()[:-1], snapshot() + b'\0', snapshot() + bytes(12))):
+            with self.subTest(case=index), self.assertRaises(ValueError):
+                check_journal(order(kind=1, payload=payload), 2, native=True)
+
     def test_journal_validation(self):
         self.assertEqual(len(check_journal(order() + order(tick=2, player=2, seq=2), 3)), 2)
         for bad in [b'', order()[:-1], order(kind=7), order(tick=0), order(seq=2),
@@ -494,6 +573,21 @@ class BenchmarkTest(TestCase):
             with self.assertRaises(ValueError):
                 check_journal(bad, 3)
 
+    def test_mayor_dispatches_require_separate_reward_receipts_instead_of_hud_timings(self):
+        events = [(1, 1, 3, 1), (2, 2, 6, 2), (3, 1, 3, 3)]
+        dispatches = ''.join('PROBE HUD tick=%d player=%d kind=%d seq=%d\n' % e for e in events)
+        one = '[INF] [T1] ROOM MAYOR applied before=1 count=2\r\n'
+        two = '[INF] [T1] ROOM MAYOR applied before=3 count=3\n'
+        self.assertEqual(timed_orders(events, dispatches + one + two), events[1:2])
+        self.assertEqual(timed_orders(events[:1], dispatches.splitlines()[0] + '\n' + one), [])
+        for bad in (dispatches, dispatches + one, dispatches + two + one, dispatches + one + two + two,
+                    dispatches + one + two.replace('count=3', 'count=2'),
+                    dispatches + one + two.replace('before=3', 'before=2'),
+                    dispatches + one + two.replace('count=3', 'count=3abc'), one + two,
+                    dispatches.replace('seq=3', 'seq=4') + one + two):
+            with self.subTest(log=bad), self.assertRaises(ValueError):
+                timed_orders(events, bad)
+
     def test_mayor_choices_use_distinct_rounds_and_normal_authority_sequence(self):
         def choice(index=1, first=b'A', second=b'B', chosen=b'B', number=1):
             return (bytes([index]) + b''.join(bytes([len(s)]) + s for s in (first, second, chosen))
@@ -502,6 +596,10 @@ class BenchmarkTest(TestCase):
         name = '乙'.encode() * 40
         one = order(kind=3, payload=choice(second=name, chosen=name))
         two = order(tick=2, kind=3, seq=2, payload=choice(0, chosen=b'A', number=2))
+        self.assertEqual(check_journal(one + two, 3, native=True), [(1, 1, 3, 1), (2, 1, 3, 2)])
+        with self.assertRaises(ValueError):
+            check_journal(BATCH.pack(1, 0, 2) + one[BATCH.size:] +
+                          order(player=2, seq=2)[BATCH.size:], 2, native=True)
         self.assertEqual(check_journal(one + two + order(tick=3, seq=3), 4),
                          [(1, 1, 3, 1), (2, 1, 3, 2), (3, 1, 2, 3)])
         for bad in (b'', choice(2), choice(first=b''), choice(second=b''), choice(chosen=b''),

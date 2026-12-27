@@ -1,0 +1,42 @@
+[Unit]
+Description=TABMP cloud room distribution gateway
+Wants=network-online.target
+After=network-online.target netbird.service
+
+[Service]
+Type=simple
+User=tabmp-edge
+Group=tabmp-edge
+UMask=0077
+WorkingDirectory=/opt/tabmp-edge
+# Set TABMP_EDGE_BIND to the private IPv4 address of the public-facing NIC.
+EnvironmentFile=/etc/default/tabmp-edge
+ExecStart=/usr/bin/python3 -B -s -E /opt/tabmp-edge/edge_link.py serve --identity /var/lib/tabmp-edge/room-edge-v4 --bind ${TABMP_EDGE_BIND}
+StandardOutput=null
+StandardError=journal
+KillSignal=SIGINT
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+MemoryDenyWriteExecute=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

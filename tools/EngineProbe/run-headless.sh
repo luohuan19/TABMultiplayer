@@ -108,6 +108,10 @@ fi
 
 unset DISPLAY WAYLAND_DISPLAY
 export WINEDLLOVERRIDES='mshtml=;winemenubuilder.exe=;d3dcompiler_43,d3dx9_43=n,b;d3d9,d3d11,dxgi,opengl32='
+# A private room clone is thrown away after the run. Background generation
+# of .NET native images in that clone can compete with one of the four
+# game workers. Keep this process-local and leave installed images intact.
+if [[ ${TABMP_CLOUD_NO_NGEN:-0} == 1 ]]; then WINEDLLOVERRIDES+=';mscorsvw.exe='; fi
 export WINEDEBUG=${WINEDEBUG:--all,err+all}
 instance=probe$(date +%s)$$
 cd "$bin"
@@ -119,7 +123,9 @@ if (( managed )); then guard=(); fi
 "${guard[@]}" wine "$exe" --auto --unattended \
     --game-dir "Z:${game//\//\\}" --window 800x600 --instance "$instance" \
     "${args[@]}" "Z:${recording//\//\\}" --max-ticks "$ticks" --ticks-per-frame 1 --no-draw-trace || status=$?
-if (( managed && status == 20 )); then exit 20; fi  # No tick journal for a cancelled lobby.
+# room.py checks the engine's independent acknowledgement. A cancelled
+# lobby or an explicitly abandoned empty ballot has no completed journal.
+if (( managed && (status == 20 || status == 21) )); then exit "$status"; fi
 if [[ ${4:-} == --record ]]; then
     if [[ -n $import_phase ]]; then
         log="$bin/logs/TABMP_record_woven_$instance.log"

@@ -59,7 +59,7 @@ internal static class SeatFrameLimiterTests
         using var unlimited = new SeatFrameLimiter(0, () => throw new Exception("clock read while off"),
             ms => throw new Exception("slept while off"));
         Check(unlimited.Wait() == 0, "unlimited returned a wait");
-        foreach (int fps in new[] { 60, 90, 120 })
+        foreach (int fps in new[] { 60, 80, 90, 120 })
         {
             Cadence(fps);
             Stall(fps);

@@ -8,4 +8,5 @@ lib/
 release.ps1
 # Per-installation cloud gateway identity and its public launcher profile.
 room-identity-v39/
+room-edge-v4/
 RoomServer.txt

@@ -90,8 +90,8 @@ internal static class LauncherText
 	public static string Players => UiText.Chinese ? "玩家人数" : "Players";
 	public static string TwoPlayers => UiText.Chinese ? "2 人（推荐）" : "2 players (recommended)";
 	public static string PlayersHint => UiText.Chinese
-		? "双人模式适合两人合作。3～8 人模式下，指令由房主转发，游戏速度取决于最慢的电脑。"
-		: "2 players: the proven 2-player mode. 3-8 players: orders go through the host, and the game runs at the slowest PC's pace.";
+		? "普通大厅支持 2～8 人，3 人以上由房主转发指令，游戏速度取决于最慢的电脑。\n云端房间支持 1～6 人共享基地，由服务器运行游戏模拟。人数包含房主。"
+		: "The regular lobby supports 2–8 players. With 3 or more, the host forwards orders and the slowest PC sets the pace.\nCloud rooms support 1–6 players including the host. The server runs one shared colony.";
 	public static string Port => UiText.Chinese ? "端口" : "Port";
 	public static string PortHint => UiText.Chinese
 		? "其他玩家通过此 TCP 端口连接。需要在路由器上转发时，只需转发这一个端口。"
@@ -102,12 +102,12 @@ internal static class LauncherText
 	public static string InternetDelay => UiText.Chinese ? "互联网（200 毫秒）" : "Internet (200 ms)";
 	public static string FarDelay => UiText.Chinese ? "远距离（300 毫秒）" : "Long distance (300 ms)";
 	public static string DelayHint => UiText.Chinese
-		? "双人模式默认自动调整。3～8 人模式默认固定为 3 帧（约 100 毫秒）。\n增大延迟可以缓冲网络波动，也会让指令更晚执行。"
-		: "The default adjusts automatically with 2 players. For 3–8 players it stays at 3 ticks (about 100 ms).\nA larger delay can absorb network jitter but makes commands take effect later.";
+		? "普通大厅默认双人自动调整，3～8 人固定为 3 帧（约 100 毫秒）。\n云端房间默认尽快执行。增大延迟可以缓冲网络波动，也会让指令更晚执行。"
+		: "In the regular lobby the default adjusts for two players and stays at 3 ticks (about 100 ms) for 3–8 players.\nCloud rooms execute orders as soon as possible by default. Extra delay can absorb network jitter but postpones orders.";
 	public static string HostPassword => UiText.Chinese ? "房间密码（可留空）" : "Game password (optional)";
 	public static string PasswordHint => UiText.Chinese
-		? "只有输入相同密码的玩家才能加入。连接时双方会验证密码，密码本身不通过握手发送。\n留空时，知道地址的 TABMP 玩家都可以加入。"
-		: "Only players who type the same password can join. It never goes over the network (each side proves it knows it). Empty = anyone with TABMP who knows your address can join.";
+		? "普通大厅留空时，知道地址的 TABMP 玩家都可以加入。\n云端房间号邀请需要密码。留空时会自动生成，开房前可在房主窗口修改。"
+		: "Leave this blank in the regular lobby to let anyone with TABMP and your address join.\nCloud room codes require a password. Leave this blank to generate one. You can change it before opening the room.";
 	public static string Change => UiText.Chinese ? "更改…" : "Change...";
 	public static string ChangeGameHint => UiText.Chinese
 		? "在“开局设置”中选择地图与参数、指定存档，或选择进入游戏后手动开局。"
@@ -337,8 +337,8 @@ internal static class LauncherText
 		? "游戏中按 Ctrl + Shift + I 可以显示或隐藏左上角的状态信息。"
 		: "The small status text in the top left corner of the game. Ctrl + Shift + I shows or hides it during the game.";
 	public static string Performance => UiText.Chinese ? "性能" : "Performance";
-	public static string Threads => UiText.Chinese ? "本机模拟线程数" : "Threads on this PC";
-	public static string ThreadsNote => UiText.Chinese ? "大多数电脑使用自动设置即可。" : "(the multi-core simulation's worker threads; Auto suits most PCs)";
+	public static string Threads => UiText.Chinese ? "模拟线程数" : "Simulation threads";
+	public static string ThreadsNote => UiText.Chinese ? "自动档显示本机值。云端按配额分配，最多 4 个。" : "Auto shows local threads. Cloud uses up to 4.";
 	public static string Controls => UiText.Chinese ? "联机快捷键" : "Controls (co-op)";
 	public static string PingKey => UiText.Chinese ? "Shift + 鼠标中键" : "Shift + middle mouse button";
 	public static string PingAction => UiText.Chinese ? "在地图或小地图上为全员添加标记。" : "Ping the map (or the minimap) for everyone.";

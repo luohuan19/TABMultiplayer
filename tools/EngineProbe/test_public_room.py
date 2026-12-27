@@ -9,6 +9,7 @@ import shutil
 import socket
 import ssl
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -24,6 +25,114 @@ def packages(directory, port, count=2):
         with zipfile.ZipFile(directory / f'seat-{slot}.zip', 'x') as archive:
             archive.writestr('seat.txt', f'TABMP-SEAT-1\n{slot}\n{count}\n900\n{port}\nplaceholder\n')
             archive.writestr('start.bin', bytes(range(256)))
+
+
+class PublicShutdownTests(unittest.IsolatedAsyncioTestCase):
+    def modes(self):
+        # A standalone direct room must work with Python 3.9 and newer,
+        # including when neither distribution script is installed.
+        yield 'native', asyncio
+        if hasattr(asyncio, 'timeout'):
+            legacy = SimpleNamespace(**vars(asyncio))
+            del legacy.timeout
+            yield 'legacy', legacy
+
+    async def stopped(self, owner):
+        # wait_for would cancel a stuck task twice, hiding the lost stop.
+        _, pending = await asyncio.wait([owner], timeout=1)
+        if pending:
+            owner.cancel()
+            await asyncio.gather(owner, return_exceptions=True)
+        self.assertFalse(pending, 'Room still waiting for traffic after shutdown')
+        self.assertTrue(owner.cancelled())
+
+    async def test_cancel_as_last_write_drains(self):
+        class Destination:
+            def write(self, data):
+                self.last = data
+
+            async def drain(self):
+                owner.cancel()
+
+        for name, api in self.modes():
+            with self.subTest(mode=name), patch.object(room, 'asyncio', api):
+                source = asyncio.StreamReader()
+                source.feed_data(b'last frame')
+                target = Destination()
+                owner = asyncio.create_task(room.copy_stream(source, target))
+                await self.stopped(owner)
+                self.assertEqual(target.last, b'last frame')
+
+    async def test_cancel_as_last_read_completes(self):
+        class Source:
+            async def read(self, size):
+                owner.cancel()
+                return b'last packet'
+
+        class Destination:
+            def write(self, data):
+                pass
+
+            async def drain(self):
+                await asyncio.Event().wait()
+
+        for name, api in self.modes():
+            with self.subTest(mode=name), patch.object(room, 'asyncio', api):
+                owner = asyncio.create_task(room.copy_stream(Source(), Destination()))
+                await self.stopped(owner)
+
+    async def test_cancel_as_bridge_opens(self):
+        class Endpoint:
+            closed = False
+
+            def get_extra_info(self, name):
+                return self
+
+            def setsockopt(self, *args):
+                pass
+
+            def close(self):
+                self.closed = True
+
+            async def wait_closed(self):
+                pass
+
+        async def accepted(*args, **kwargs):
+            return object(), object()
+
+        async def opened(*args, **kwargs):
+            owner.cancel()
+            return asyncio.StreamReader(), bridge
+
+        for name, api in self.modes():
+            with self.subTest(mode=name):
+                client, bridge = Endpoint(), Endpoint()
+                incoming = asyncio.StreamReader()
+                incoming.feed_data(b'x' * room.TOKEN_BYTES)
+                local = SimpleNamespace(**vars(api))
+                local.get_running_loop = lambda: SimpleNamespace(connect_accepted_socket=accepted)
+                local.open_connection = opened
+                local.StreamReader = lambda: incoming
+                local.StreamWriter = lambda *args: client
+                with patch.object(room, 'asyncio', local):
+                    owner = asyncio.create_task(room.session(client, None, b'x' * room.TOKEN_BYTES, 1234))
+                    await self.stopped(owner)
+                    self.assertTrue(client.closed and bridge.closed)
+
+    async def test_timeout_cancels_and_joins_pending_operation(self):
+        async def pending():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                retired.set()
+
+        for name, api in self.modes():
+            with self.subTest(mode=name), patch.object(room, 'asyncio', api):
+                retired = asyncio.Event()
+                with self.assertRaises(asyncio.TimeoutError):
+                    await room._bounded(pending(), 0.02)
+                self.assertTrue(retired.is_set())
 
 
 class PublicRoomTests(unittest.TestCase):

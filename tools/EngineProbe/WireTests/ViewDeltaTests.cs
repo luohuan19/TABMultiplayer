@@ -50,8 +50,9 @@ internal static class ViewDeltaTests
         {
             var expected = frame.Buf[i];
             var got = reader.Rows[i];
-            Check(got.Id == expected.Id && got.Type == expected.Type &&
-                  got.X == expected.X && got.Y == expected.Y, $"tick {frame.Tick} row {i}");
+            if (got.Id != expected.Id || got.Type != expected.Type ||
+                got.X != expected.X || got.Y != expected.Y || got.Extra != 0)
+                throw new Exception($"View delta: tick {frame.Tick} row {i}");
         }
     }
 
@@ -67,6 +68,32 @@ internal static class ViewDeltaTests
         Check(ViewDelta.Hash(a.Buf, a.Count) == a.EntityHash, "hash includes pool tail or changed bit order");
         var key = ViewDelta.Encode(null, a);
         var delta = ViewDelta.Encode(a, b);
+        using (var packet = new MemoryStream())
+        using (var writer = new BinaryWriter(packet))
+        {
+            writer.Write((byte)123);
+            ViewDelta.WriteFramed(writer, null, a);
+            ViewDelta.WriteFramed(writer, a, b);
+            writer.Write(456);
+            byte[] raw = packet.ToArray();
+            int offset = 5 + key.Length + 4;
+            Check(raw.Length == offset + delta.Length + 4 && raw[0] == 123 &&
+                  BitConverter.ToInt32(raw, raw.Length - 4) == 456, "damaged outer message");
+            Check(BitConverter.ToInt32(raw, 1) == key.Length && raw.AsSpan(5, key.Length).SequenceEqual(key) &&
+                  BitConverter.ToInt32(raw, offset - 4) == delta.Length &&
+                  raw.AsSpan(offset, delta.Length).SequenceEqual(delta), "in-place row bytes changed");
+            var nested = new ViewDelta.Reader();
+            Reject(() => nested.Apply(raw, -1, key.Length));
+            Reject(() => nested.Apply(raw, int.MaxValue, key.Length));
+            Reject(() => nested.Apply(raw, 5, int.MaxValue));
+            nested.Apply(raw, 5, key.Length);
+            Reject(() => nested.Apply(raw, offset, delta.Length - 1));
+            Reject(() => nested.Apply(raw, offset, delta.Length + 1));
+            Match(nested, a);
+            nested.Apply(raw, offset, delta.Length);
+            Array.Clear(raw);
+            Match(nested, b);
+        }
         Reject(() => reader.Apply(delta));
         Check(reader.Tick == -1, "failed delta initialized reader");
         reader.Apply(key);
@@ -150,6 +177,271 @@ internal static class ViewDeltaTests
         }
     }
 
+    static byte[] Motion(Snapshot previous, Snapshot current)
+    {
+        using var bytes = new MemoryStream();
+        using var w = new BinaryWriter(bytes);
+        w.Write((byte)0xc3); // unaligned length and payload
+        ViewDelta.WriteMotionFramed(w, previous, current);
+        w.Write(0x12345678);
+        var data = bytes.ToArray();
+        int length = BitConverter.ToInt32(data, 1);
+        Check(data.Length == 5 + length + 4 && data[0] == 0xc3 &&
+              BitConverter.ToInt32(data, data.Length - 4) == 0x12345678, "motion framing");
+        Check(length >= 40 && (length & 3) == 0 &&
+              BitConverter.ToUInt32(data, 5) == (previous == null ? 0x31564d54u : 0x32564d54u), "motion header");
+        var packet = data[5..^4];
+        if (previous == null) Check(packet.SequenceEqual(ViewDelta.Encode(null, current)), "changed TMV1 keyframe");
+        return packet;
+    }
+
+    // Independent wire oracle. Place one bit at a time, without the codec's
+    // word accumulator, to catch matching encoder/decoder mistakes.
+    static byte[] MotionBits(Snapshot previous, Snapshot current, params (uint Value, int Width)[] fields)
+    {
+        using var bytes = new MemoryStream();
+        using var w = new BinaryWriter(bytes);
+        w.Write(0x32564d54u);
+        w.Write(current.Tick);
+        w.Write(previous.Tick);
+        w.Write(previous.EntityHash);
+        w.Write(current.EntityHash);
+        w.Write(current.Count);
+        var words = new byte[((fields.Sum(pair => pair.Width) + 31) / 32) * 4];
+        int bit = 0;
+        foreach (var (value, width) in fields)
+            for (int i = 0; i < width; ++i, ++bit)
+                if (((value >> i) & 1) != 0) words[bit / 8] |= (byte)(1 << (bit % 8));
+        w.Write(words);
+        return bytes.ToArray();
+    }
+
+    static void MotionWidths()
+    {
+        static uint Zig(int n) => n < 0 ? (uint)(-2L * n - 1) : (uint)n * 2;
+        var edges = new HashSet<int> { int.MinValue, int.MaxValue, 0 };
+        for (int bit = 0; bit <= 16; bit++)
+        {
+            int n = 1 << bit;
+            edges.UnionWith(new[] { -n - 1, -n, n - 1, n });
+        }
+        const uint origin = 0x42800000;
+        var a = Frame(382, Unit(0, -1, origin, origin));
+        var key = Motion(null, a);
+        foreach (int dx in edges)
+        foreach (int dy in edges)
+        {
+            var b = Frame(383, Unit(0, -1, unchecked(origin + (uint)dx), unchecked(origin + (uint)dy)));
+            uint x = Zig(dx), y = Zig(dy);
+            int n = 0;
+            for (uint value = x | y; value != 0; value >>= 1) n++;
+            int width = n <= 13 ? n : n <= 16 ? 16 : 32;
+            uint code = n <= 13 ? (uint)n : n <= 16 ? 14u : 15u;
+            var expected = n == 0 ? MotionBits(a, b, (0, 1)) :
+                MotionBits(a, b, (1, 1), (code, 4), (x, width), (y, width));
+            var packet = Motion(a, b);
+            Check(packet.SequenceEqual(expected), "incorrect motion width or bit order");
+            var reader = new ViewDelta.Reader();
+            reader.ApplyMotion(key, 0, key.Length);
+            reader.ApplyMotion(packet, 0, packet.Length);
+            Match(reader, b);
+        }
+    }
+
+    static void MotionRecovery()
+    {
+        var a = Frame(0, Unit(0, -1, 0x80000000, 1), Unit(3), Unit(7), Unit(ulong.MaxValue));
+        var b = Frame(1, Unit(0, -1, 0, 0x80000001), Unit(2), Unit(7, int.MinValue),
+                      Unit(ulong.MaxValue, 1, 0x7f7fffff, 0xff7fffff));
+        var c = Frame(2, b.Buf[..b.Count]);
+        var reader = new ViewDelta.Reader();
+        var key = Motion(null, a);
+        var delta = Motion(a, b);
+        void Apply(byte[] packet) => reader.ApplyMotion(packet, 0, packet.Length);
+        void Bad(Snapshot baseline, Action action)
+        {
+            var rows = reader.Rows;
+            bool wasKey = reader.IsKeyframe;
+            Reject(action);
+            Check(ReferenceEquals(reader.Rows, rows) && reader.IsKeyframe == wasKey, "failed motion republished rows");
+            Match(reader, baseline);
+        }
+        Reject(() => Apply(delta));
+        Check(reader.Tick == -1, "unbased motion initialized reader");
+        Apply(key);
+        Check(reader.IsKeyframe, "key not reported");
+        Bad(a, () => Apply(key));
+        Bad(a, () => Apply(ViewDelta.Encode(a, b)));
+        Bad(a, () => reader.Apply(delta));
+        Bad(a, () => Apply(Motion(b, c)));
+        Bad(a, () => Apply(Motion(Frame(0, Unit(2)), b)));
+        Bad(a, () => reader.ApplyMotion(null, 0, 0));
+        Bad(a, () => reader.ApplyMotion(delta, -1, delta.Length));
+        Bad(a, () => reader.ApplyMotion(delta, int.MaxValue, delta.Length));
+        Bad(a, () => reader.ApplyMotion(delta, 0, int.MaxValue));
+        Bad(a, () => reader.ApplyMotion(delta, 0, -1));
+        foreach (int offset in new[] { 0, 4, 12, 20, 28, 36, 39, 40 })
+        {
+            var damaged = (byte[])delta.Clone();
+            damaged[offset] ^= 0x80;
+            Bad(a, () => Apply(damaged));
+        }
+        foreach (int count in new[] { -1, ViewDelta.MaxRows + 1, int.MaxValue })
+        {
+            var damaged = (byte[])delta.Clone();
+            BitConverter.GetBytes(count).CopyTo(damaged, 36);
+            Bad(a, () => Apply(damaged));
+        }
+        var fakeKey = Motion(null, b);
+        fakeKey[3] = (byte)'2';
+        Bad(a, () => Apply(fakeKey));
+        var nested = new byte[3 + delta.Length + 4];
+        delta.CopyTo(nested, 3);
+        for (int n = 0; n < delta.Length; ++n)
+            Bad(a, () => reader.ApplyMotion(nested, 3, n));
+        Bad(a, () => reader.ApplyMotion(nested, 3, delta.Length + 4));
+        nested[^4] = 0xff;
+        reader.ApplyMotion(nested, 3, delta.Length);
+        Array.Clear(nested);
+        Match(reader, b);
+        Check(!reader.IsKeyframe, "delta reported as key");
+        Bad(b, () => Apply(delta));
+        var copy = Motion(b, c);
+        // Four stationary rows consume precisely four bits. Even a single
+        // nonzero bit elsewhere in the final word must be rejected.
+        for (int bit = 4; bit < 32; bit++)
+        {
+            var padded = (byte[])copy.Clone();
+            padded[40 + bit / 8] |= (byte)(1 << (bit % 8));
+            Bad(b, () => Apply(padded));
+        }
+        Bad(b, () => Apply(MotionBits(b, c, (97, 7)))); // reserved escape
+        Bad(b, () => Apply(MotionBits(b, c, (1, 7), (25, 18)))); // copy past source and target
+        Bad(b, () => Apply(MotionBits(b, c, (3, 5), (0, 2), (0, 3)))); // noncanonical zero movement
+        Bad(b, () => Apply(MotionBits(b, Frame(2), (0, 1)))); // no destination left
+        Bad(b, () => Apply(MotionBits(b, Frame(2), (65, 7)))); // insertion without space
+        Apply(copy);
+        Match(reader, c);
+        var late = Frame(89999, Unit(ulong.MaxValue, 4, 0x007fffff, 0x80000000));
+        var next = Frame(90000, Unit(ulong.MaxValue, 4, 0x00800000, 0));
+        Apply(Motion(null, late)); // a returning process need not have any intervening deltas
+        Match(reader, late);
+        Check(reader.IsKeyframe, "return key not reported");
+        var first = Motion(late, next);
+        Bad(late, () => Apply(delta));
+        Apply(first);
+        Match(reader, next);
+        reader = new ViewDelta.Reader();
+        Apply(Motion(null, late));
+        Apply(first);
+        Match(reader, next);
+
+        // Supply the matching hash even for an illegal row. A hash
+        // mismatch must not be the only reason a bad insertion fails.
+        var empty = Frame(90001);
+        Apply(Motion(next, empty));
+        const ulong id = 0x1122334455667788UL;
+        Snapshot Inserted(uint x) => Frame(90002, Unit(id, int.MinValue, x, 1));
+        byte[] Insertion(uint x) => MotionBits(empty, Inserted(x), (65, 7), (0x55667788, 32),
+            (0x11223344, 32), (0x80000000, 32), (x, 32), (1, 32));
+        foreach (uint bits in new[] { 0x7f800000u, 0xff800000u, 0x7fc00001u })
+            Bad(empty, () => Apply(Insertion(bits)));
+        var row = Inserted(0xff7fffff);
+        var insert = Insertion(0xff7fffff);
+        Check(insert.SequenceEqual(Motion(empty, row)), "unaligned insert field order");
+        var remove = (byte[])insert.Clone();
+        remove[40] = 33; // no source left
+        Bad(empty, () => Apply(remove));
+        Apply(insert);
+        Match(reader, row);
+        Reject(() => Motion(a, c));
+        Reject(() => Motion(a, Frame(1, Unit(1, 1, 0x7f800000))));
+        Reject(() => Motion(a, Frame(1, Unit(1), Unit(1))));
+        Reject(() => Motion(a, Frame(1, Unit(3), Unit(2))));
+    }
+
+    static void MotionRuns()
+    {
+        foreach (int count in new[] { 0, 1, 24, 25, 26, 31, 32, 33, 4097, ViewDelta.MaxRows })
+        {
+            var rows = Enumerable.Range(0, count).Select(i => Unit((ulong)i)).ToArray();
+            var a = Frame(0, rows);
+            var b = new Snapshot { Buf = a.Buf, Count = count, Tick = 1, EntityHash = a.EntityHash };
+            var key = Motion(null, a);
+            var reader = new ViewDelta.Reader();
+            reader.ApplyMotion(key, 0, key.Length);
+            var packet = Motion(a, b);
+            var expected = count <= 25 ? MotionBits(a, b, (0, count)) : MotionBits(a, b, (1, 7), ((uint)count - 1, 18));
+            Check(packet.SequenceEqual(expected), "stationary run encoding");
+            if (count == 25)
+            {
+                var wrong = MotionBits(a, b, (1, 7), (24, 18));
+                Reject(() => reader.ApplyMotion(wrong, 0, wrong.Length));
+                Match(reader, a);
+            }
+            reader.ApplyMotion(packet, 0, packet.Length);
+            Match(reader, b);
+        }
+    }
+
+    static void MotionTraffic()
+    {
+        var live = new ViewDelta.Reader();
+        var legacy = new ViewDelta.Reader();
+        Snapshot previous = null;
+        void Publish(Snapshot next, bool dense = false)
+        {
+            var original = ViewDelta.Encode(previous, next);
+            var packet = Motion(previous, next);
+            legacy.Apply(original);
+            live.ApplyMotion(packet, 0, packet.Length);
+            Match(legacy, next);
+            Match(live, next);
+            if (dense) Check(packet.Length * 4 < original.Length * 3, "dense motion saved less than 25%");
+            previous = next;
+        }
+        var rows = Enumerable.Range(0, 8192).Select(i =>
+            Unit((ulong)i, i % 7, BitConverter.SingleToUInt32Bits(128 + i % 128),
+                 BitConverter.SingleToUInt32Bits(64 + i % 120))).ToArray();
+        Publish(Frame(0, rows));
+        for (int i = 0; i < rows.Length; i++)
+        {
+            rows[i].X += (uint)(130 + i % 994);
+            rows[i].Y -= (uint)(140 + i % 511);
+        }
+        Publish(Frame(1, rows), true);
+        for (int i = 0; i < rows.Length; i++) rows[i].Type = ~rows[i].Type;
+        Publish(Frame(2, rows)); // same IDs, every type replaced
+        for (int i = 0; i < rows.Length; i++) rows[i].Id += 1UL << 48;
+        Publish(Frame(3, rows)); // all old IDs disappear before the first new ID
+        Publish(Frame(4));
+        Publish(Frame(5));
+
+        var random = new Random(12071);
+        uint Finite()
+        {
+            uint bits;
+            do bits = (uint)random.NextInt64(1L << 32);
+            while ((bits & 0x7f800000) == 0x7f800000);
+            return bits;
+        }
+        // Arbitrary finite bit patterns, including large modular differences
+        // and alternating stationary runs at every possible word alignment.
+        rows = Enumerable.Range(0, 1024).Select(i => Unit((ulong)i * 7, int.MinValue + i)).ToArray();
+        for (int tick = 6; tick < 64; tick++)
+        {
+            for (int i = 0; i < rows.Length; ++i)
+            {
+                if (random.Next(5) == 0) rows[i].X = Finite();
+                if (random.Next(5) == 0) rows[i].Y = Finite();
+            }
+            Publish(Frame(tick, rows));
+        }
+        for (int tick = 64; tick < 192; ++tick) Publish(Frame(tick, rows));
+        rows[^1].X ^= 1;
+        Publish(Frame(192, rows));
+    }
+
     static void Poses()
     {
         static Row At(ulong id, int type, float x, float y) =>
@@ -213,6 +505,7 @@ internal static class ViewDeltaTests
         var random = new Random(451);
         var live = new SortedDictionary<ulong, Row>();
         var reader = new ViewDelta.Reader();
+        var motion = new ViewDelta.Reader();
         Snapshot previous = null;
         for (int tick = 0; tick < 480; ++tick)
         {
@@ -226,8 +519,11 @@ internal static class ViewDeltaTests
             }
             var next = Frame(tick, live.Values.ToArray());
             var packet = ViewDelta.Encode(tick % 120 == 0 ? null : previous, next);
+            var packed = Motion(tick % 120 == 0 ? null : previous, next);
             reader.Apply(packet);
+            motion.ApplyMotion(packed, 0, packed.Length);
             Match(reader, next);
+            Match(motion, next);
             previous = next;
         }
     }
@@ -302,6 +598,10 @@ internal static class ViewDeltaTests
     {
         Transitions();
         PackedMotion();
+        MotionWidths();
+        MotionRecovery();
+        MotionRuns();
+        MotionTraffic();
         Poses();
         Sequence();
         SparseMovement();

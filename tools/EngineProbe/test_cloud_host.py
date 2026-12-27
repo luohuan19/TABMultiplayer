@@ -1,5 +1,7 @@
 """Run the SSH helper with a local fake Docker CLI and synthetic checkpoints."""
 
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 import time
 from unittest import TestCase
@@ -38,6 +41,23 @@ class CloudHostTest(TestCase):
                                     text=True)
             self.assertEqual(result.returncode, 2 if expected is None else 0, result.stderr)
             self.assertEqual(result.stdout, expected or '')
+
+    def test_only_full_four_worker_rooms_enable_extra_polling(self):
+        script = (HERE / 'try-room.sh').read_text()
+        options = script[script.index('cpu_limit='):script.index('route_args=()')]
+        for cpus, workers, full in [('4', '0', True), ('4', '4', True), ('4', '6', True),
+                                    ('4', '2', False), ('3.5', '4', False), ('3.5', '0', False)]:
+            args = subprocess.check_output(
+                ['bash', '-eu', '-c', options + 'printf "%s\\n" "${runtime_env[@]}"'],
+                env={'TABMP_CLOUD_CPUS': cpus, 'TABMP_CLOUD_THREADS': workers},
+                text=True).splitlines()
+            self.assertIn('TABMP_CLOUD_NO_NGEN=1', args)
+            self.assertIn('COMPlus_gcConcurrent=0', args)
+            self.assertEqual('TABMP_PROBE_ELASTIC=1' in args, full)
+            self.assertEqual('TABMP_PROBE_SPIN_US=2000' in args, full)
+            self.assertEqual('TABMP_PROBE_SHORT_CHECK=1' in args, full)
+            self.assertEqual(len({a.split('=')[0] for a in args}), len(args))
+        self.assertEqual(script.count('probe env "${runtime_env[@]}"'), 2)
 
     def test_room_timing_retains_only_recent_numeric_samples(self):
         script = (HERE / 'try-room.sh').read_text()
@@ -80,7 +100,7 @@ class CloudHostTest(TestCase):
         self.cloud.mkdir(parents=True)
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tools) + ':' + os.environ['PATH'])
         shutil.copyfile(HERE / 'cloud_archive.py', self.tools / 'cloud_archive.py')
-        (self.tools / 'try-room-v395.sh').write_text('''
+        (self.tools / 'try-room-v400.sh').write_text('''
             if [[ -f cloud/$TABMP_CLOUD_ID/password ]]; then
                 stat -c "%a %s" "cloud/$TABMP_CLOUD_ID/password" > password-info
                 [[ $TABMP_CLOUD_PRIVATE == 1 && $# == 3 && ! -e cloud/$TABMP_CLOUD_ID/input/password ]] || exit 2
@@ -111,17 +131,72 @@ class CloudHostTest(TestCase):
             [[ $DOCKER_HOST == unix:///var/run/docker.sock ]]
             case $1 in
               inspect)
+                [[ ! -e removed && ! -e unavailable ]] || exit 125
+                if [[ $3 != *tabmp.cloud* && $3 == *tabmp.room* && $3 == *State.Running* ]]; then
+                    [[ $4 == "$(cat expected)" ]]
+                    awk '{print $4, $5}' labels
+                    exit 0
+                fi
                 [[ $2 == --format && $3 == *tabmp.cloud* && $3 == *tabmp.room* &&
                     $3 == *tabmp.check* && $3 == *State.Running* && $4 == "$(cat expected)" ]]
                 cat labels ;;
+              ps)
+                [[ $# == 5 && $2 == -aq && $3 == --no-trunc && $4 == --filter &&
+                    $5 == "id=$(cat expected)" && ! -e unavailable ]] || exit 125
+                if [[ ! -e removed ]]; then cat expected; fi ;;
               exec)
                 [[ $2 == -u && $3 == 1000:1000 && $4 == -w && $5 == /home/probe &&
                     $6 == "$(cat expected)" ]]
                 echo private-ticket-value >&2
                 echo exec >> calls
+                if [[ ${!#} == session.zxcheck && -e fail-copy ]]; then
+                    echo check >> copy-attempts
+                    if [[ $(<fail-copy) != four || $(wc -l < copy-attempts) -le 4 ]]; then exit 125; fi
+                fi
+                if [[ -e hold-copy && ${!#} == session.zxcheck ]]; then
+                    touch copying
+                    while [[ -e hold-copy ]]; do sleep .02; done
+                fi
+                if [[ $* == *"echo prior"* && -f fail-marker ]]; then
+                    echo marker >> retries
+                    if [[ $(<fail-marker) == once ]]; then unlink fail-marker; fi
+                    exit 125
+                fi
                 shift 6
                 cd "$HOME/probe"
                 exec "$@" ;;
+              cp)
+                prefix="$(cat expected):/home/probe/cloud/"
+                if [[ $# == 3 && $2 == "${prefix%/}" && $3 == - ]]; then
+                    echo manifest >> copies
+                    if [[ -e override-manifest ]]; then cat override-manifest
+                    else tar -C "$HOME/probe" -cf - -- cloud; fi
+                    [[ ! -e fail-manifest ]]
+                    exit
+                fi
+                [[ $# == 3 && $2 == "$prefix"* && $3 == - ]]
+                path=${2#"$prefix"}
+                [[ $path == latest || $path == finished ||
+                    $path =~ ^saves/([a-f0-9]{32}|final)/checkpoint/session[.](zxsav|zxcheck)$ ]]
+                echo "$path" >> copies
+                echo private-ticket-value >&2
+                name=${path##*/}
+                if [[ $name == session.zxcheck && -e fail-copy || $name == finished && -e fail-marker ]]; then
+                    exit 125
+                fi
+                if [[ -e "override-$name" ]]; then cat "override-$name"; exit 0; fi
+                tar -C "$HOME/probe/cloud/$(dirname "$path")" -cf - -- "$name" ;;
+              stop)
+                [[ $# == 4 && $2 == -t && $3 == 6 && $4 == "$(cat expected)" ]]
+                echo stop >> lifecycle
+                [[ ! -e fail-stop && ! -e removed ]] || exit 125
+                sed -i 's/ true$/ false/' labels
+                touch stopped ;;
+              rm)
+                [[ $# == 2 && $2 == "$(cat expected)" && ( -e stopped || $(<labels) == *" false" ) ]]
+                echo rm >> lifecycle
+                [[ ! -e fail-rm && ! -e removed ]] || exit 125
+                touch removed ;;
               *) exit 1 ;;
             esac
         ''')
@@ -159,8 +234,84 @@ class CloudHostTest(TestCase):
         (self.base / 'options').write_text('2 0\n')
         (self.cloud / 'started').write_text('1')
 
+    def test_host_join_checks_exact_first_seat_of_the_managed_room(self):
+        self.active()
+        first = self.root / ROOM / 'seat-1.zip'
+        second = self.root / ROOM / 'seat-2.zip'
+        expected = hashlib.sha256(SECRET).hexdigest()
+        self.call('verify')
+        self.call('verify', expected, success=False)
+        second.write_bytes(SECRET)
+        first.write_bytes(b'wrong room')
+        self.call('verify', expected, success=False)
+        first.write_bytes(SECRET)
+        self.call('verify', expected)
+        for invalid in (expected[:-1], expected.upper(), expected + '\n', '*'):
+            self.call('verify', invalid, success=False)
+        self.call('verify', expected, 'extra', success=False)
+        first.unlink()
+        first.symlink_to(second)
+        self.call('verify', expected, success=False)
+        first.unlink()
+        first.write_bytes(SECRET)
+        (self.root / 'current').unlink()
+        (self.root / 'current').symlink_to('logs/room-other123')
+        self.call('verify', expected, success=False)
+
+    def test_match_only_supplied_native_requests_of_this_running_container(self):
+        pending = 'd' * 32
+        unknown = 'b' * 32
+        miss = b'TABMP_NO_MATCH\n'
+        self.assertEqual(self.call('match', ident=unknown), miss)
+        self.active()
+        self.call('upload', data=self.upload, ident=pending)
+        expected = ('TABMP_MATCH ' + ID + '\n').encode()
+        self.assertEqual(self.call('match', unknown, ident=pending), miss)
+        self.assertEqual(self.call('match', pending, ID, ident=unknown), expected)
+        self.assertEqual(self.call('match', *([unknown] * 30 + [ID]), ident=pending), expected)
+        self.call('match', *([unknown] * 32), success=False)
+        for malformed in (ID.upper(), ID + '\n', '', '*', '../cloud/' + ID):
+            self.call('match', malformed, success=False)
+        # A path alone is not an ownership check, even when it matches current.
+        labels = self.root / 'labels'
+        for corrupt in (LABELS.replace(ID, pending), LABELS.replace('true', 'false'),
+                        LABELS.replace(ROOM, 'logs/room-Other123')):
+            labels.write_text(corrupt)
+            self.call('match', success=False)
+        labels.write_text(LABELS)
+        (self.root / ROOM / 'container.id').write_text('9' * 64)
+        self.call('match', success=False)
+        (self.root / ROOM / 'container.id').write_text(CONTAINER)
+        (self.root / 'current').unlink()
+        (self.root / 'current').symlink_to('logs/room-Other123')
+        self.assertEqual(self.call('match'), miss)
+        self.assertFalse((self.root / 'calls').exists())
+        self.assertFalse(list(self.cloud.glob('*.request*')))
+
+    def test_legacy_live_room_is_not_controlled_and_archives_still_download(self):
+        self.active()
+        self.complete('c' * 32, b'previous')
+        self.call('collect')
+        calls = (self.root / 'calls').read_bytes()
+        marker = self.base / 'protocol'
+        self.assertEqual(marker.read_text(), 'native\n')
+        marker.unlink()
+        for bad in (None, 'legacy\n', 'native\nother\n'):
+            if bad is not None:
+                marker.write_text(bad)
+            for action in ('status', 'save', 'pause', 'resume', 'cancel', 'finish', 'collect', 'verify', 'match'):
+                self.call(action, success=False)
+            self.assertEqual(calls, (self.root / 'calls').read_bytes())
+            self.verify(self.call('fetch'), b'previous')
+        marker.unlink()
+        marker.symlink_to(self.base / 'latest')
+        self.call('verify', success=False)
+
     def begin_save(self):
-        process = subprocess.Popen(self.command('save'), env=self.env, stdin=subprocess.DEVNULL,
+        return self.begin_transfer('save')
+
+    def begin_transfer(self, action):
+        process = subprocess.Popen(self.command(action), env=self.env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
 
         def cleanup():
@@ -250,7 +401,7 @@ class CloudHostTest(TestCase):
             self.call('start', '2', bad, success=False)
         # A stand-in room must stay alive and retain its launch lock while
         # the original SSH session and all its foreground processes exit.
-        (self.tools / 'try-room-v395.sh').write_text('''
+        (self.tools / 'try-room-v400.sh').write_text('''
             [[ $1 == 2 && $2 == 0 && $3 == --public ]] || exit 1
             echo TABMP_READY
             for i in {1..100}; do
@@ -327,6 +478,166 @@ class CloudHostTest(TestCase):
             self.call(action, success=False)
         self.assertFalse(list(self.cloud.glob('*.request')))
 
+    def test_vote_keeps_status_rejoin_and_previous_downloads_available(self):
+        self.active()
+        self.complete('a' * 32, b'prior')
+        self.call('collect')
+        (self.root / ROOM / 'code').write_bytes(b'12345678')
+        ballot = self.cloud / 'voting'
+        ballot.write_bytes(b'1')
+
+        def console():
+            result = subprocess.run(['bash', str(HERE / 'try-room.sh'), '--status'],
+                                    env=self.env, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0)
+            self.assertNotIn(SECRET, result.stdout + result.stderr)
+            return result.stdout.decode()
+
+        status = b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\nTABMP_VOTING\nTABMP_CODE 12345678\n'
+        self.assertEqual(self.call('status'), status)
+        self.assertIn('执政官投票中', console())
+        self.call('verify')
+        self.verify(self.call('fetch'), b'prior')
+        for action in ('save', 'finish', 'pause', 'resume'):
+            result = subprocess.run(self.command(action), env=self.env, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 75, result.stderr)
+            self.assertEqual(result.stdout, b'')
+            self.assertIn('先在游戏内完成投票', result.stderr.decode())
+            self.assertNotIn(SECRET, result.stderr)
+        self.assertFalse(list(self.cloud.glob('*.request*')))
+        self.assertEqual(ballot.read_bytes(), b'1')
+        self.assertEqual(self.call('status'), status)
+        # A finish requested just before the ballot must stay queued. The
+        # launcher must allow a return to vote even in this state.
+        pending = self.cloud / 'finish.request'
+        pending.write_text('1')
+        self.assertEqual(self.call('status'), status.replace(b'RUNNING', b'ENDING'))
+        self.assertIn('完成执政官投票', console())
+        self.call('verify')
+        self.assertEqual(pending.read_text(), '1')
+        ballot.unlink()
+        self.assertEqual(self.call('status'), status.replace(b'RUNNING', b'ENDING').replace(b'TABMP_VOTING\n', b''))
+        pending.unlink()
+        self.assertEqual(self.call('status'), status.replace(b'TABMP_VOTING\n', b''))
+        self.assertNotIn('投票', console())
+        save = self.begin_save()
+        self.complete(self.request(save), b'after')
+        self.result(save, b'after')
+
+    def test_vote_racing_with_save_returns_promptly_without_deleting_engine_requests(self):
+        self.active()
+        save = self.begin_save()
+        req = self.request(save)
+        ballot = self.cloud / 'voting'
+        ballot.write_bytes(b'1')
+        out, err = save.communicate(timeout=3)
+        self.assertEqual(save.returncode, 75, err)
+        self.assertEqual(out, b'')
+        self.assertEqual((self.cloud / 'save.request').read_text(), req)
+        self.assertIn(b'TABMP_VOTING', self.call('status'))
+        self.assertFalse((self.base / 'latest').exists())
+
+    def test_abandon_requires_current_empty_vote_confirmation_and_engine_ack(self):
+        self.active()
+        vacancy = '0123abcd' * 4
+        action = ('abandon', '--discard-unsaved', vacancy)
+        ballot, empty = self.cloud / 'voting', self.cloud / 'voting.empty'
+        request = self.cloud / 'abandon.request'
+        self.call(*action, success=False)
+        empty.write_text(vacancy)
+        self.call(*action, success=False)
+        ballot.write_bytes(b'1')
+        status = ('TABMP_RUNNING\nTABMP_OPTIONS 2 0\nTABMP_VOTING\nTABMP_VOTING_EMPTY ' + vacancy + '\n').encode()
+        self.assertEqual(self.call('status'), status)
+        console = subprocess.run(['bash', str(HERE / 'try-room.sh'), '--status'], env=self.env,
+                                 capture_output=True, timeout=5, check=True)
+        self.assertIn('当前无人在线', console.stdout.decode())
+        self.assertNotIn(vacancy.encode(), console.stdout)
+        self.assertFalse(request.exists())
+        for args in ((), (vacancy,), ('--discard-unsaved',), ('yes', vacancy), ('--discard-unsaved', 'x' * 32),
+                     ('--discard-unsaved', '0' * 32), ('--discard-unsaved', 'e' * 32), (*action[1:], 'extra')):
+            self.call('abandon', *args, success=False)
+            self.assertFalse(request.exists())
+        self.call('cancel', success=False)
+        self.assertFalse((self.cloud / 'cancel.request').exists())
+        self.assertIn(b'TABMP_VOTING_EMPTY', self.call('status'))
+        for path in (request, self.cloud / 'abandon.request.tmp'):
+            path.symlink_to(empty)
+            self.call(*action, success=False)
+            self.assertEqual(empty.read_text(), vacancy)
+            path.unlink()
+
+        def submit():
+            proc = subprocess.Popen(self.command(*action), env=self.env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            deadline = time.monotonic() + 3
+            while not request.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertIsNone(proc.poll())
+            self.assertEqual(request.read_text(), vacancy)
+            return proc
+
+        # A player returns. No ACK and no closure. A later vacancy uses
+        # a fresh token even if the same ballot remains on screen.
+        with submit() as pending:
+            empty.unlink()
+            self.result(pending)
+        request.unlink()
+        self.assertNotIn(b'TABMP_VOTING_EMPTY', self.call('status'))
+        self.assertFalse((self.base / 'abandoned').exists())
+        self.call(*action, success=False)
+        empty.write_text('e' * 32)
+        self.call(*action, success=False)
+        self.assertFalse(request.exists())
+        vacancy = 'e' * 32
+        action = ('abandon', '--discard-unsaved', vacancy)
+        (self.cloud / 'finish.request').write_bytes(b'1')
+        self.assertIn(b'TABMP_VOTING_EMPTY', self.call('status'))
+        with submit() as pending:
+            (self.cloud / 'abandoned').write_bytes(b'1')
+            empty.unlink()
+            self.assertEqual(pending.communicate(timeout=3), (b'TABMP_ENDING\n', b''))
+            self.assertEqual(pending.returncode, 0)
+        self.assertEqual(self.call('status'), b'TABMP_ENDING\nTABMP_OPTIONS 2 0\n')
+        self.assertFalse((self.base / 'abandoned').exists())
+        self.assertFalse((self.cloud / 'cancelled').exists())
+        self.assertFalse((self.cloud / 'finished').exists())
+        ballot.unlink()
+        (self.cloud / 'finish.request').unlink()
+        for action in ('cancel', 'save', 'finish', 'pause', 'resume'):
+            self.call(action, success=False)
+        self.assertFalse((self.cloud / 'finish.request').exists())
+        self.assertFalse((self.cloud / 'save.request').exists())
+
+    def test_invalid_empty_ballot_metadata_does_not_disable_rejoin_or_enable_abandonment(self):
+        self.active()
+        (self.cloud / 'voting').write_bytes(b'1')
+        empty = self.cloud / 'voting.empty'
+        for value in (b'0' * 32, b'A' * 32, b'a' * 32 + b'\n', SECRET, None):
+            if value is None:
+                empty.symlink_to(self.cloud / 'started')
+            else:
+                empty.write_bytes(value)
+            self.assertEqual(self.call('status'), b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\nTABMP_VOTING\n')
+            self.call('verify')
+            self.call('abandon', '--discard-unsaved', 'a' * 32, success=False)
+            self.assertFalse((self.cloud / 'abandon.request').exists())
+            empty.unlink()
+
+    def test_invalid_vote_files_cannot_trigger_requests_or_leak_data(self):
+        self.active()
+        ballot = self.cloud / 'voting'
+        for value in (b'0', b'11', SECRET, None):
+            if value is None:
+                ballot.symlink_to(self.cloud / 'started')
+            else:
+                ballot.write_bytes(value)
+            self.call('status', success=False)
+            self.call('finish', success=False)
+            self.assertFalse((self.cloud / 'finish.request').exists())
+            ballot.unlink()
+        self.assertEqual(self.call('status'), b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\n')
+
     def test_host_seat_may_be_reclaimed_before_start(self):
         self.active()
         log = self.root / ROOM / 'room.log'
@@ -355,6 +666,30 @@ class CloudHostTest(TestCase):
         self.assertIsNone(command.poll())
         self.assertEqual(request.read_bytes(), b'1')
         self.assertFalse((self.cloud / 'cancel.request.tmp').exists())
+
+    def test_first_frame_recall_is_a_cancellable_lobby_until_started(self):
+        self.active()
+        log = self.root / ROOM / 'room.log'
+        log.write_text('TAKEN  1\nRECALL  1\nRECALL  2\nTAKEN  1 extra\n')
+        self.assertEqual(self.call('status'), b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\n')
+        (self.cloud / 'started').unlink()
+        lobby = b'TABMP_LOBBY\nTABMP_OPTIONS 2 0\n'
+        self.assertEqual(self.call('status'), lobby + b'TABMP_HOST_RECALL\n')
+        for action in ('save', 'finish'):
+            self.call(action, success=False)
+            self.assertFalse((self.cloud / (action + '.request')).exists())
+        with log.open('a') as stream:
+            stream.write('VACANT  1\n')
+            stream.flush()
+            self.assertEqual(self.call('status'), lobby)
+            stream.write('RECALL  1\n')
+        with subprocess.Popen(self.command('cancel'), env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as command:
+            self.wait_cancel(command)
+            (self.cloud / 'cancelled').write_bytes(b'1')
+            self.assertEqual(command.communicate(timeout=3), (b'TABMP_ENDING\n', b''))
+            self.assertEqual(command.returncode, 0)
+        self.assertEqual(self.call('status'), b'TABMP_ENDING\nTABMP_OPTIONS 2 0\n')
 
     def test_lobby_cancel_waits_for_engine_then_reports_persistent_outcome(self):
         self.active()
@@ -465,6 +800,66 @@ class CloudHostTest(TestCase):
         (self.base / 'finished').write_text('e' * 32)
         self.call('status', success=False)
 
+    def test_empty_room_keeps_manual_intent_save_finish_and_rejoin(self):
+        self.active()
+        marker = self.cloud / 'waiting.empty'
+        pause = self.cloud / 'pause.request'
+        marker.write_text('1')
+        for manual in (False, True):
+            if manual:
+                pause.write_text('1')
+            base = b'TABMP_PAUSED' if manual else b'TABMP_RUNNING'
+            self.assertEqual(self.call('status'), base + b'\nTABMP_OPTIONS 2 0\nTABMP_EMPTY\n')
+            for action in ('pause', 'resume'):
+                result = subprocess.run(self.command(action), env=self.env, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 76, result.stderr)
+                self.assertIn('全员离线', result.stderr.decode())
+                self.assertEqual(pause.exists(), manual)
+        self.call('verify')
+        process = self.begin_save()
+        self.complete(self.request(process))
+        self.result(process, b'progress')
+        self.verify(self.call('fetch'), b'progress')
+        self.assertEqual(pause.read_text(), '1')
+        self.assertEqual(self.call('finish'), b'TABMP_ENDING\n')
+        self.assertEqual(self.call('status'), b'TABMP_ENDING\nTABMP_OPTIONS 2 0\n')
+        (self.cloud / 'finish.failed').write_text('1')
+        (self.cloud / 'finish.request').unlink()
+        self.assertEqual(self.call('status'),
+                         b'TABMP_PAUSED\nTABMP_OPTIONS 2 0\nTABMP_EMPTY\nTABMP_FINISH_FAILED\n')
+        (self.cloud / 'finish.failed').unlink()
+        (self.cloud / 'voting').write_text('1')
+        self.assertEqual(self.call('status'), b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\nTABMP_VOTING\n')
+        self.call('finish', success=False)
+        (self.cloud / 'voting').unlink()
+        marker.unlink()
+        (self.cloud / 'paused').write_text('1')
+        self.assertEqual(self.call('status'), b'TABMP_PAUSED\nTABMP_OPTIONS 2 0\n')
+
+    def test_disconnect_before_ack_does_not_leave_a_new_pause_or_drop_an_old_one(self):
+        self.active()
+        marker = self.cloud / 'waiting.empty'
+        pause = self.cloud / 'pause.request'
+        for action in ('pause', 'resume'):
+            if action == 'resume':
+                pause.write_text('1')
+                (self.cloud / 'paused').write_text('1')
+            with subprocess.Popen(self.command(action), env=self.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as proc:
+                deadline = time.monotonic() + 3
+                while pause.exists() != (action == 'pause') and time.monotonic() < deadline:
+                    time.sleep(.01)
+                marker.write_text('1')
+                out, err = proc.communicate(timeout=3)
+                self.assertEqual(proc.returncode, 76, err)
+                self.assertEqual(out, b'')
+                self.assertEqual(pause.exists(), action == 'resume')
+                marker.unlink()
+        marker.symlink_to(pause)
+        self.call('status', success=False)
+        self.call('resume', success=False)
+        self.assertEqual(pause.read_text(), '1')
+
     def test_lobby_save_rejected_without_leaving_a_request(self):
         self.active()
         marker = self.cloud / 'started'
@@ -499,11 +894,907 @@ class CloudHostTest(TestCase):
         self.assertEqual(self.call('collect'), b'finished\n')
         self.verify(self.call('fetch'), b'last')
 
+    def test_status_rechecks_markers_published_before_launch_lock_release(self):
+        self.active()
+        revision = 'a' * 32
+        self.complete(revision, b'last')
+        self.call('collect')
+        (self.root / 'current').unlink()
+        (self.base / 'closing').touch()
+        calls = (self.root / 'calls').read_bytes()
+        # Publish at the exact point between the initial marker lookup
+        # and acquisition of the real launch lock. No timing assumptions.
+        self.env['REAL_FLOCK'] = shutil.which('flock')
+        shim = self.tools / 'flock'
+        shim.write_text('''#!/usr/bin/env bash
+            set -eu
+            if [[ $* == "-n 7" ]]; then mv -T "$MARKER.pending" "$MARKER"; fi
+            exec "$REAL_FLOCK" "$@"
+        ''')
+        shim.chmod(0o700)
+        for name, value, expected in [('finished', revision, b'TABMP_FINAL\n'),
+                                      ('finished', 'b' * 32, None),
+                                      ('result', 'WON', b'TABMP_WON\n'),
+                                      ('abandoned', '1', b'TABMP_ABANDONED\n')]:
+            with self.subTest(name=name, value=value):
+                marker = self.base / name
+                self.env['MARKER'] = str(marker)
+                (self.base / (name + '.pending')).write_text(value)
+                try:
+                    self.assertEqual(self.call('status', success=expected is not None), expected or b'')
+                finally:
+                    marker.unlink(missing_ok=True)
+        self.assertEqual((self.root / 'calls').read_bytes(), calls)
+
     def test_gui_receives_only_exact_room_status_markers(self):
         self.call('upload', data=self.upload)
-        for marker in ('TABMP_FINAL', 'TABMP_CANCELLED'):
+        for marker in ('TABMP_FINAL', 'TABMP_CANCELLED', 'TABMP_WON', 'TABMP_LOST', 'TABMP_ABANDONED'):
             (self.root / 'finish-launch').write_text(f'{marker} private-ticket-value\n{marker}\n')
             self.assertEqual(self.call('start', '1', '9000'), f'TABMP_READY\n{marker}\n'.encode())
+
+    def test_preparation_events_follow_real_steps_and_only_stream_before_ready(self):
+        import select
+        script = (HERE / 'try-room.sh').read_text()
+        positions = [script.index(fragment) for fragment in (
+            'echo TABMP_PREP_RUNTIME', 'docker run "${remove_on_exit[@]}" --init',
+            'echo TABMP_PREP_WORLD', 'bash bin/cloud-prepare.sh',
+            'echo TABMP_PREP_ENGINE', 'python3 -B bin/room.py',
+            'echo TABMP_PREP_SEATS', 'python3 -B "$d/room_bridge.py"',
+            'ln -sT "$d" current', 'echo TABMP_READY')]
+        self.assertEqual(positions, sorted(positions))
+        self.call('upload', data=self.upload)
+        options = script[script.index('route_args=()'):script.index('expected=${TABMP_ROOM_SHA256:-}')]
+        for cloud_id, expected in [('', b'--rm'), (ID, b'')]:
+            flags = subprocess.check_output(
+                ['bash', '-eu', '-c', options + 'printf %s "${remove_on_exit[@]}"'],
+                env=dict(self.env, cloud_id=cloud_id), cwd=self.root)
+            self.assertEqual(flags, expected)
+        (self.tools / 'try-room-v400.sh').write_text('''
+            echo "TABMP_PREP_WORLD $(cat cloud/$TABMP_CLOUD_ID/password)"
+            echo 'TABMP_PREP_RUNTIME /private/path'
+            echo 'TABMP_PREP_SHELL'
+            echo 'progress: TABMP_PREP_ENGINE'
+            echo 'TABMP_PREP_SEATS '
+            echo TABMP_PREP_RUNTIME
+            for i in {1..100}; do
+                [[ -e advance ]] && break
+                sleep .05
+            done
+            [[ -e advance ]] || exit 1
+            echo TABMP_PREP_WORLD
+            echo TABMP_PREP_ENGINE
+            echo TABMP_PREP_SEATS
+            echo TABMP_CODE 12345678
+            echo TABMP_READY
+            echo TABMP_PREP_WORLD
+            echo TABMP_CANCELLED
+        ''')
+        with subprocess.Popen(self.command('start', '2', '0', '3', '3', '1', '0', '1'),
+                              env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as process:
+            process.stdin.write(SECRET)
+            process.stdin.close()
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 3)[0])
+                self.assertEqual(process.stdout.readline(), b'TABMP_PREP_RUNTIME\n')
+            finally:
+                (self.root / 'advance').touch()
+            self.assertEqual(process.wait(timeout=5), 0)
+            self.assertEqual(process.stdout.read(), b'TABMP_PREP_WORLD\nTABMP_PREP_ENGINE\nTABMP_PREP_SEATS\n'
+                                                    b'TABMP_CODE 12345678\nTABMP_READY\nTABMP_CANCELLED\n')
+            self.assertEqual(process.stderr.read(), b'')
+
+    def room_cleanup(self):
+        self.active()
+        script = (HERE / 'try-room.sh').read_text()
+        cleanup = script[script.index('cleanup() {'):script.index("trap 'exit 130' HUP INT TERM")]
+        result = script[script.index('rc=0; wait "$pid"'):script.index('if [[ $rc == 0 && -n $cloud_id ]]')]
+        shutil.copyfile(HERE / 'cloud-host.sh', self.tools / 'cloud-host-v400.sh')
+        start = '''
+            set -euo pipefail
+            d=$1; cloud_id=$2; c=$3; base=cloud/$2
+            room=room-test; gateway=; bridge=; n=1; invite=0; cpu_limit=4; workers=4; outcome=
+            probe() { (cd "$HOME/probe"; "$@"); }
+            timeout() { shift; "$@"; }
+            docker() {
+                case $1 in
+                    inspect)
+                        echo inspect >> inspections
+                        if [[ -e wrong-label ]]; then echo wrong; return 0; fi
+                        if [[ -e fail-inspect ]]; then
+                            if [[ $(<fail-inspect) == once ]]; then unlink fail-inspect; fi
+                            return 125
+                        fi
+                        DOCKER_HOST=unix:///var/run/docker.sock command docker "$@";;
+                    stop|rm) DOCKER_HOST=unix:///var/run/docker.sock command docker "$@";;
+                    *) exit 9;;
+                esac
+            }
+            sleep() { true; }
+            (exit "$4") &
+            pid=$!
+        '''
+        def run(line, code=0, interrupted=False):
+            # Some tests run several independent supervisor exits against the
+            # same synthetic host. Give each one a new running fixture.
+            if (self.root / 'stopped').exists():
+                for path in ('lifecycle', 'stopped', 'removed'):
+                    (self.root / path).unlink(missing_ok=True)
+                (self.root / 'labels').write_text(LABELS)
+            (self.root / ROOM / 'room.log').write_text('COMPLETE\n' + line + '\n')
+            finish = 'rc=0; exit 130' if interrupted else result + '\nexit "$rc"'
+            return subprocess.run(['bash', '-c', start + cleanup + finish,
+                                   'try-room', ROOM, ID, CONTAINER, str(code)],
+                                  env=self.env, cwd=self.root, capture_output=True, timeout=8)
+
+        return run
+
+    def test_docker_retries_keep_the_final_revision_and_never_stop_an_unknown_room(self):
+        run = self.room_cleanup()
+        self.complete('final', b'last')
+        (self.cloud / 'finished').write_text('final')
+        bad = self.root / 'wrong-label'
+        bad.touch()
+        self.assertNotEqual(run('normal').returncode, 0)
+        self.assertEqual((self.root / 'inspections').read_text().splitlines(), ['inspect'])
+        self.assertFalse((self.root / 'stopped').exists())
+        self.assertFalse((self.base / 'latest').exists())
+        bad.unlink()
+        (self.root / 'fail-inspect').write_text('always')
+        self.assertNotEqual(run('normal').returncode, 0)
+        self.assertFalse((self.root / 'stopped').exists())
+        self.assertFalse((self.base / 'latest').exists())
+        (self.root / 'fail-inspect').write_text('once')
+        (self.root / 'fail-marker').write_text('once')
+        done = run('normal')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(b'TABMP_FINAL', done.stdout)
+        self.assertEqual(len((self.root / 'inspections').read_text().splitlines()), 6)
+        self.assertEqual((self.root / 'retries').read_text().splitlines(), ['marker'])
+        self.assertTrue((self.root / 'stopped').exists())
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop', 'rm'])
+        self.assertEqual(self.call('status'), b'TABMP_FINAL\n')
+        self.verify(self.call('fetch'), b'last')
+
+    def test_four_transient_copy_errors_still_publish_before_cleanup(self):
+        run = self.room_cleanup()
+        self.complete('final', b'last')
+        (self.cloud / 'finished').write_text('final')
+        (self.root / 'fail-copy').write_text('four')
+        done = run('normal')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.root / 'copy-attempts').read_text().splitlines(), ['check'] * 5)
+        self.assertIn(b'TABMP_FINAL\n', done.stdout)
+        self.assertNotIn(b'TABMP_ARCHIVE_PENDING', done.stdout)
+        self.assertFalse((self.base / 'recovery').exists())
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop', 'rm'])
+        self.assertEqual(self.call('status'), b'TABMP_FINAL\n')
+        self.verify(self.call('fetch'), b'last')
+
+    def test_expired_lobby_without_checkpoint_does_not_retain_container(self):
+        run = self.room_cleanup()
+        (self.cloud / 'started').unlink()
+        expired = run('expired', code=1)
+        self.assertNotEqual(expired.returncode, 0)
+        self.assertNotIn(b'TABMP_ARCHIVE_PENDING', expired.stdout)
+        self.assertFalse((self.base / 'recovery').exists())
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop', 'rm'])
+        self.assertEqual(self.call('status'), b'TABMP_CLOSED\n')
+
+    def test_only_confirmed_container_identity_and_state_allow_supervisor_stop(self):
+        run = self.room_cleanup()
+        for old, new in [(CONTAINER, '0' * 64), ('managed', 'other'), (ID, 'c' * 32),
+                         (ROOM, 'logs/room-Other123'), ('true', 'unknown')]:
+            with self.subTest(label=old):
+                (self.root / 'labels').write_text(LABELS.replace(old, new))
+                self.assertNotEqual(run('normal').returncode, 0)
+                self.assertFalse((self.root / 'lifecycle').exists())
+                self.assertFalse((self.base / 'stop').exists())
+
+    def test_interrupted_supervisor_cannot_retire_a_potentially_live_engine(self):
+        run = self.room_cleanup()
+        self.complete('a' * 32, b'previous')
+        self.assertNotEqual(run('in progress', interrupted=True).returncode, 0)
+        self.call('recover', success=False)
+        self.assertFalse((self.root / 'lifecycle').exists())
+        self.assertFalse((self.base / 'stop').exists())
+        self.assertFalse((self.base / 'latest').exists())
+        (self.root / 'labels').write_text(LABELS.replace(' true', ' false'))
+        self.fetch_archive(b'previous', unconfirmed=True)
+        self.assertEqual(self.call('status'), b'TABMP_CLOSED\n')
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['rm'])
+
+    def test_release_retry_checks_archive_and_leaves_a_new_room_alone(self):
+        run = self.room_cleanup()
+        self.complete('final', b'last')
+        (self.cloud / 'finished').write_text('final')
+        (self.root / 'fail-stop').touch()
+        self.assertNotEqual(run('normal').returncode, 0)
+        self.assertEqual(self.call('status'), b'TABMP_FINAL\n')
+        self.assertTrue((self.base / 'retire').exists())
+        self.assertFalse((self.base / 'recovery').exists())
+        calls = (self.root / 'calls').read_bytes()
+        (self.root / 'fail-stop').unlink()
+        current = self.root / 'current'
+        current.symlink_to(ROOM)
+        self.call('recover', success=False)
+        current.unlink()
+        current.symlink_to('logs/room-Other123')
+        (self.root / 'labels').write_text(LABELS.replace(ID, 'c' * 32))
+        self.call('recover', success=False)
+        (self.root / 'labels').write_text(LABELS)
+        backup = self.base / 'saves/final/session.zxsav'
+        backup.write_bytes(b'changed')
+        self.call('recover', success=False)
+        self.call('fetch', success=False)
+        backup.write_bytes(b'last')
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop'])
+        self.fetch_archive(b'last')
+        self.fetch_archive(b'last')
+        self.assertEqual(os.readlink(current), 'logs/room-Other123')
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop', 'stop', 'rm'])
+        self.assertFalse((self.base / 'retire').exists())
+        self.assertEqual((self.root / 'calls').read_bytes(), calls)
+        self.assertFalse((self.root / 'copies').exists())
+
+    def test_expired_lobby_retries_removal_without_offering_a_save(self):
+        run = self.room_cleanup()
+        (self.cloud / 'started').unlink()
+        (self.root / 'fail-rm').touch()
+        self.assertNotEqual(run('expired', code=1).returncode, 0)
+        self.assertEqual((self.base / 'retire').read_text().strip(), 'empty')
+        (self.root / 'fail-rm').unlink()
+        self.call('fetch', success=False)
+        self.assertFalse((self.base / 'retire').exists())
+        self.assertFalse((self.base / 'latest').exists())
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop', 'rm', 'rm'])
+
+    def test_missing_container_requires_positive_absence_not_a_docker_outage(self):
+        run = self.room_cleanup()
+        self.complete('final', b'last')
+        (self.cloud / 'finished').write_text('final')
+        (self.root / 'fail-rm').touch()
+        self.assertNotEqual(run('normal').returncode, 0)
+        (self.root / 'unavailable').touch()
+        self.fetch_archive(b'last')
+        self.assertTrue((self.base / 'retire').exists())
+        (self.root / 'unavailable').unlink()
+        (self.root / 'removed').touch()
+        self.fetch_archive(b'last')
+        self.assertFalse((self.base / 'retire').exists())
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop', 'rm'])
+        self.assertFalse((self.root / 'copies').exists())
+
+    def test_retained_stop_and_removal_failures_resume_at_the_right_step(self):
+        run = self.room_cleanup()
+        self.complete('c' * 32, b'last')
+        (self.root / 'fail-copy').touch()
+        (self.root / 'fail-stop').touch()
+        self.assertNotEqual(run('failed', code=1).returncode, 0)
+        self.assertEqual((self.base / 'stop').read_text().strip(), CONTAINER)
+        (self.root / 'fail-copy').unlink()
+        self.call('recover', success=False)
+        self.assertFalse((self.root / 'copies').exists())
+        (self.root / 'fail-stop').unlink()
+        (self.root / 'fail-rm').touch()
+        self.fetch_archive(b'last', unconfirmed=True)
+        self.assertFalse((self.base / 'stop').exists())
+        self.assertTrue((self.base / 'retire').exists())
+        self.assertFalse((self.base / 'recovery').exists())
+        self.assertEqual(self.call('status'), b'TABMP_CLOSED\n')
+        copies = (self.root / 'copies').read_bytes()
+        (self.root / 'fail-rm').unlink()
+        self.fetch_archive(b'last', unconfirmed=True)
+        self.assertFalse((self.base / 'retire').exists())
+        self.assertEqual((self.root / 'copies').read_bytes(), copies)
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(),
+                         ['stop', 'stop', 'stop', 'rm', 'rm'])
+
+    def test_natural_result_survives_failed_collection_of_the_previous_save(self):
+        run = self.room_cleanup()
+        self.complete('a' * 32, b'previous')
+        (self.root / 'fail-copy').touch()
+        self.assertNotEqual(run('RESULT WON').returncode, 0)
+        self.assert_retained()
+        (self.root / 'fail-copy').unlink()
+        self.fetch_archive(b'previous')
+        self.assertEqual(self.call('status'), b'TABMP_WON\n')
+        self.assertFalse((self.base / 'finished').exists())
+
+    def empty_outcome(self, outcome):
+        run = self.room_cleanup()
+        if outcome == 'ABANDONED':
+            (self.cloud / 'abandoned').write_text('1')
+        (self.cloud / 'runner.alive').touch()
+        (self.cloud / 'input').mkdir()
+        (self.cloud / 'input/settings.txt').write_bytes(GAME)
+        (self.cloud / 'prepared').mkdir()
+        (self.cloud / 'prepared/session.zxsav').write_bytes(b'opening copy')
+        (self.cloud / 'prepare-logs-abc123_x/engine').mkdir(parents=True)
+        (self.cloud / 'prepare-logs-abc123_x/engine/test.log').write_bytes(SECRET)
+        (self.cloud / 'prepare-logs-abc123_x/engine/ZXLog_record_woven_probe1.txt').write_bytes(SECRET)
+        outage = self.root / 'fail-inspect'
+        outage.touch()
+        failed = run(outcome if outcome == 'ABANDONED' else 'RESULT ' + outcome)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual((self.base / 'recovery').read_text().strip(), outcome)
+        outage.unlink()
+        self.call('recover', success=False)
+        self.assertFalse((self.root / 'copies').exists())
+        self.assertFalse((self.root / 'lifecycle').exists())
+        (self.root / 'labels').write_text(LABELS.replace(' true', ' false'))
+
+    def test_recover_verified_empty_victory_after_inspect_outage(self):
+        self.empty_outcome('WON')
+        self.call('fetch', success=False)  # no checkpoint to download
+        self.assertEqual(self.call('status'), b'TABMP_WON\n')
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['rm'])
+        self.assertFalse((self.base / 'recovery').exists())
+        self.assertFalse((self.base / 'latest').exists())
+
+    def test_failed_first_save_can_finish_without_publishing_an_archive(self):
+        run = self.room_cleanup()
+        (self.cloud / 'saves').mkdir()
+        (self.cloud / 'save.failed').write_bytes(b'a' * 32)
+        done = run('RESULT LOST')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.call('status'), b'TABMP_LOST\n')
+        self.assertFalse((self.base / 'latest').exists())
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop', 'rm'])
+
+    def test_empty_failure_cannot_retire_unidentified_or_nonempty_saves(self):
+        run = self.room_cleanup()
+        saves = self.cloud / 'saves'
+        saves.mkdir()
+        notice = self.cloud / 'save.failed'
+        (self.cloud / 'finish.failed').write_bytes(b'1')
+        notice.write_bytes(b'not-a-revision')
+        self.assertNotEqual(run('RESULT WON').returncode, 0)
+        self.assert_retained()
+        notice.write_bytes(b'a' * 32)
+        request = self.cloud / 'save.request'
+        request.write_bytes(b'b' * 32)
+        self.assertNotEqual(run('RESULT WON').returncode, 0)
+        self.assert_retained()
+        request.unlink()
+        orphan = saves / '.pending-orphan'
+        orphan.write_bytes(b'partial')
+        self.assertNotEqual(run('RESULT WON').returncode, 0)
+        self.assert_retained()
+        self.assertEqual(orphan.read_bytes(), b'partial')
+        self.assertFalse((self.base / 'result').exists())
+
+    def test_recover_verified_abandonment_after_failed_first_finish(self):
+        self.empty_outcome('ABANDONED')
+        saves = self.cloud / 'saves'
+        saves.mkdir()
+        failed = self.cloud / 'finish.failed'
+        failed.write_bytes(b'0')
+        self.call('recover', success=False)
+        failed.write_bytes(b'1')
+        notice = self.cloud / 'save.failed'
+        notice.write_bytes(b'z' * 32)
+        self.call('recover', success=False)
+        notice.write_bytes(b'f' * 32)
+        orphan = saves / '.pending-orphan'
+        orphan.mkdir()
+        self.call('recover', success=False)
+        self.assertFalse((self.root / 'lifecycle').exists())
+        orphan.rmdir()
+        self.assertEqual(self.call('recover'), b'')
+        self.assertEqual(self.call('status'), b'TABMP_ABANDONED\n')
+        self.assertFalse((self.base / 'latest').exists())
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['rm'])
+
+    def test_missing_pointer_never_retires_an_orphaned_checkpoint(self):
+        run = self.room_cleanup()
+        self.complete('c' * 32, b'checkpoint')
+        (self.cloud / 'latest').unlink()
+        self.assertNotEqual(run('RESULT WON').returncode, 0)
+        self.assert_retained()
+        result = subprocess.run(self.command('fetch'), env=self.env, capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b'')
+        self.assertIn('末帧归档暂未确认', result.stderr.decode())
+        self.assert_retained()
+        self.assertTrue((self.base / 'recovery').exists())
+        (self.cloud / 'latest').write_text('c' * 32)
+        self.fetch_archive(b'checkpoint')
+        self.assertEqual(self.call('status'), b'TABMP_WON\n')
+
+    def test_recover_verified_empty_abandonment_retries_only_removal(self):
+        self.empty_outcome('ABANDONED')
+        (self.root / 'fail-rm').touch()
+        self.assertEqual(self.call('recover'), b'')
+        self.assertEqual(self.call('status'), b'TABMP_ABANDONED\n')
+        self.assertEqual((self.base / 'retire').read_text().strip(), 'empty')
+        copies = (self.root / 'copies').read_bytes()
+        # Recover a disconnect after the receipt, before retiring the claim.
+        (self.base / 'recovered').rename(self.base / 'recovery')
+        (self.root / 'fail-rm').unlink()
+        self.call('recover')
+        self.assertEqual((self.root / 'copies').read_bytes(), copies)
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['rm', 'rm'])
+        self.assertFalse((self.base / 'retire').exists())
+        self.assertFalse((self.base / 'recovery').exists())
+
+    def test_no_empty_recovery_without_a_complete_consistent_manifest(self):
+        self.empty_outcome('LOST')
+
+        def retained():
+            self.call('recover', success=False)
+            self.assertFalse((self.root / 'lifecycle').exists())
+            self.assertTrue((self.base / 'recovery').exists())
+            self.assertFalse((self.base / 'result').exists())
+            self.assertFalse((self.base / 'retire').exists())
+
+        (self.root / 'fail-manifest').touch()
+        retained()  # even a complete stream needs a successful Docker exit
+        (self.root / 'fail-manifest').unlink()
+        manifest = self.root / 'override-manifest'
+        with tarfile.open(manifest, 'w', format=tarfile.USTAR_FORMAT) as archive:
+            archive.add(self.cloud, arcname='cloud')
+            end = archive.offset
+        raw = manifest.read_bytes()
+        for data in (b'', raw[:end], raw[:end + 512], raw[:end] + b'?' * 512 + bytes(1024),
+                     raw + b'hidden', raw[:end] + raw):
+            manifest.write_bytes(data)
+            retained()
+        manifest.unlink()
+        for name in ('saves', 'latest', 'finished', 'abandoned', 'unknown'):
+            path = self.cloud / name
+            if name == 'saves':
+                path.mkdir()
+                retained()
+                path.rmdir()
+            else:
+                path.write_text('1')
+                retained()
+                path.unlink()
+        (self.cloud / 'started').unlink()
+        retained()
+        (self.cloud / 'started').symlink_to('runner.alive')
+        retained()
+        (self.cloud / 'started').unlink()
+        (self.cloud / 'started').write_text('1')
+        (self.base / 'latest').write_text('a' * 32)
+        retained()
+        (self.base / 'latest').unlink()
+        (self.base / 'saves/unknown').touch()
+        retained()
+        (self.base / 'saves/unknown').unlink()
+        with tarfile.open(manifest, 'w', format=tarfile.PAX_FORMAT) as archive:
+            archive.add(self.cloud, arcname='cloud')
+        self.assertEqual(self.call('recover'), b'')
+        self.assertEqual(self.call('status'), b'TABMP_LOST\n')
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['rm'])
+
+    def pending_archive(self, req='final', code=0, previous=False, finished=True, unobserved=False):
+        run = self.room_cleanup()
+        if previous:
+            self.complete('a' * 32, b'previous')
+            self.call('collect')
+        self.complete(req, b'last')
+        if finished:
+            (self.cloud / 'finished').write_text(req)
+        (self.root / 'fail-copy').touch()
+        if unobserved:
+            (self.root / 'fail-inspect').write_text('always')
+        failed = run('normal', code)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn(b'TABMP_ARCHIVE_PENDING\n', failed.stdout)
+        self.assertNotIn(b'TABMP_FINAL', failed.stdout)
+        self.assertEqual((self.base / 'recovery').read_text().strip(), 'prior' if code else 'final')
+        self.assertFalse((self.base / 'finished').exists())
+        if unobserved:
+            (self.root / 'fail-inspect').unlink()
+            self.assertFalse((self.root / 'lifecycle').exists())
+        else:
+            self.assert_retained()
+        self.assertFalse((self.base / 'saves' / req).exists())
+        self.assertEqual(self.call('status'), b'TABMP_CLOSED\n')
+
+    def assert_retained(self):
+        # A stopped managed container still supports docker cp. It must
+        # neither occupy a running-room slot nor be removed before recovery.
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop'])
+        self.assertTrue((self.root / 'stopped').exists())
+        self.assertFalse((self.root / 'removed').exists())
+
+    def fetch_archive(self, expected, unconfirmed=False):
+        result = subprocess.run(self.command('fetch'), env=self.env, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b'TABMP_ARCHIVE_UNCONFIRMED\n' if unconfirmed else b'')
+        self.assertTrue(result.stdout.startswith(b'PK\x03\x04'))
+        self.verify(result.stdout, expected)
+
+    def archive_rate(self, kbps):
+        edge = self.tools / 'room-edge-v4'
+        edge.mkdir(mode=0o700)
+        path = edge / 'archive-kbps'
+        path.write_text(f'{kbps}\n')
+        path.chmod(0o600)
+        return path
+
+    def test_live_save_and_fetch_pace_the_zip_after_releasing_both_locks(self):
+        import fcntl
+        import select
+
+        self.active()
+        self.archive_rate(192)
+        data = os.urandom(18913)
+        for action in ('save', 'fetch'):
+            with self.subTest(action=action):
+                transfer = self.begin_transfer(action)
+                if action == 'save':
+                    self.complete(self.request(transfer), data)
+                self.assertTrue(select.select([transfer.stdout], [], [], 6)[0])
+                prefix = os.read(transfer.stdout.fileno(), 4096)
+                self.assertTrue(prefix.startswith(b'PK'))
+                first = time.monotonic()
+                for path in (self.base, self.base / 'saves'):
+                    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(fd)
+                rest, err = transfer.communicate(timeout=8)
+                elapsed = time.monotonic() - first
+                self.assertEqual((transfer.returncode, err), (0, b''))
+                self.verify(prefix + rest, data)
+                # 192 decimal kbps is 24,000 bytes/s. Allow scheduling slack
+                # before reading the prefix, but reject a single delayed burst.
+                self.assertGreater(elapsed, len(rest) / 24000 - .20)
+
+    def test_room_close_releases_live_and_later_downloads(self):
+        import select
+
+        self.active()
+        data = os.urandom(16384)
+        self.complete('b' * 32, data)
+        self.call('collect')
+        self.archive_rate(1)  # Would take over two minutes at the live rate.
+        transfer = self.begin_transfer('fetch')
+        self.assertTrue(select.select([transfer.stdout], [], [], 6)[0])
+        prefix = os.read(transfer.stdout.fileno(), 16)
+        self.assertTrue(prefix)
+        (self.root / 'current').unlink()
+        rest, err = transfer.communicate(timeout=6)
+        self.assertEqual((transfer.returncode, err), (0, b''))
+        self.verify(prefix + rest, data)
+        self.fetch_archive(data)
+
+    def test_live_rate_reserves_time_for_the_ssh_command_deadline(self):
+        self.active()
+        data = bytes(2 * 1024 * 1024)
+        self.complete('a' * 32, data)
+        self.call('collect')
+        self.archive_rate(1)
+        # The two inputs need a higher rate to fit the transfer window.
+        # Compression makes the actual ZIP small enough for this fast test.
+        self.fetch_archive(data)
+
+    def test_archive_rate_rejects_nonprivate_linked_and_malformed_settings(self):
+        self.active()
+        data = os.urandom(4096)
+        self.complete('d' * 32, data)
+        self.call('collect')
+        path = self.archive_rate(1)
+        path.chmod(0o644)
+        self.fetch_archive(data)
+        path.chmod(0o600)
+        path.parent.chmod(0o755)
+        self.fetch_archive(data)
+        path.parent.chmod(0o700)
+        other = path.with_name('other')
+        os.link(path, other)
+        self.fetch_archive(data)
+        path.unlink()
+        path.symlink_to(other)
+        self.fetch_archive(data)
+        path.unlink()
+        other.rename(path)
+        for bad in ('0', '-1', '01', '1\n1\n', '1\x00', '1e2', '1; exit 1'):
+            path.write_text(bad)
+            self.fetch_archive(data)
+
+    def test_paced_download_preserves_packer_failure(self):
+        self.active()
+        self.complete('a' * 32)
+        self.call('collect')
+        self.archive_rate(1000)
+        pair = self.base / 'saves' / ('a' * 32)
+        os.link(pair / 'session.zxcheck', pair / 'extra-link')
+        self.call('fetch', success=False)
+
+    def test_fetch_during_final_copy_marks_the_previous_archive_as_a_backup(self):
+        run = self.room_cleanup()
+        self.complete('a' * 32, b'previous')
+        self.call('collect')
+        self.complete('b' * 32, b'last')
+        (self.cloud / 'finished').write_text('b' * 32)
+        # Hold the second Docker read while the real supervisor owns the
+        # save lock. A second host window can still request the prior pair.
+        gate = self.root / 'hold-copy'
+        gate.touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            cleanup = pool.submit(run, 'normal')
+            try:
+                deadline = time.monotonic() + 3
+                while not (self.root / 'copying').exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue((self.root / 'copying').exists())
+                self.assertTrue((self.base / 'closing').exists())
+                self.assertFalse((self.base / 'recovery').exists())
+                self.assertFalse((self.base / 'finished').exists())
+                self.fetch_archive(b'previous', unconfirmed=True)
+            finally:
+                gate.unlink()
+            self.assertEqual(cleanup.result().returncode, 0)
+        self.assertEqual(self.call('status'), b'TABMP_FINAL\n')
+        self.fetch_archive(b'last')
+
+    def test_fetch_retries_retained_final_before_downloading_previous_save(self):
+        # The final tick may complete a manual save with a non-literal revision.
+        req = 'b' * 32
+        self.pending_archive(req, previous=True)
+        (self.root / 'labels').write_text(LABELS.replace(' true', ' false'))
+        calls = (self.root / 'calls').read_bytes()
+        self.fetch_archive(b'previous', unconfirmed=True)
+        self.assertEqual((self.base / 'latest').read_text().strip(), 'a' * 32)
+        self.assert_retained()
+        self.assertFalse((self.base / 'finished').exists())
+        (self.root / 'fail-copy').unlink()
+        current = self.root / 'current'
+        current.symlink_to('logs/room-Other123')
+        self.fetch_archive(b'last')
+        self.assertEqual(os.readlink(current), 'logs/room-Other123')
+        self.assertEqual((self.base / 'latest').read_text().strip(), req)
+        self.assertEqual((self.base / 'finished').read_text().strip(), req)
+        self.assertEqual((self.base / 'saves' / ('a' * 32) / 'session.zxsav').read_bytes(), b'previous')
+        self.assertFalse((self.base / 'recovery').exists())
+        self.assertEqual(self.call('status'), b'TABMP_FINAL\n')
+        copies = (self.root / 'copies').read_bytes()
+        self.fetch_archive(b'last')
+        self.assertEqual((self.root / 'copies').read_bytes(), copies)
+        self.assertEqual((self.root / 'calls').read_bytes(), calls)
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop', 'rm'])
+
+    def test_recovery_requires_an_exact_final_marker_before_stopping_running_container(self):
+        self.pending_archive(unobserved=True)
+        self.call('fetch', success=False)
+        (self.root / 'fail-copy').unlink()
+        latest = self.cloud / 'latest'
+        for invalid in (b'fi\0nal', b'final\n\n'):
+            latest.write_bytes(invalid)
+            self.call('recover', success=False)
+        latest.write_bytes(b'final\n')
+        marker = self.cloud / 'finished'
+        for invalid in (b'c' * 32, b'final\n', b'fi\0nal'):
+            with self.subTest(invalid=invalid):
+                marker.write_bytes(invalid)
+                self.call('recover', success=False)
+                self.assertFalse((self.base / 'latest').exists())
+                self.assertFalse((self.base / 'finished').exists())
+                self.assertFalse((self.root / 'lifecycle').exists())
+        marker.write_bytes(b'final')
+        self.assertEqual(self.call('recover'), b'finished\n')
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop', 'rm'])
+        self.assertEqual(self.call('status'), b'TABMP_FINAL\n')
+        self.fetch_archive(b'last')
+
+    def test_failed_runner_recovers_manual_checkpoint_only_after_stop(self):
+        self.pending_archive('c' * 32, code=1, previous=True, finished=False, unobserved=True)
+        (self.root / 'fail-copy').unlink()
+        self.fetch_archive(b'previous', unconfirmed=True)
+        self.assertFalse((self.root / 'copies').exists())
+        self.assertFalse((self.root / 'lifecycle').exists())
+        (self.root / 'labels').write_text(LABELS.replace(' true', ' false'))
+        # The last manual checkpoint can predate the failed game's end.
+        # Recovering its files must not clear the Windows backup warning.
+        self.fetch_archive(b'last', unconfirmed=True)
+        self.assertEqual((self.base / 'latest').read_text().strip(), 'c' * 32)
+        self.assertFalse((self.base / 'finished').exists())
+        self.assertFalse((self.base / 'recovery').exists())
+        self.assertEqual((self.base / 'recovered').read_text().strip(), 'prior')
+        self.fetch_archive(b'last', unconfirmed=True)
+        self.assertEqual(self.call('status'), b'TABMP_CLOSED\n')
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['rm'])
+
+    def test_retained_finished_marker_cannot_promote_failed_runner(self):
+        self.pending_archive(code=1)
+        (self.root / 'fail-copy').unlink()
+        (self.root / 'labels').write_text(LABELS.replace(' true', ' false'))
+        self.assertEqual(self.call('recover'), b'')
+        self.assertFalse((self.base / 'finished').exists())
+        self.assertEqual(self.call('status'), b'TABMP_CLOSED\n')
+        self.fetch_archive(b'last', unconfirmed=True)
+
+    def test_recover_resumes_after_publication_without_replacing_the_terminal_marker(self):
+        self.pending_archive()
+        (self.root / 'fail-copy').unlink()
+        marker = self.base / 'finished'
+        marker.write_text('b' * 32)
+        self.call('recover', success=False)
+        self.assert_retained()
+        marker.write_text('final')
+        inode = marker.stat().st_ino
+        (self.root / 'fail-rm').touch()
+        self.fetch_archive(b'last')
+        self.assertEqual(marker.stat().st_ino, inode)
+        self.assertEqual(self.call('status'), b'TABMP_FINAL\n')
+        # A fetch interrupted between publishing the receipt and renaming
+        # recovery must not copy the checkpoint or announce a new result.
+        (self.base / 'recovered').rename(self.base / 'recovery')
+        (self.root / 'fail-rm').unlink()
+        copies = (self.root / 'copies').read_bytes()
+        (self.base / 'result').write_text('LOST')
+        self.call('recover', success=False)
+        self.assertTrue((self.base / 'recovery').exists())
+        self.assertFalse((self.root / 'removed').exists())
+        (self.base / 'result').unlink()
+        self.fetch_archive(b'last')
+        self.assertEqual(marker.stat().st_ino, inode)
+        self.assertEqual((self.root / 'copies').read_bytes(), copies)
+        self.assertFalse((self.base / 'recovery').exists())
+        self.assertFalse((self.base / 'retire').exists())
+
+    def test_retained_copy_requires_closed_room_and_matching_container_identity(self):
+        self.pending_archive(unobserved=True)
+        (self.root / 'fail-copy').unlink()
+        current = self.root / 'current'
+        current.symlink_to(ROOM)
+        self.call('recover', success=False)
+        current.unlink()
+        bound = self.root / ROOM / 'container.id'
+        bound.write_text('0' * 64)
+        self.call('recover', success=False)
+        bound.write_text(CONTAINER)
+        for old, new in [(CONTAINER, '0' * 64), ('managed', 'unmanaged'), (ID, 'c' * 32),
+                         (ROOM, 'logs/room-Other123'), ('true', 'unknown')]:
+            with self.subTest(label=old):
+                (self.root / 'labels').write_text(LABELS.replace(old, new))
+                self.call('recover', success=False)
+        self.assertFalse((self.root / 'copies').exists())
+        self.assertFalse((self.root / 'lifecycle').exists())
+        self.assertTrue((self.base / 'recovery').exists())
+        self.assertFalse((self.base / 'latest').exists())
+        self.assertFalse((self.base / 'finished').exists())
+
+    def test_retained_copy_rejects_partial_extra_or_nonregular_members(self):
+        self.pending_archive(previous=True)
+        (self.root / 'fail-copy').unlink()
+        (self.root / 'labels').write_text(LABELS.replace(' true', ' false'))
+        name = 'session.zxcheck'
+        override = self.root / ('override-' + name)
+        for kind in ('symlink', 'hardlink', 'directory', 'wrong-name', 'empty', 'extra', 'partial'):
+            with self.subTest(kind=kind):
+                member = tarfile.TarInfo('wrong' if kind == 'wrong-name' else name)
+                member.type = {'symlink': tarfile.SYMTYPE, 'hardlink': tarfile.LNKTYPE,
+                               'directory': tarfile.DIRTYPE}.get(kind, tarfile.REGTYPE)
+                if member.issym() or member.islnk():
+                    member.linkname = 'other'
+                if member.isfile() and kind != 'empty':
+                    member.size = len(b'check')
+                with tarfile.open(override, 'w') as archive:
+                    archive.addfile(member, BytesIO(b'check') if member.size else None)
+                    if kind == 'extra':
+                        archive.addfile(tarfile.TarInfo('other'))
+                if kind == 'partial':
+                    override.write_bytes(member.tobuf() + b'ch')
+                self.call('recover', success=False)
+                self.assertEqual((self.base / 'latest').read_text().strip(), 'a' * 32)
+                self.assertEqual([p.name for p in (self.base / 'saves').iterdir()], ['a' * 32])
+                self.assertTrue((self.base / 'recovery').exists())
+                self.assertFalse((self.base / 'finished').exists())
+                self.assert_retained()
+        override.unlink()
+        self.fetch_archive(b'last')
+
+    def test_recovery_of_existing_revision_requires_both_members_to_match(self):
+        run = self.room_cleanup()
+        self.complete('final', b'last')
+        (self.cloud / 'finished').write_text('final')
+        # The pair reached the host, but reading the final marker failed.
+        (self.root / 'fail-marker').touch()
+        self.assertNotEqual(run('normal').returncode, 0)
+        (self.root / 'fail-marker').unlink()
+        for name, original in [('session.zxsav', b'last'), ('session.zxcheck', b'check')]:
+            with self.subTest(member=name):
+                retained = self.cloud / 'saves/final/checkpoint' / name
+                retained.write_bytes(b'different')
+                self.call('recover', success=False)
+                self.assertEqual((self.base / 'saves/final' / name).read_bytes(), original)
+                self.assertFalse((self.base / 'finished').exists())
+                self.assert_retained()
+                retained.write_bytes(original)
+        self.fetch_archive(b'last')
+        self.assertEqual(self.call('status'), b'TABMP_FINAL\n')
+        self.assertEqual([p.name for p in (self.base / 'saves').iterdir()], ['final'])
+
+    def test_no_cleanup_success_on_unconfirmed_revision(self):
+        run = self.room_cleanup()
+        req = 'e' * 32
+        self.complete(req, b'prior')
+        (self.cloud / 'finished').write_text(req)
+        fail = self.root / 'fail-marker'
+        fail.write_text('always')
+        self.call('collect', success=False)
+        for transport_error in (True, False):
+            if not transport_error:
+                fail.unlink()
+                (self.cloud / 'finished').unlink()
+            result = run('normal')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn(b'TABMP_FINAL', result.stdout)
+            self.assert_retained()
+            self.assertFalse((self.base / 'finished').exists())
+            self.fetch_archive(b'prior', unconfirmed=True)
+            self.assert_retained()
+
+    def test_room_cleanup_respects_a_verified_end_and_keeps_prior_saves(self):
+        run = self.room_cleanup()
+        # A failed runner cannot assert an outcome or declare that there
+        # was no checkpoint to retrieve just by printing the final text.
+        for line, code in [('RESULT LOST', 1), ('RESULT WON extra', 0), ('no result', 0),
+                           ('ABANDONED', 1), ('ABANDONED extra', 0)]:
+            failed = run(line, code)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assert_retained()
+            self.assertFalse((self.base / 'result').exists())
+            self.assertFalse((self.base / 'abandoned').exists())
+        won = run('RESULT WON')
+        self.assertEqual(won.returncode, 0, won.stderr)
+        self.assertIn(b'TABMP_WON\n', won.stdout)
+        self.assertTrue((self.root / 'stopped').exists())
+        self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['stop', 'rm'])
+        self.assertEqual(self.call('status'), b'TABMP_WON\n')
+        self.assertFalse((self.base / 'latest').exists())
+        (self.base / 'result').unlink()
+        self.complete('e' * 32, b'prior')
+        lost = run('RESULT LOST')
+        self.assertEqual(lost.returncode, 0, lost.stderr)
+        self.assertIn(b'TABMP_LOST\n', lost.stdout)
+        self.assertNotIn(b'TABMP_FINAL', lost.stdout)
+        self.assertEqual(self.call('status'), b'TABMP_LOST\n')
+        self.verify(self.call('fetch'), b'prior')
+        self.assertEqual((self.base / 'input/session.zxsav').read_bytes(), b'initial')
+        (self.base / 'result').unlink()
+        abandoned = run('ABANDONED')
+        self.assertEqual(abandoned.returncode, 0, abandoned.stderr)
+        self.assertIn(b'TABMP_ABANDONED\n', abandoned.stdout)
+        self.assertNotIn(b'TABMP_FINAL', abandoned.stdout)
+        self.assertNotIn(b'TABMP_CANCELLED', abandoned.stdout)
+        self.assertEqual(self.call('status'), b'TABMP_ABANDONED\n')
+        self.verify(self.call('fetch'), b'prior')
+        self.assertEqual((self.base / 'input/session.zxsav').read_bytes(), b'initial')
+        marker = self.base / 'abandoned'
+        marker.write_bytes(b'1\n')
+        self.call('status', success=False)
+        marker.write_bytes(b'1')
+        (self.base / 'cancelled').write_bytes(b'1')
+        self.call('status', success=False)
+
+    def test_verified_result_survives_reopen_without_claiming_a_final_save(self):
+        self.active()
+        result = self.base / 'result'
+        for value in ('WON', 'LOST'):
+            result.write_text(value + '\n')
+            self.assertEqual(self.call('status'), f'TABMP_{value}\n'.encode())
+            self.call('fetch', success=False)
+        self.complete('b' * 32, b'prior')
+        self.call('collect')
+        self.verify(self.call('fetch'), b'prior')
+        self.assertEqual(self.call('status'), b'TABMP_LOST\n')
+        (self.base / 'finished').write_text('b' * 32)
+        self.call('status', success=False)
+        (self.base / 'finished').unlink()
+        for malformed in ('WON\nLOST', 'END', 'WON MORE', '', 'LOST\n\n'):
+            result.write_text(malformed)
+            self.call('status', success=False)
+        result.unlink()
+        result.symlink_to(self.base / 'latest')
+        self.call('status', success=False)
 
     def test_new_room_uses_only_settings_and_validated_host_options(self):
         self.call('new', 'unexpected', data=GAME, success=False)
@@ -527,6 +1818,96 @@ class CloudHostTest(TestCase):
         (path.parent / 'session.zxsav').write_bytes(b'not a new game')
         self.call('start', '2', '9000', success=False)
 
+    def test_fetch_recovers_committed_pair_after_failed_host_transfer(self):
+        self.active()
+        failed = self.root / 'fail-copy'
+        revisions = {}
+        for data in (b'first', b'second'):
+            failed.touch()
+            save = self.begin_save()
+            revision = self.request(save)
+            self.complete(revision, data)
+            # The second file fails to cross the Docker boundary. Do not
+            # move a partial archive or advance the host publication pointer.
+            self.result(save)
+            # A failed retry must emit neither a partial ZIP nor an older
+            # revision in place of the known, committed one.
+            self.call('fetch', success=False)
+            self.assertCountEqual((self.base / 'saves').iterdir(),
+                                  [self.base / 'saves' / name for name in revisions])
+            self.assertEqual((self.cloud / 'latest').read_text(), revision)
+            self.assertFalse((self.cloud / 'save.request').exists())
+            failed.unlink()
+            archive = self.call('fetch')
+            self.assertTrue(archive.startswith(b'PK\x03\x04'))
+            self.verify(archive, data)
+            self.assertEqual((self.base / 'latest').read_text().strip(), revision)
+            self.assertFalse((self.base / 'finished').exists())
+            self.assertFalse(list(self.cloud.glob('*.request*')))
+            revisions[revision] = data
+            for name, expected in revisions.items():
+                self.assertEqual((self.base / 'saves' / name / 'session.zxsav').read_bytes(), expected)
+        # A different room can now be live under this same SSH alias.
+        calls = (self.root / 'calls').read_bytes()
+        (self.root / 'current').unlink()
+        (self.root / 'current').symlink_to('logs/room-Other123')
+        (self.root / 'labels').unlink()
+        self.verify(self.call('fetch'), b'second')
+        self.assertEqual((self.root / 'calls').read_bytes(), calls)
+
+    def test_simultaneous_fetches_get_the_same_recovered_revision(self):
+        self.active()
+        self.complete('c' * 32, b'previous')
+        self.call('collect')
+        self.complete('d' * 32, b'new')
+        gate = self.root / 'hold-copy'
+        gate.touch()
+        first = self.begin_transfer('fetch')
+        deadline = time.monotonic() + 5
+        while not (self.root / 'copying').exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue((self.root / 'copying').exists())
+        second = self.begin_transfer('fetch')
+        # The second request must join recovery, not return the stale pointer.
+        with self.assertRaises(subprocess.TimeoutExpired):
+            second.wait(timeout=.3)
+        gate.unlink()
+        self.result(first, b'new')
+        self.result(second, b'new')
+        self.assertEqual((self.base / 'latest').read_text().strip(), 'd' * 32)
+        self.assertFalse(list((self.base / 'saves').glob('.partial-*')))
+
+    def test_fetch_never_promotes_pending_failed_or_foreign_revision(self):
+        self.active()
+        previous = 'c' * 32
+        self.complete(previous, b'previous')
+        self.call('collect')
+        revision = 'd' * 32
+        self.complete(revision, b'new')
+        for marker, value in (('save.request', revision), ('save.failed', revision),
+                              ('finished', previous), ('finish.request', '1')):
+            path = self.cloud / marker
+            path.write_text(value)
+            self.verify(self.call('fetch'), b'previous')
+            self.assertEqual((self.base / 'latest').read_text().strip(), previous)
+            self.assertFalse((self.base / 'saves' / revision).exists())
+            path.unlink()
+        calls = (self.root / 'calls').read_bytes()
+        (self.root / 'labels').write_text(LABELS.replace(ID, '0' * 32))
+        self.call('fetch', success=False)
+        self.assertEqual((self.root / 'calls').read_bytes(), calls)
+        self.assertEqual((self.base / 'latest').read_text().strip(), previous)
+        (self.root / 'labels').write_text(LABELS)
+        # A transport error while checking the live pointer is not proof
+        # that the earlier archive is still current.
+        (self.root / 'expected').write_text('0' * 64)
+        self.call('fetch', success=False)
+        self.assertEqual((self.base / 'latest').read_text().strip(), previous)
+        (self.root / 'expected').write_text(CONTAINER)
+        # An old error on a different request must not mask a newer save.
+        (self.cloud / 'save.failed').write_text(previous)
+        self.verify(self.call('fetch'), b'new')
+
     def test_two_serial_saves_fetch_while_saving_and_final_collection(self):
         self.active()
         self.call('verify')
@@ -538,7 +1919,10 @@ class CloudHostTest(TestCase):
         self.result(first, b'first')
         two = self.request(second)
         self.assertNotEqual(one, two)
-        self.verify(self.call('fetch'), b'first')
+        calls = (self.root / 'calls').read_bytes()
+        self.fetch_archive(b'first')
+        self.assertEqual((self.root / 'calls').read_bytes(), calls)
+        self.assertEqual((self.cloud / 'save.request').read_text(), two)
         self.complete(two, b'second')
         self.result(second, b'second')
         self.assertEqual((self.base / 'latest').read_text().strip(), two)
@@ -578,12 +1962,53 @@ class CloudHostTest(TestCase):
         self.assertTrue(password.is_symlink())
         self.assertEqual(password.read_bytes(), GAME)
 
+    def test_managed_start_refusals_never_publish_a_new_room(self):
+        import fcntl
+        self.call('new', data=GAME)
+        shutil.copyfile(HERE / 'try-room.sh', self.tools / 'try-room-v400.sh')
+        self.env.update(TABMP_PUBLIC_IP='192.0.2.7', REAL_AWK=shutil.which('awk'))
+        # Run both actual scripts, stopping before any Docker or network work.
+        for tool, body in {
+                'ip': '''echo '[{"addr_info":[{"family":"inet","scope":"global","local":"192.0.2.7"}]}]' ''',
+                'ss': 'if [[ $STOP == port ]]; then echo busy; fi',
+                'docker': '[[ $1 == ps ]] || exit 125; if [[ $STOP == managed ]]; then echo managed; fi',
+                'df': 'if [[ $STOP == disk ]]; then echo "dev 0 0 5499"; else echo "dev 0 0 5500"; fi',
+                'awk': 'if [[ ${!#} == /proc/meminfo ]]; then echo 4249999; else exec "$REAL_AWK" "$@"; fi',
+                'openssl': 'exit 125'}.items():
+            (self.tools / tool).write_text('#!/usr/bin/env bash\nset -eu\n' + body + '\n')
+            (self.tools / tool).chmod(0o700)
+
+        def refused(step, hint):
+            result = subprocess.run(self.command('start', '1', '0', '0', '0', '1'),
+                                    env=dict(self.env, STOP=step), input=SECRET,
+                                    capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b'')
+            self.assertTrue(result.stderr.decode().startswith('本次未开房。'), result.stderr)
+            self.assertIn(hint, result.stderr.decode())
+            self.assertNotIn(SECRET, result.stderr)
+            for name in ('password', 'room', 'container'):
+                self.assertFalse((self.base / name).exists())
+
+        with (self.tools / 'room.lock').open('a') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            refused('locked', '查找本机活动房间')
+        refused('managed', '接管已有房间')
+        refused('port', '端口已被占用')
+        refused('disk', '5500 MiB')
+        refused('memory', '4.1 GiB')
+        (self.root / 'current').symlink_to(ROOM)
+        refused('pending', '席位尚未释放')
+        self.assertEqual(os.readlink(self.root / 'current'), ROOM)
+
     def test_only_known_room_errors_reach_gui_stderr(self):
         self.call('new', data=GAME)
         for marker, expected in (
                 ('TABMP_THEME_LOCKED', '云端未解锁该地图，请选择幽深森林或改用本地存档。'),
                 ('TABMP_MULTI_BASE', '云端暂不支持独立基地，请选择共享基地存档。'),
                 ('TABMP_PREPARE_FAILED', '云端生成地图或读取存档失败，请核对设置与存档。'),
+                ('TABMP_ARCHIVE_PENDING', '末帧归档暂未确认，请保留存档 ID 并点击“取回最近存档”重试。'),
+                ('TABMP_ROOM_BUSY private-ticket-value', '房间未能正常运行，请检查云端运行日志。'),
                 ('TABMP_THEME_LOCKED private-ticket-value', '房间未能正常运行，请检查云端运行日志。')):
             (self.root / 'stop-launch').write_text(marker + '\n')
             result = subprocess.run(self.command('start', '1', '9000', '0', '0', '1'),
@@ -611,6 +2036,36 @@ class CloudHostTest(TestCase):
         retry = self.begin_save()
         self.complete(self.request(retry))
         self.result(retry, b'progress')
+
+    def test_renamed_checkpoint_needs_engine_publication_before_download(self):
+        self.active()
+        previous = 'c' * 32
+        self.complete(previous, b'previous')
+        self.call('collect')
+        # The rename can succeed while updating latest fails. On a full
+        # disk even the failure marker may not have been created. A failure
+        # between latest and finished still has a matching failure marker.
+        for published, failed in ((False, True), (False, False), (True, True)):
+            process = self.begin_save()
+            req = self.request(process)
+            directory = self.cloud / 'saves' / req / 'checkpoint'
+            directory.mkdir(parents=True)
+            (directory / 'session.zxsav').write_bytes(b'preserve this')
+            (directory / 'session.zxcheck').write_bytes(b'check')
+            if published:
+                (self.cloud / 'latest').write_text(req)
+            if failed:
+                (self.cloud / 'save.failed').write_text(req)
+            (self.cloud / 'save.request').unlink()
+            self.result(process)
+            self.assertEqual((directory / 'session.zxsav').read_bytes(), b'preserve this')
+            self.assertEqual((self.base / 'latest').read_text().strip(), previous)
+            self.assertFalse((self.base / 'saves' / req).exists())
+            self.verify(self.call('fetch'), b'previous')
+        retry = self.begin_save()
+        self.complete(self.request(retry), b'retry')
+        self.result(retry, b'retry')
+        self.assertEqual((self.base / 'saves' / previous / 'session.zxsav').read_bytes(), b'previous')
 
     def test_request_racing_last_tick_releases_lock_for_final_snapshot(self):
         self.active()

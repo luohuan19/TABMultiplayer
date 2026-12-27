@@ -18,12 +18,14 @@ from prepare import prepare
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 IMPORT_TOOLS = ('cloud-prepare.sh', 'cloud_archive.py')
+EDGE_TOOLS = ('edge_link.py', 'edge_codec.py')
 SCRIPTS = ('room.py', 'room_bridge.py', 'public_room.py', 'run-headless.sh', 'check_replay.py',
            'rates.py', 'roundtrip.py', 'continuation.py', 'authority.py', 'benchmark.py',
-           'extend.py', 'select_runtime.py', *IMPORT_TOOLS)
+           'extend.py', 'select_runtime.py', *IMPORT_TOOLS, *EDGE_TOOLS)
 NOTICES = ('README.zh-CN.md', 'licenses/Harmony.txt', 'licenses/Mono.Cecil.txt')
 FILES = (*PROGRAM, 'JoinRoom.exe', *SCRIPTS, *NOTICES, 'LICENSE')
-LEGACY_FILES = tuple(name for name in FILES if name not in IMPORT_TOOLS)
+DIRECT_FILES = tuple(name for name in FILES if name not in EDGE_TOOLS)
+LEGACY_FILES = tuple(name for name in DIRECT_FILES if name not in IMPORT_TOOLS)
 
 
 def sums(files):
@@ -34,7 +36,8 @@ def read_room(path):
     """Require the complete room payload and never extract arbitrary ZIP paths."""
     with ZipFile(path) as archive:
         # An existing v3.6 room can still be joined. New imports need both tools.
-        names = FILES if any(n in archive.namelist() for n in IMPORT_TOOLS) else LEGACY_FILES
+        names = FILES if any(n in archive.namelist() for n in EDGE_TOOLS) else (
+            DIRECT_FILES if any(n in archive.namelist() for n in IMPORT_TOOLS) else LEGACY_FILES)
         if sorted(archive.namelist()) != sorted((*names, 'SHA256SUMS')):
             raise ValueError('Unexpected, duplicate or missing file in the room ZIP')
         if any(not 0 < item.file_size <= 16 * 1024 * 1024 for item in archive.infolist()):
@@ -45,6 +48,20 @@ def read_room(path):
         raise ValueError('Room ZIP does not match SHA256SUMS')
     files['SHA256SUMS'] = manifest
     return files
+
+
+def check_room_generation(files):
+    # Guard against accidentally mixing trusted builds when reusing a ZIP.
+    # Both .NET assemblies define NativeRecall in their metadata string
+    # heaps. The server must also understand the corresponding seat receipts.
+    # The launcher still checks the actual types and the server's exact MVID.
+    markers = (b'NativeRecall\0' in files['JoinRoom.exe'],
+               b'NativeRecall\0' in files['TABMP.Multiplayer.dll'],
+               b'NativePacket\0' in files['TABMP.Multiplayer.dll'],
+               b'nativeOffline=' in files['room.py'])
+    if any(markers) and not all(markers):
+        raise ValueError('Mixed native and legacy CloudRoom files. Use the complete ZIP from the same build.')
+    return all(markers)
 
 
 def build_room():
@@ -80,7 +97,16 @@ def write_room(path, files):
 
 def read_profile(path):
     with path.open('rb') as stream:
-        data = stream.read(161)
+        raw = stream.read(321)
+    if len(raw) > 320:
+        raise ValueError('Invalid RoomServer.txt')
+    # Windows PowerShell 5.1 writes a BOM for Set-Content -Encoding UTF8
+    # and UTF-16LE for Out-File. Keep the profile shipped to the launcher
+    # byte-for-byte canonical even when the operator used these commands.
+    data = raw.decode('utf-16' if raw.startswith(b'\xff\xfe') else 'utf-8-sig')
+    data = data.replace('\r\n', '\n').encode('ascii')
+    if not data.endswith(b'\n'):
+        data += b'\n'
     match = re.fullmatch(rb'TABMP-SERVER-1\n([0-9.]{7,15})\n([1-9][0-9]{0,4})\n[A-F0-9]{64}\n', data)
     if not match or int(match[2]) > 65535:
         raise ValueError('Invalid RoomServer.txt')
@@ -105,10 +131,14 @@ def stage(output, room_zip=None, server_config=None):
             archive = Path(work) / 'room.zip'
             write_room(archive, build_room())
             files = read_room(archive)
+            if not check_room_generation(files):
+                raise ValueError('Expected native CloudRoom components from this build')
             room_zip = output.with_name(output.name + '-room.zip')
             archive.replace(room_zip)
         else:
             files = read_room(room_zip)
+            if not check_room_generation(files):
+                print('Using the explicitly supplied legacy CloudRoom ZIP. Native rooms require the matching native build.')
         staging = Path(work) / 'CloudRoom'
         for name, data in files.items():
             file = staging / name
@@ -132,6 +162,9 @@ def main():
     try:
         room = stage(args.output, args.room_zip, args.server_config)
         print(f'CloudRoom staged from {room}')
+        if not args.server_config:
+            print('Room number invitations are disabled. Set TABMP_ROOM_SERVER_CONFIG to a trusted '
+                  'RoomServer.txt before packaging to enable them.')
     except (OSError, ValueError, BadZipFile, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

@@ -79,13 +79,70 @@ def validate(container, port):
         raise ValueError('Require a running tabmp.check=managed container with no mounts or network')
 
 
+def _listening(rows, port):
+    address = f'0100007F:{port:04X}'
+    return any(len(row) >= 4 and row[1] == address and row[3] == '0A'
+               for row in map(str.split, rows))
+
+
+def _watch(port):
+    # The only input here is a one-byte poll from the host bridge. The
+    # container cannot choose the port, command or path. No TCP handshake.
+    import sys
+
+    while sys.stdin.buffer.read(1) == b'?':
+        with open('/proc/net/tcp', encoding='ascii') as stream:
+            ready = _listening(stream, port)
+        sys.stdout.buffer.write(b'1' if ready else b'0')
+        sys.stdout.buffer.flush()
+        if not ready:
+            return
+
+
+class ListenerCheck:
+    """Reuse the same isolated reader instead of starting Docker every two seconds."""
+
+    def __init__(self, container, port):
+        code = inspect.getsource(_listening) + '\n' + inspect.getsource(_watch) + '\nimport sys\n_watch(int(sys.argv[1]))'
+        self.args = ['docker', 'exec', '-i', '-u', '1000:1000', container, 'python3', '-I', '-u', '-c', code, str(port)]
+        self.proc = None
+
+    def close(self):
+        proc, self.proc = self.proc, None
+        if proc is not None:
+            with suppress(OSError):
+                proc.stdin.close()
+            proc.stdout.close()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def __call__(self):
+        try:
+            if self.proc is None:
+                self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             stderr=subprocess.DEVNULL, bufsize=0)
+            p = self.proc
+            if p.stdin.write(b'?') != 1:
+                raise OSError('Cannot request listener status')
+            if not select.select([p.stdout], [], [], 5)[0]:
+                raise subprocess.TimeoutExpired('docker', 5)
+            reply = p.stdout.read(1)
+            if reply not in (b'0', b'1'):
+                raise OSError('Missing listener status')
+            return reply == b'1'
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.close()
+            raise subprocess.SubprocessError('Listener status unavailable') from exc
+
+
 def listening(container, port):
     # A TCP probe would enter the game's handshake queue and delay a real player.
     command = ['docker', 'exec', '-u', '1000:1000', container, 'cat', '/proc/net/tcp']
     rows = subprocess.check_output(command, timeout=5, text=True).splitlines()
-    address = f'0100007F:{port:04X}'
-    return any(len(row) >= 4 and row[1] == address and row[3] == '0A'
-               for row in map(str.split, rows))
+    return _listening(rows, port)
 
 
 def relay(connection, incoming, outgoing):
@@ -185,6 +242,9 @@ def serve(container, port, netbird=None, allow=(), *, managed=False, unlimited=F
     sessions = []
     try:
         with ExitStack() as stack:
+            monitor = ListenerCheck(container, port) if managed else None
+            if monitor is not None:
+                stack.callback(monitor.close)
             listeners = {open_listener(stack, LOOPBACK, port): None}
             if netbird:
                 listeners[open_listener(stack, netbird, port)] = sources
@@ -194,7 +254,8 @@ def serve(container, port, netbird=None, allow=(), *, managed=False, unlimited=F
             while accept_until is None or time.monotonic() < accept_until:
                 if time.monotonic() >= check_at:
                     try:
-                        if not listening(container, port):
+                        ready = monitor() if monitor is not None else listening(container, port)
+                        if not ready:
                             break
                         check_errors = 0
                     except subprocess.SubprocessError:

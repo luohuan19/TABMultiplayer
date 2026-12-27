@@ -39,6 +39,7 @@ class RoomBridgeTest(TestCase):
             with (self.subTest(managed=managed, unlimited=unlimited),
                   patch.object(bridge, 'validate'), patch.object(bridge, 'open_listener'),
                   patch.object(bridge, 'listening', side_effect=lambda c, p: second < 6),
+                  patch.object(bridge, 'ListenerCheck', return_value=Mock(side_effect=lambda: second < 6)),
                   patch.object(bridge, 'time') as clock, patch.object(bridge, 'print'),
                   patch.object(bridge.select, 'select', side_effect=wait),
                   patch.object(bridge, 'ADMISSION_SECONDS', 1), patch.object(bridge, 'MAX_SECONDS', 4),
@@ -50,12 +51,59 @@ class RoomBridgeTest(TestCase):
                 code = bridge.command(CONTAINER, 1234, unlimited=unlimited)[-2]
                 self.assertIn('signal.alarm(0)' if unlimited else 'signal.alarm(4)', code)
 
+    def test_managed_check_reads_the_exact_listener_until_it_closes(self):
+        monitor = bridge.ListenerCheck(CONTAINER, 0x1234)
+        args = monitor.args
+        self.assertEqual(args[:6], ['docker', 'exec', '-i', '-u', '1000:1000', CONTAINER])
+        # Run the same child code with a deterministic copy of /proc/net/tcp.
+        active = '0: 0100007F:1234 00000000:0000 0A\n'
+        inactive = ('0: 0100007F:1235 00000000:0000 0A\n'
+                    '1: 00000000:1234 00000000:0000 0A\n'
+                    '2: 0100007F:1234 00000000:0000 01\n')
+        fake = f"""import io
+rows = iter({[active, active, inactive]!r})
+def open(path, *, encoding):
+    assert path == '/proc/net/tcp'
+    return io.StringIO(next(rows))
+"""
+        for polls, replies in ((b'????', b'110'), (b'?', b'1'), (b'x?', b'')):
+            with self.subTest(polls=polls):
+                child = [sys.executable, *args[7:-2], fake + args[-2], args[-1]]
+                self.assertEqual(subprocess.check_output(child, input=polls, timeout=10), replies)
+
+    def test_managed_check_reuses_a_reader_and_restarts_it_after_error(self):
+        monitor = bridge.ListenerCheck(CONTAINER, 1234)
+        with patch.object(bridge.subprocess, 'Popen') as factory, patch.object(bridge.select, 'select') as wait:
+            first, second, last = Mock(), Mock(), Mock()
+            for p in first, second, last:
+                p.stdin.write.return_value = 1
+            first.stdout.read.side_effect = [b'1', b'1', b'']
+            last.stdout.read.return_value = b'0'
+            factory.side_effect = [first, second, last]
+            wait.side_effect = [([True], [], [])] * 3 + [([], [], []), ([True], [], [])]
+            self.assertTrue(monitor())
+            self.assertTrue(monitor())
+            self.assertEqual(factory.call_count, 1)
+            for process in first, second:
+                with self.assertRaises(subprocess.SubprocessError):
+                    monitor()
+                process.stdin.close.assert_called_once()
+                process.stdout.close.assert_called_once()
+                process.wait.assert_called_once()
+            self.assertFalse(monitor())
+            self.assertEqual(factory.call_count, 3)
+            monitor.close()
+            monitor.close()
+            last.stdin.close.assert_called_once()
+            last.stdout.close.assert_called_once()
+            last.wait.assert_called_once()
+
     def test_managed_listener_recovers_after_one_docker_timeout_then_exits_on_close(self):
         listening = '0: 0100007F:1234 00000000:0000 0A\n'
         accepted_after = []
 
         def wait(*args):
-            accepted_after.append(query.call_count)
+            accepted_after.append(check.return_value.call_count)
             self.assertLessEqual(len(accepted_after), 2)
             clock.monotonic.return_value += 2
             return [], [], []
@@ -63,13 +111,15 @@ class RoomBridgeTest(TestCase):
         with (patch.object(bridge, 'validate'), patch.object(bridge, 'open_listener'),
               patch.object(bridge, 'time') as clock, patch.object(bridge, 'print'),
               patch.object(bridge.select, 'select', side_effect=wait),
-              patch.object(bridge.subprocess, 'check_output') as query):
+              patch.object(bridge.subprocess, 'check_output', return_value=listening),
+              patch.object(bridge, 'ListenerCheck') as check):
             clock.monotonic.return_value = 0
-            query.side_effect = [listening, subprocess.TimeoutExpired('docker', 5), listening, '']
+            check.return_value.side_effect = [subprocess.TimeoutExpired('docker', 5), True, False]
             bridge.serve(CONTAINER, 0x1234, managed=True, unlimited=True)
             # Only poll for new clients after a successful listener check.
-            self.assertEqual(accepted_after, [1, 3])
-            self.assertEqual(query.call_count, 4)
+            self.assertEqual(accepted_after, [0, 2])
+            self.assertEqual(check.return_value.call_count, 3)
+            check.return_value.close.assert_called_once()
 
     @patch('room_bridge.subprocess.check_output')
     def test_netbird_requires_explicit_wt0_address_and_exact_sources(self, query):

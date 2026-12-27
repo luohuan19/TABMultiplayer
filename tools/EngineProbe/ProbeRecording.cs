@@ -151,7 +151,9 @@ internal static class ProbeRecording
                 long size = new FileInfo(slot + ext).Length;
                 total += size;
                 if (size <= 0 || total > CheckpointSave.Limit)
-                    throw new InvalidDataException("Invalid checkpoint file size");
+                    // This output cannot be published, but the state check in
+                    // CloudSave still decides whether the live game is intact.
+                    throw new IOException("Invalid checkpoint file size");
                 File.Copy(slot + ext, Path.Combine(pending, "session" + ext));
             }
             Directory.Move(pending, output);

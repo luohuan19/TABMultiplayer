@@ -7,35 +7,55 @@ export DOCKER_HOST=unix:///var/run/docker.sock
 n=${1:-1}
 ticks=${2:-1800}
 usage() {
-    echo '用法 bash tools/try-room-v395.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
+    echo '用法 bash tools/try-room-v400.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
     echo '不限时开房请用云端房主窗口。' >&2
-    echo "查看状态 bash tools/try-room-v395.sh --status" >&2
+    echo "查看状态 bash tools/try-room-v400.sh --status" >&2
     exit 2
 }
 public_port=25565
 room_status() {
-    local active_id live_c opened cutoff now route
+    local active_id live_c opened cutoff now route cloud_state
     active_id=$(readlink current 2>/dev/null || true)
     if [[ ! $active_id =~ ^logs/room-[[:alnum:]]{8}$ || ! -f $active_id/container.id ]]; then
         if flock -n 9; then
             echo '当前没有已发布的房间。'
         else
-            echo '测试房间正在准备或关闭。等待原窗口显示房间就绪或关闭即可。'
+            echo '云端房间正在准备或关闭。等待原窗口显示房间就绪或关闭即可。'
         fi
         return 0
     fi
     live_c=$(cat "$active_id/container.id")
-    if [[ ! $live_c =~ ^[0-9a-f]{64}$ || "$(docker inspect --format '{{index .Config.Labels "tabmp.room"}} {{.State.Running}}' "$live_c" 2>/dev/null)" != "$active_id true" ]]; then
+    if [[ ! $live_c =~ ^[0-9a-f]{64}$ || "$(timeout 10 docker inspect --format '{{index .Config.Labels "tabmp.room"}} {{.State.Running}}' "$live_c" 2>/dev/null)" != "$active_id true" ]]; then
         echo "席位目录仍在，但房间容器未在运行。请检查 $active_id 的运行摘要。"
         return 0
     fi
-    echo "已有测试房间，日志在 $active_id。无需重复开房。"
-    if docker exec -u 1000:1000 -w /home/probe "$live_c" test -f cloud/started </dev/null; then
-        echo '云端对局已开始。请使用房主窗口和本局存档 ID 查询状态。'
+    echo "已有云端房间，日志在 $active_id。无需重复开房。"
+    if cloud_state=$(timeout 10 docker exec -u 1000:1000 -w /home/probe "$live_c" bash -c '
+        [[ -d cloud && ! -L cloud && -f cloud/started && ! -L cloud/started ]] || exit 1
+        if [[ -f cloud/abandoned && ! -L cloud/abandoned ]]; then echo closing
+        elif [[ ! -e cloud/finished && -f cloud/voting && ! -L cloud/voting && -O cloud/voting &&
+              $(stat -c "%s %h" cloud/voting) == "1 1" && $(<cloud/voting) == 1 ]]; then
+            if [[ -f cloud/voting.empty && ! -L cloud/voting.empty && -O cloud/voting.empty &&
+                  $(stat -c "%s %h" cloud/voting.empty) == "32 1" && $(<cloud/voting.empty) =~ ^[a-f0-9]{32}$ ]]; then
+                echo voting_empty
+            elif [[ -e cloud/finish.request ]]; then echo voting_finish; else echo voting; fi
+        elif [[ ! -e cloud/finished && -f cloud/waiting.empty && ! -L cloud/waiting.empty && -O cloud/waiting.empty &&
+                $(stat -c "%s %h" cloud/waiting.empty) == "1 1" && $(<cloud/waiting.empty) == 1 ]]; then
+            echo waiting_empty
+        else echo started; fi
+    ' </dev/null 2>/dev/null); then
+        case $cloud_state in
+            closing) echo '房主已确认放弃本局未保存进度。正在保留此前的存档并关闭房间。' ;;
+            waiting_empty) echo '全员离线，模拟已冻结。可重返上局、保存或结束房间，连续无人 10 分钟后会尝试保存并关房。' ;;
+            voting_empty) echo '执政官投票中，当前无人在线。云端会保持等待。请从原电脑重返上局投票。如确需放弃未保存进度，仅房主可在管理窗口确认关房。' ;;
+            voting) echo '执政官投票中。请在游戏内完成投票后再保存或结束房间。已退出的玩家可在原电脑重返上局。' ;;
+            voting_finish) echo '已请求结束房间。请重返上局完成执政官投票，投票后云端将尝试保存并结束。' ;;
+            *) echo '云端对局已开始。请使用房主窗口和本局存档 ID 查询状态。' ;;
+        esac
         return 0
     fi
-    if docker exec -u 1000:1000 -w /home/probe "$live_c" bash -c 'grep -q "AUTH START" active/room-*/tmp*/0/bin/logs/TABMP_replay*.log 2>/dev/null || grep -Eq "^[0-9]+," active/room-*/world-0/replay-*/progress.csv 2>/dev/null' </dev/null; then
-        echo '对局已开始，已使用的席位无法重新加入。'
+    if timeout 10 docker exec -u 1000:1000 -w /home/probe "$live_c" bash -c 'grep -q "AUTH START" active/room-*/tmp*/0/bin/logs/TABMP_replay*.log 2>/dev/null || grep -Eq "^[0-9]+," active/room-*/world-0/replay-*/progress.csv 2>/dev/null' </dev/null; then
+        echo '对局已开始。原玩家若保留了回席资料，可在原电脑点击“重返上局”。'
         return 0
     fi
     if [[ ! -s $active_id/seat-1.zip ]]; then echo '未找到本局席位，请确认房间仍在等待玩家。'; return 0; fi
@@ -53,12 +73,21 @@ room_status() {
     echo "席位已发布，预计约 $(date -d "@$cutoff" '+%H:%M:%S %Z') 截止入场，请预留游戏载入时间。"
     echo "打开 JoinRoom.exe，选择${route}，点击「只检查连接」确认席位可用。"
 }
+# Managed launches send only a fixed refusal code, never a different room's
+# status. Keep standalone diagnostics for the operator using this script.
+refuse_start() {
+    if [[ -n ${TABMP_CLOUD_ID:-} ]]; then echo "$1"; else echo "$2"; fi
+    exit 2
+}
 exec 9>>tools/room.lock
 if [[ $n = --status && $# = 1 ]]; then room_status; exit 0; fi
 if [[ ! $n =~ ^[1-6]$ || ! $ticks =~ ^(0|[1-9][0-9]{2,5})$ ]] ||
     (( ticks != 0 && (ticks < 240 || ticks > 100000) )); then usage; fi
 if [[ $ticks == 0 && -z ${TABMP_CLOUD_ID:-} ]]; then usage; fi
-flock -n 9 || { room_status; exit 2; }
+if ! flock -n 9; then
+    if [[ -n ${TABMP_CLOUD_ID:-} ]]; then echo TABMP_ROOM_BUSY; else room_status; fi
+    exit 2
+fi
 nb=()
 public_mode=0
 public_ip=${TABMP_PUBLIC_IP:-}
@@ -68,7 +97,9 @@ if [[ ${3:-} == --public ]]; then
     [[ -n $public_ip ]] || { echo '未设置公网地址。'; exit 2; }
     command -v openssl >/dev/null
     bind_ip=$(ip -j -4 addr show dev eth0 | python3 -c 'import sys,json,ipaddress; ip,=[a["local"] for iface in json.load(sys.stdin) for a in iface["addr_info"] if a["family"]=="inet" and a["scope"]=="global"];print(ipaddress.IPv4Address(ip))')
-    if [[ -n "$(ss -Hlt "sport = :$public_port")" ]]; then echo "TCP $public_port 已被使用，未修改其他服务。"; exit 2; fi
+    if [[ -n "$(ss -Hlt "sport = :$public_port")" ]]; then
+        refuse_start TABMP_PORT_BUSY "TCP $public_port 已被使用，未修改其他服务。"
+    fi
 elif (( $# > 2 )); then
     shift 2
     [[ $1 == --netbird && $# -le 7 ]] || usage
@@ -79,10 +110,18 @@ elif (( $# > 2 )); then
     python3 -c 'import sys,ipaddress; sys.exit(not all(ipaddress.IPv4Address(ip) in ipaddress.ip_network("100.64.0.0/10") for ip in sys.argv[1:]))' "$@" || usage
     for source in "$@"; do nb+=(--allow "$source"); done
 fi
-if [[ -n "$(docker ps -q --filter label=tabmp.check=managed)" ]]; then echo "已有隔离测试在运行，本次未开房。"; exit 2; fi
-if [[ -e current || -L current ]]; then echo '上次席位目录未释放，请检查 current。'; exit 2; fi
-if (( $(df -m . | tail -1 | awk '{print $4}') < 5500 )); then echo '磁盘可用空间不足，未启动容器。'; exit 2; fi
-if (( $(awk '/MemAvailable/{print $2}' /proc/meminfo) < 4250000 )); then echo '可用内存不足，未启动容器。'; exit 2; fi
+if [[ -n "$(docker ps -q --filter label=tabmp.check=managed)" ]]; then
+    refuse_start TABMP_ROOM_BUSY '已有云端房间在运行，本次未开房。'
+fi
+if [[ -e current || -L current ]]; then
+    refuse_start TABMP_ROOM_PENDING '上次席位目录未释放，请检查 current。'
+fi
+if (( $(df -m . | tail -1 | awk '{print $4}') < 5500 )); then
+    refuse_start TABMP_DISK_LOW '磁盘可用空间不足，未启动容器。'
+fi
+if (( $(awk '/MemAvailable/{print $2}' /proc/meminfo) < 4250000 )); then
+    refuse_start TABMP_MEMORY_LOW '可用内存不足，未启动容器。'
+fi
 cloud_id=${TABMP_CLOUD_ID:-}
 # The operator sets a container budget independently of the host player's
 # tile worker count. A four-vCPU dedicated node can give the room all cores.
@@ -104,6 +143,9 @@ if (( invite )); then
     [[ -d $identity && ! -L $identity && -O $identity && $(stat -c %a "$identity") == 700 ]] ||
         { echo '房间号服务尚未配置。'; exit 2; }
     invite_args=(--invite-identity "$identity")
+    if [[ -d tools/room-edge-v4 ]]; then
+        invite_args+=(--edge-identity tools/room-edge-v4)
+    fi
 fi
 [[ $delay =~ ^[0369]$ && $workers =~ ^[023468]$ && $quick =~ ^[012]$ ]] || usage
 if (( workers == 0 )); then
@@ -112,11 +154,26 @@ if (( workers == 0 )); then
 elif (( workers > 4 )); then
     workers=4
 fi
+# Disposable Wine clones cannot reuse a background native-image build.
+# Keep the options local to these two Docker exec calls. No settings are
+# written to the original prefix, the host or a guest's desktop.
+runtime_env=(TABMP_CLOUD_NO_NGEN=1 COMPlus_gcConcurrent=0)
+if [[ $cpu_limit == 4 && $workers == 4 ]]; then
+    # Only on a dedicated four-core allocation. Avoid oversubscribing a
+    # smaller quota or changing a host's explicit worker choice.
+    runtime_env+=(TABMP_PROBE_ELASTIC=1 TABMP_PROBE_SPIN_US=2000
+                 TABMP_PROBE_COORD_US=500 TABMP_PROBE_NEAR_COORD_US=50
+                 TABMP_PROBE_RESEED=1 TABMP_PROBE_SHORT_CHECK=1)
+fi
 route_args=()
 container_cmd=(sleep 12500)
+remove_on_exit=(--rm)
 if [[ -n $cloud_id ]]; then
     [[ $cloud_id =~ ^[0-9a-f]{32}$ && -d cloud/$cloud_id/input && ! -e cloud/$cloud_id/room ]] || usage
     base=cloud/$cloud_id
+    # Don't let the watchdog erase the only copy of a completed save if
+    # collection fails. Normal cleanup removes the verified container.
+    remove_on_exit=()
     # Timed rooms count game ticks, excluding host pauses and mayor votes.
     # Neither bridge can impose an independent wall-clock deadline.
     route_args=(--managed --unlimited)
@@ -139,14 +196,14 @@ while monotonic() < deadline:
 fi
 expected=${TABMP_ROOM_SHA256:-}
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || { echo '尚未配置房间包校验值。'; exit 2; }
-pkg=tools/TABMP-catchup.7-room-v395.zip
-test "$(sha256sum "$pkg" | cut -d ' ' -f1)" = "$expected" || { echo '实验包校验失败，未创建房间。'; exit 1; }
+pkg=tools/TABMP-catchup.7-room-v400.zip
+test "$(sha256sum "$pkg" | cut -d ' ' -f1)" = "$expected" || { echo '房间程序校验失败，未创建房间。'; exit 1; }
 image=$(cat tools/runtime-10/image.id)
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
 test "$(docker image inspect --format '{{.Id}} {{index .Config.Labels "tabmp.role"}}' tabmp-local:wine48-v1)" = "$image wine48-v1"
 d=$(mktemp -d logs/room-XXXXXXXX)
 echo "正在从本机缓存创建隔离房间。日志在 $d。请保持当前窗口打开。"
-bridge= c= room= gateway=
+bridge= c= room= gateway= outcome=
 # Wine maps original slot names through the Unix locale. The minimal
 # image otherwise uses POSIX, which cannot name a Chinese save on disk.
 probe() {
@@ -167,9 +224,42 @@ for log in "$1"/world-0/logs/TABMP_replay_woven_*.log "$1"/tmp*/0/bin/logs/TABMP
 done
 TIMING
 }
+room_receipts() {
+    # verify_native.py needs the first and every 300th publication, even
+    # in multi-hour rooms. Keep exactly one log's numeric evidence. Avoid
+    # sending paths, seat names or arbitrary failure messages to the host.
+    probe sh -s -- "$1" <<'RECEIPTS'
+prefix='[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} \[INF\] \[T[0-9]+\] '
+digest='[0-9A-F]{16}'
+start="AUTH START verified=[1-6] tick=0 hash=$digest( nativeOffline=[1-6](,[1-6]){0,4})?"
+state="NATIVE (PUBLISH|SOURCE) ticks=[0-9]+ rows=[0-9]+ hash=$digest colony=$digest grid=$digest"
+state="$state updates=[0-9]+ created=[0-9]+ removed=[0-9]+ poses=[0-9]+ bytes=[0-9]+ maxBytes=[0-9]+"
+state="$state workMs=[0-9]+([.,][0-9]+)?( (positions|models|world|pack|merge|capture|emit)Ms=[0-9]+([.,][0-9]+)?)+( (row|colony|model|grid)Bytes=[0-9]+)*"
+final='AUTH FINAL slot=[1-6] ack=[0-9]+ duplicates=[0-9]+ failure=none'
+end='AUTH COMPLETE ticks=[1-9][0-9]* slot=0'
+for log in "$1"/world-0/logs/TABMP_replay_woven_*.log "$1"/tmp*/0/bin/logs/TABMP_replay_woven_*.log; do
+    [ -s "$log" ] || continue
+    LC_ALL=C grep -E "^($(printf '\357\273\277'))?$prefix($start|$state|$final|$end)$(printf '\r')?$" "$log" || [ "$?" = 1 ]
+    break
+done
+RECEIPTS
+}
 cleanup() {
     status=$?; trap - EXIT HUP INT TERM; set +e
-    if [[ -n $cloud_id && -s $base/room ]]; then touch "$base/closing"; fi
+    local expected=prior
+    if [[ -n $cloud_id && $status == 0 && ${rc:-1} == 0 &&
+          ! -e $base/cancelled && ! -L $base/cancelled ]]; then
+        # Preserve the runner's verified outcome if its last manual save
+        # must be copied later. An error exit never asserts a terminal state.
+        expected=${outcome:-final}
+    fi
+    local recorded=0
+    if [[ -n $cloud_id && -f $base/room && ! -L $base/room &&
+          -f $base/container && ! -L $base/container &&
+          $(<"$base/room") == "$d" && $(<"$base/container") == "$c" ]]; then
+        recorded=1
+        touch "$base/closing"
+    fi
     if [[ -L current && "$(readlink current)" == "$d" ]]; then unlink current; fi
     if [ -n "$gateway" ]; then kill -TERM "$gateway" 2>/dev/null; wait "$gateway" 2>/dev/null; fi
     if [ -n "$bridge" ]; then kill -TERM "$bridge" 2>/dev/null; wait "$bridge" 2>/dev/null; fi
@@ -181,7 +271,25 @@ cleanup() {
             rmdir "$d/invited" 2>/dev/null
         fi
     fi
-    if [[ $c =~ ^[0-9a-f]{64}$ && "$(cat "$d/container.id")" == "$c" && "$(docker inspect --format '{{index .Config.Labels "tabmp.room"}}' "$c" 2>/dev/null)" == "$d" ]]; then
+    # A temporary Docker outage during this first check must not bypass
+    # collection and report success. Only retry inspection of our own ID.
+    local owned=0 observed retry running=0
+    local format='{{.Id}} {{index .Config.Labels "tabmp.check"}} {{index .Config.Labels "tabmp.cloud"}} {{index .Config.Labels "tabmp.room"}} {{.State.Running}}'
+    if [[ $c =~ ^[0-9a-f]{64}$ && -f $d/container.id && ! -L $d/container.id && $(<"$d/container.id") == "$c" &&
+          ( ! -L current || $(readlink current) != "$d" ) &&
+          ( -z $cloud_id || $recorded == 1 || ( -z $room && ! -e $base/room && ! -L $base/room ) ) ]]; then
+        for retry in 0 2 5; do
+            sleep "$retry"
+            if observed=$(timeout 10 docker inspect --format "$format" "$c" 2>/dev/null); then
+                case "$observed" in
+                    "$c managed $cloud_id $d true") owned=1; running=1 ;;
+                    "$c managed $cloud_id $d false") owned=1 ;;
+                esac
+                break
+            fi
+        done
+    fi
+    if (( owned )); then
         # One cgroup snapshot for the room lifetime, including load and saves.
         # Keep this optional on hosts without cgroup v2.
         {
@@ -190,46 +298,148 @@ cleanup() {
         } >"$d/cpu-stats.log"
         if [[ $room =~ ^/home/probe/active/room-[a-z0-9_-]+$ ]]; then
             room_timing "$room" >"$d/engine-stats.log"
-            probe sh -c 'grep -hE "AUTH (ADMIT|FINAL|REJECT|START|PROBE|ORDER|READY|MAYOR|OPTIONS|RECONNECT|COMPLETE)|CLOUD (SAVE|PAUSE|RESUME)|CLOCK PROBE stopped|SEAT stopped|Room expired|Loading failed|Applying the recorded start state failed" "$1"/world-0/logs/TABMP_replay*.log "$1"/tmp*/0/bin/logs/TABMP_replay*.log "$1"/world-0/replay-*/probe-replay.log 2>/dev/null | tail -80' sh "$room" </dev/null >"$d/authority.log"
+            room_receipts "$room" >"$d/native-authority.log"
+            probe sh -c 'grep -hE "AUTH (ADMIT|FINAL|REJECT|START|PROBE|ORDER|READY|MAYOR|OPTIONS|RECONNECT|COMPLETE)|NATIVE (BEGIN|END|EMPTY|SOURCE|CHECKPOINT)|CLOUD (SAVE|PAUSE|RESUME)|CLOCK PROBE stopped|SEAT stopped|Room expired|Loading failed|Applying the recorded start state failed" "$1"/world-0/logs/TABMP_replay*.log "$1"/tmp*/0/bin/logs/TABMP_replay*.log "$1"/world-0/replay-*/probe-replay.log 2>/dev/null | tail -80' sh "$room" </dev/null >"$d/authority.log"
             if grep -q 'Room expired' "$d/authority.log"; then echo '十分钟内席位未到齐，房间已过期。请重新开房。'; fi
         fi
         keep=0
-        if [[ -n $cloud_id && -s $base/room && -n $room ]]; then
+        if [[ $recorded == 1 && -n $room ]]; then
             # A temporary Docker or filesystem error must not destroy the
             # only copy. A missing latest marker is normal in an empty lobby.
-            for retry in 0 2 5; do
+            for retry in 0 2 5 10 20; do
+                # A signal can interrupt wait while the engine is still
+                # publishing a newer revision. Leave the watchdog in charge.
+                if [[ -n ${rc+x} && ${runner_done:-0} != 1 ]]; then keep=1; break; fi
                 sleep "$retry"
-                if probe sh -c 'test ! -e cloud/latest && test ! -e cloud/started' </dev/null; then
+                # On a verified result or acknowledged abandonment
+                # there may be no usable save. Still collect any earlier
+                # manual checkpoint. A transport error never means absent.
+                if [[ $expected != final && ! -e $base/latest && ! -L $base/latest ]] &&
+                    entries=$(find "$base/saves" -mindepth 1 -printf x -quit) && [[ -z $entries ]] &&
+                    probe sh -c '
+                        test ! -e cloud/latest && test ! -L cloud/latest &&
+                        test ! -e cloud/finished && test ! -L cloud/finished &&
+                        { test ! -e cloud/started || test -n "$1"; } || exit 1
+                        if test ! -e cloud/saves && test ! -L cloud/saves; then exit 0; fi
+                        # Rollback removes its own stage but leaves the parent.
+                        # Only accept that parent after a verified outcome and
+                        # an explicit failure. A hidden partial also blocks it.
+                        test -n "$1" && test -f cloud/started && test ! -L cloud/started &&
+                        test "$(stat -c %s cloud/started)" = 1 && grep -axq 1 cloud/started &&
+                        test ! -e cloud/save.request && test ! -L cloud/save.request &&
+                        test -d cloud/saves && test ! -L cloud/saves &&
+                        test "$(stat -c %u cloud/saves)" = "$(id -u)" &&
+                        entries=$(find cloud/saves -mindepth 1 -printf x -quit) &&
+                        test -z "$entries" || exit 1
+                        failed=0
+                        for marker in cloud/save.failed cloud/finish.failed; do
+                            if test ! -e "$marker" && test ! -L "$marker"; then continue; fi
+                            test -f "$marker" && test ! -L "$marker" &&
+                            test "$(stat -c "%u %h" "$marker")" = "$(id -u) 1" || exit 1
+                            if test "$marker" = cloud/save.failed; then
+                                test "$(stat -c %s "$marker")" = 32 &&
+                                LC_ALL=C grep -axEq "[a-f0-9]{32}" "$marker" || exit 1
+                            else
+                                test "$(stat -c %s "$marker")" = 1 && grep -axq 1 "$marker" || exit 1
+                            fi
+                            failed=1
+                        done
+                        test "$failed" = 1
+                    ' sh "$outcome" </dev/null; then
+                    printf 'empty\n' >"$base/.retire" || { keep=1; continue; }
                     keep=0
                     collected=
                     break
                 fi
-                if collected=$(bash tools/cloud-host-v395.sh collect "$cloud_id" </dev/null); then
+                if collected=$(bash tools/cloud-host-v400.sh collect "$cloud_id" </dev/null) &&
+                    [[ $collected == finished || -n $outcome || $status != 0 ]]; then
+                    if [[ $expected == final ]] && ! {
+                        cp -- "$base/latest" "$base/.finished" &&
+                            mv -T "$base/.finished" "$base/finished"
+                    }; then
+                        keep=1
+                        continue
+                    fi
                     keep=0
                     break
                 fi
                 keep=1
             done
-            if (( keep )); then
-                echo '存档归档失败。隔离容器暂留至看门狗超时，请尽快重试 collect。' >&2
-                status=1
-            elif [[ $collected == finished && $status == 0 ]]; then
-                # Persist the successful archive marker for an SSH reconnect.
-                if cp -- "$base/latest" "$base/.finished" && mv -T "$base/.finished" "$base/finished"; then
-                    echo TABMP_FINAL
+            if [[ $keep == 0 && $outcome == ABANDONED && $status == 0 ]]; then
+                if [[ $collected != finished ]] && printf 1 >"$base/.abandoned" &&
+                    mv -T "$base/.abandoned" "$base/abandoned"; then
+                    echo TABMP_ABANDONED
                 else
-                    status=1
+                    keep=1
                 fi
+            elif [[ $keep == 0 && -n $outcome && $status == 0 ]]; then
+                # A natural outcome is not a new, resumable save revision.
+                if [[ $collected != finished ]] && printf '%s\n' "$outcome" >"$base/.result" &&
+                    mv -T "$base/.result" "$base/result"; then
+                    echo "TABMP_$outcome"
+                else
+                    keep=1
+                fi
+            elif [[ $keep == 0 && $collected == finished && $expected == final ]]; then
+                echo TABMP_FINAL
+            fi
+            # Archive retries and container cleanup have different completion
+            # conditions. Publish the removal receipt before touching Docker.
+            if (( !keep )); then
+                mv -T "$base/.retire" "$base/retire" || keep=1
+            fi
+            if (( keep )); then
+                if [[ -f $base/.retire && ! -L $base/.retire ]]; then unlink "$base/.retire"; fi
+                printf '%s\n' "$expected" >"$base/.recovery" && mv -T "$base/.recovery" "$base/recovery"
+                echo TABMP_ARCHIVE_PENDING
+                echo '暂未确认归档，保留本局容器。请重试取回最近存档。' >&2
+                status=1
+            elif [[ -f $base/recovery ]]; then
+                mv -T "$base/recovery" "$base/recovered"
+            fi
+        elif (( recorded )); then
+            # Startup failed before publishing a single seat. Remember a
+            # failed Docker release even though there is no game to collect.
+            printf 'empty\n' >"$base/.retire" && mv -T "$base/.retire" "$base/retire" || status=1
+        fi
+        # The runner has exited and current is gone. Managed containers
+        # survive stop, so a failed archive need not block the next room.
+        # Do not stop an unconfirmed runner on behalf of a later fetch.
+        if (( running )) && [[ $keep == 0 || ${runner_done:-0} == 1 ]]; then
+            if (( keep )); then
+                printf '%s\n' "$c" >"$base/.stop" && mv -T "$base/.stop" "$base/stop"
+            fi
+            if timeout 20 docker stop -t 6 "$c" >/dev/null; then
+                running=0
+                if (( keep )); then unlink "$base/stop"; fi
+            else
+                echo '房间已停止接入，未能确认隔离容器已退出。' >&2
+                status=1
             fi
         fi
-        if (( !keep )); then docker stop -t 6 "$c" >/dev/null; fi
+        if [[ -n $cloud_id && $keep == 0 && $running == 0 ]]; then
+            if timeout 20 docker rm "$c" >/dev/null; then
+                if [[ -f $base/retire ]]; then unlink "$base/retire"; fi
+            else
+                echo '房间容器已停止，请检查云端剩余磁盘空间。' >&2
+                status=1
+            fi
+        fi
+    elif [[ -n $c ]]; then
+        if (( recorded )); then
+            printf '%s\n' "$expected" >"$base/.recovery" && mv -T "$base/.recovery" "$base/recovery"
+            echo TABMP_ARCHIVE_PENDING
+        fi
+        echo '无法确认房间容器的归属，未停止容器或确认归档。请尽快检查本局运行日志。' >&2
+        status=1
     fi
-    echo "测试房间已关闭。运行摘要保留在 $d。"
+    echo "本次开房已结束。运行摘要保留在 $d。"
     exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
-docker run --rm --init --network none -d --label tabmp.check=managed --label "tabmp.room=$d" --label "tabmp.cloud=$cloud_id" \
+if [[ -n $cloud_id ]]; then echo TABMP_PREP_RUNTIME; fi
+docker run "${remove_on_exit[@]}" --init --network none -d --label tabmp.check=managed --label "tabmp.room=$d" --label "tabmp.cloud=$cloud_id" \
     --memory=5g --memory-swap=5g --cpus="$cpu_limit" --pids-limit=512 --shm-size=256m \
     --security-opt=no-new-privileges=true "$image" "${container_cmd[@]}" > "$d/container.id"
 c=$(cat "$d/container.id")
@@ -269,7 +479,8 @@ mkdir -p "$docs"; cp gog-lq/Configuration.txt "$docs/Configuration.txt"
 PREPARE
 unzip -p "$pkg" room_bridge.py > "$d/room_bridge.py"
 if [[ -n $cloud_id ]]; then
-    if ! probe env "TABMP_CLOUD_QUICK=$quick" bash bin/cloud-prepare.sh /home/probe/gog-lq/game /home/probe/cloud </dev/null >"$d/import.log" 2>&1; then
+    echo TABMP_PREP_WORLD
+    if ! probe env "${runtime_env[@]}" "TABMP_CLOUD_QUICK=$quick" bash bin/cloud-prepare.sh /home/probe/gog-lq/game /home/probe/cloud </dev/null >"$d/import.log" 2>&1; then
         if probe sh -c 'grep -qh "is locked for this account" cloud/prepare-logs-*/engine/*record*.log' </dev/null; then
             echo TABMP_THEME_LOCKED
         elif probe sh -c 'grep -qh "CLOUD IMPORT multiple bases" cloud/prepare-logs-*/engine/*record*.log' </dev/null; then
@@ -279,8 +490,9 @@ if [[ -n $cloud_id ]]; then
         fi
         exit 1
     fi
+    echo TABMP_PREP_ENGINE
 fi
-probe env "${room_env[@]}" python3 -B bin/room.py /home/probe/gog-lq/game "$source_dir" /home/probe/active --players "$n" --ticks "$ticks" --server-workers "$workers" --smooth </dev/null >"$d/room.log" 2>&1 &
+probe env "${runtime_env[@]}" "${room_env[@]}" python3 -B bin/room.py /home/probe/gog-lq/game "$source_dir" /home/probe/active --players "$n" --ticks "$ticks" --server-workers "$workers" --smooth </dev/null >"$d/room.log" 2>&1 &
 pid=$!
 for _ in {1..330}; do
     grep -q "^SEAT  $n " "$d/room.log" && break
@@ -291,6 +503,7 @@ port=$(awk '/^PORT  /{print $2}' "$d/room.log")
 [[ $port =~ ^[0-9]{1,5}$ ]]
 room=$(awk '/^ROOM  /{print $2}' "$d/room.log")
 [[ $room =~ ^/home/probe/active/room-[a-z0-9_-]+$ ]]
+if [[ -n $cloud_id ]]; then echo TABMP_PREP_SEATS; fi
 for i in $(seq "$n"); do
     probe cat "$room/seats/seat-$i.zip" </dev/null > "$d/seat-$i.zip"
     unzip -tq "$d/seat-$i.zip" >/dev/null
@@ -301,6 +514,11 @@ for _ in {1..60}; do grep -q '^BRIDGE ' "$d/bridge.log" && break; kill -0 "$brid
 grep -q '^BRIDGE ' "$d/bridge.log" || { cat "$d/bridge.log"; exit 1; }
 if (( public_mode )); then
     unzip -p "$pkg" public_room.py > "$d/public_room.py"
+    if (( invite )) && [[ -d tools/room-edge-v4 ]]; then
+        for script in edge_link.py edge_codec.py; do
+            unzip -p "$pkg" "$script" > "$d/$script"
+        done
+    fi
     python3 -B "$d/public_room.py" --bind "$bind_ip" --public "$public_ip" --port "$public_port" --target "$port" --seats "$d" "${route_args[@]}" "${invite_args[@]}" <"$invite_input" >"$d/public.log" 2>&1 &
     gateway=$!
     for _ in {1..120}; do
@@ -323,27 +541,39 @@ echo "房间已就绪，用时 ${SECONDS} 秒。预计约 $(date -d "+10 minutes
 echo '可在启动器设置画面帧率上限。开局后按 Ctrl+Shift+I 切换帧率和主机延迟显示。'
 if (( public_mode )); then
     echo "本次公网入口 $public_ip:$public_port 已在主机监听，仍需云防火墙允许 TCP $public_port。"
-    echo '房主用 v3.9.5 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
+    echo '房主用 v4.0 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
     echo '可先点「只检查连接」。公网失败时，同一窗口可改选「自动 SSH 转发」，无需重开房间。'
     if (( invite )); then echo '队友选择房间号加入，输入本局房间号和密码。'
     else echo '队友用公网直连（TLS 加密）和各自的私有席位 ZIP。无需填写地址、端口或 SSH。'; fi
 elif (( ${#nb[@]} )); then
-    echo "房主打开 v3.9.5 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
+    echo "房主打开 v4.0 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
     echo "队友选择 NetBird 直连，填 $ip4，使用房主私发的对应席位 ZIP，无需运行 SSH。"
 else
-    echo '房主打开 v3.9.5 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
+    echo '房主打开 v4.0 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
 fi
 if (( !invite && (n > 1 || ${#nb[@]}) )); then
     for i in $(seq "$n"); do echo "scp mc:tabmp-check/current/seat-$i.zip ."; done
 fi
 rc=0; wait "$pid" || rc=$?
+runner_done=1
 tail -2 "$d/room.log"
+if [[ $rc == 0 ]]; then
+    # room.py verifies the last tick and its ACKs or, separately, the
+    # engine's acknowledgement of a host-authorized abandonment.
+    case $(tail -1 "$d/room.log") in
+        'RESULT WON') outcome=WON ;;
+        'RESULT LOST') outcome=LOST ;;
+        ABANDONED) if [[ -n $cloud_id ]]; then outcome=ABANDONED; fi ;;
+    esac
+fi
 if [[ $rc == 0 && -n $cloud_id ]] && grep -qxF CANCELLED "$d/room.log"; then
+    [[ -z $outcome ]] || exit 1
     printf 1 >"$base/.cancelled"
     mv -T "$base/.cancelled" "$base/cancelled"
     echo TABMP_CANCELLED
     exit 0
 fi
+if [[ $outcome == ABANDONED ]]; then exit 0; fi
 if [[ $rc == 0 && $ticks != 0 ]]; then
     probe python3 - "$room" <<'STATS' | tee "$d/timing.log" || echo '本局已完成，未生成帧间隔摘要。'
 from pathlib import Path

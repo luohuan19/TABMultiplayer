@@ -40,6 +40,28 @@ INVITE_SECONDS = 570  # The engine needs at least 30 seconds left for preflight.
 MAX_ZIP = 257 * 1024 * 1024
 
 
+async def _bounded(operation, seconds):
+    """Honor a room stop even when the last network event completes with it."""
+    # Direct rooms extract only this script. Keep the Python 3.9+ timeout
+    # path independent of the optional distribution modules. wait_for on
+    # 3.9–3.11 can discard cancellation and start another 630-second read.
+    if seconds is None:
+        return await operation
+    if hasattr(asyncio, 'timeout'):
+        async with asyncio.timeout(seconds):
+            return await operation
+    task = asyncio.ensure_future(operation)
+    try:
+        done, _ = await asyncio.wait([task], timeout=seconds)
+        if not done:
+            raise asyncio.TimeoutError()
+        return task.result()
+    except BaseException:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
 def check_address(text, public=False):
     address = ipaddress.IPv4Address(text)
     if (str(address) != text or address.is_unspecified or address.is_multicast
@@ -78,10 +100,15 @@ def identity(public, *, unlimited=False, directory=None):
     return context, hashlib.sha256(der).hexdigest().upper()
 
 
-def publish(seats, target, public, port, fingerprint, token):
+def publish(seats, target, public, port, fingerprint, token, *, edge=None):
     """Stage all private handoff copies before publishing any of them."""
     encoded = base64.b64encode(token).decode('ascii')
-    spec = f'TABMP-PUBLIC-1\n{public}\n{port}\n{fingerprint}\n{encoded}\n'.encode('ascii')
+    version = 2 if edge is not None else 1
+    spec = f'TABMP-PUBLIC-{version}\n{public}\n{port}\n{fingerprint}\n{encoded}\n'.encode('ascii')
+    if edge is not None:
+        spec += edge.ticket()
+        if len(spec) > 352 or edge.token == token or edge.identity.fingerprint == fingerprint:
+            raise ValueError('Invalid secondary gateway')
     paths = sorted(seats.glob('seat-*.zip'))
     if not 1 <= len(paths) <= 6:
         raise ValueError('Expected 1..6 seat packages')
@@ -212,12 +239,12 @@ class Invitations:
         return OK, slot
 
     async def respond(self, incoming, outgoing, address):
-        header = await asyncio.wait_for(incoming.readexactly(REQUEST.size), HANDSHAKE_SECONDS)
+        header = await _bounded(incoming.readexactly(REQUEST.size), HANDSHAKE_SECONDS)
         operation, code, owner, size = REQUEST.unpack(header)
         if not 1 <= size <= 256:
             outgoing.write(REPLY.pack(DENIED, 0, 0))
             return
-        password = await asyncio.wait_for(incoming.readexactly(size), HANDSHAKE_SECONDS)
+        password = await _bounded(incoming.readexactly(size), HANDSHAKE_SECONDS)
         loop = asyncio.get_running_loop()
         status, slot = self.allocate(address, operation, code, owner, password, loop.time())
         if status != OK or operation != CLAIM:
@@ -240,7 +267,7 @@ class Invitations:
                 outgoing.write(REPLY.pack(OK, slot, size))
                 # Avoid stalling active game traffic on disk I/O or a slow guest.
                 remaining = self.deadline - loop.time()
-                await asyncio.wait_for(self.download(stream, outgoing, size), min(180, remaining))
+                await _bounded(self.download(stream, outgoing, size), min(180, remaining))
             finally:
                 self.sending.discard(slot)
                 # The same client can retry a partial transfer; a crashed
@@ -255,22 +282,22 @@ class Invitations:
                 return
             remaining -= len(chunk)
             outgoing.write(chunk)
-            await asyncio.wait_for(outgoing.drain(), 15)
+            await _bounded(outgoing.drain(), 15)
 
 
 async def copy_stream(source, destination):
     while True:
-        data = await asyncio.wait_for(source.read(32768), IDLE_SECONDS)
+        data = await _bounded(source.read(32768), IDLE_SECONDS)
         if not data:
             return
         destination.write(data)
-        await asyncio.wait_for(destination.drain(), 15)
+        await _bounded(destination.drain(), 15)
 
 
 async def close_stream(writer):
     writer.close()
     try:
-        await asyncio.wait_for(writer.wait_closed(), 1)
+        await _bounded(writer.wait_closed(), 1)
     except (OSError, asyncio.TimeoutError):
         writer.transport.abort()
 
@@ -279,6 +306,14 @@ async def session(client, context, token, target, invites=None):
     loop = asyncio.get_running_loop()
     writers = []
     pumps = []
+
+    async def connect_bridge():
+        # Register ownership before handing the result back to the caller.
+        # Cancellation can coincide with completion of the legacy subtask.
+        pair = await asyncio.open_connection(LOOPBACK, target, family=socket.AF_INET)
+        writers.append(pair[1])
+        return pair
+
     try:
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         incoming = asyncio.StreamReader()
@@ -288,16 +323,14 @@ async def session(client, context, token, target, invites=None):
         outgoing = asyncio.StreamWriter(transport, protocol, incoming, loop)
         writers.append(outgoing)
         # Consume exactly the outer token. A coalesced room hello remains buffered.
-        supplied = await asyncio.wait_for(incoming.readexactly(TOKEN_BYTES), HANDSHAKE_SECONDS)
+        supplied = await _bounded(incoming.readexactly(TOKEN_BYTES), HANDSHAKE_SECONDS)
         if invites is not None and supplied == INVITE:
             await invites.respond(incoming, outgoing, outgoing.get_extra_info('peername')[0])
-            await asyncio.wait_for(outgoing.drain(), 5)
+            await _bounded(outgoing.drain(), 5)
             return
         if not secrets.compare_digest(token, supplied):
             return
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(LOOPBACK, target, family=socket.AF_INET), HANDSHAKE_SECONDS)
-        writers.append(writer)
+        reader, writer = await _bounded(connect_bridge(), HANDSHAKE_SECONDS)
         writer.get_extra_info('socket').setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         pumps = [asyncio.create_task(copy_stream(incoming, writer)),
                  asyncio.create_task(copy_stream(reader, outgoing))]
@@ -310,16 +343,20 @@ async def session(client, context, token, target, invites=None):
         for task in pumps:
             task.cancel()
         await asyncio.gather(*pumps, return_exceptions=True)
+        if not writers:
+            client.close()
         await asyncio.gather(*(close_stream(w) for w in writers), return_exceptions=True)
 
 
 async def serve(bind, public, port, target, seats, ready, *, managed=False, unlimited=False,
-                invite_identity=None, password=None):
+                invite_identity=None, password=None, edge_identity=None):
     """Bind a specific IPv4 address. A port of zero is for local tests only."""
     if unlimited and not managed:
         raise ValueError('--unlimited requires a managed room')
     if invite_identity is not None and (not managed or not password):
         raise ValueError('Invitations require a password and managed room')
+    if edge_identity is not None and invite_identity is None:
+        raise ValueError('Distribution requires a managed invitation room')
     check_address(bind)
     if not 1 <= target <= 65535 or not 0 <= port <= 65535 or (not port and bind != LOOPBACK):
         raise ValueError('Invalid port')
@@ -328,7 +365,7 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
     loop = asyncio.get_running_loop()
     active = set()
     slots = asyncio.Semaphore(MAX_CONNECTIONS)
-    invites = None
+    invites = edge = None
 
     def retired(task):
         active.discard(task)
@@ -350,7 +387,19 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind((bind, port))
             port = listener.getsockname()[1]
-            count = publish(seats, target, public, port, fingerprint, token)
+            if edge_identity is not None:
+                from edge_link import Engine, Identity
+                try:
+                    edge = Engine(Identity(edge_identity, False), target)
+                    await edge.start(listener=listener, public=public)
+                except (ValueError, OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+                    # The independent original entrance is still usable. Do
+                    # not publish a secondary ticket before its acceptance.
+                    if edge is not None:
+                        await edge.close()
+                    edge = None
+                    print('EDGE unavailable, using direct connections', file=sys.stderr, flush=True)
+            count = publish(seats, target, public, port, fingerprint, token, edge=edge)
             if invite_identity is not None:
                 desk = Invitations(seats, count, password, loop.time())
                 desk.publish()
@@ -364,7 +413,7 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
             accept_for = lifetime if managed else ADMISSION_SECONDS
             ready(port)
             with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(admit(listener), accept_for)
+                await _bounded(admit(listener), accept_for)
         # In a one-shot room the listener retires before the active players.
         if active:
             remaining = None if unlimited else max(0, started + LIFETIME_SECONDS - loop.time())
@@ -376,6 +425,8 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
         await asyncio.gather(*remaining, return_exceptions=True)
         if invites is not None:
             invites.close()
+        if edge is not None:
+            await edge.close()
 
 
 async def run(args):
@@ -398,6 +449,7 @@ def main():
     parser.add_argument('--managed', action='store_true', help='Accept reconnects for a managed room')
     parser.add_argument('--unlimited', action='store_true', help='Run until the managed room shuts down')
     parser.add_argument('--invite-identity', type=Path, help='Enable managed guest invitations with a pinned certificate')
+    parser.add_argument('--edge-identity', type=Path, help='Optional paired distribution node')
     args = parser.parse_args()
     try:
         if args.invite_identity is not None:

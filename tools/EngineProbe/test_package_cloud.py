@@ -88,6 +88,24 @@ class CloudPackageTest(TestCase):
                 package.stage(self.output, self.archive)
                 self.assertPayload(files)
 
+    def test_windows_powershell_profile_is_canonicalized_before_staging(self):
+        profile = self.root / 'RoomServer.txt'
+        data = 'TABMP-SERVER-1\n8.8.8.8\n25565\n' + 'AB' * 32 + '\n'
+        crlf = data.replace('\n', '\r\n')
+        for raw in (crlf.encode(), crlf.encode('utf-8-sig'), crlf.rstrip().encode(),
+                    b'\xff\xfe' + crlf.encode('utf-16le')):
+            profile.write_bytes(raw)
+            self.assertEqual(package.read_profile(profile), data.encode())
+        package.write_room(self.archive, self.files)
+        package.stage(self.output, self.archive, profile)
+        self.assertPayload(dict(self.files, **{'RoomServer.txt': data.encode()}))
+        for raw in ((crlf + '\r\n').encode(), data.replace('\n', '\r').encode(),
+                    crlf.encode('utf-16le'), b'\xff\xfe' + crlf.encode('utf-16le') + b'\0',
+                    (crlf + 'unexpected').encode('utf-8-sig')):
+            profile.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                package.read_profile(profile)
+
     def test_reject_incomplete_tampered_or_unexpected_files_before_staging(self):
         missing = self.files.copy()
         del missing['JoinRoom.exe']
@@ -103,6 +121,26 @@ class CloudPackageTest(TestCase):
                 self.assertFalse(self.destination.exists())
                 self.assertFalse((self.output / 'outside').exists())
 
+    def test_reuse_legacy_files_as_build_input_but_stage_only_complete_generations(self):
+        package.write_room(self.archive, self.files)
+        files = package.read_room(self.archive)
+        native = {'JoinRoom.exe': b'MZ..NativeRecall\0',
+                  'TABMP.Multiplayer.dll': b'MZ..NativeRecall\0NativePacket\0',
+                  'room.py': (package.HERE / 'room.py').read_bytes()}
+        for old in native:
+            mixed = {**files, **native, old: files[old]}
+            mixed['SHA256SUMS'] = ('\n'.join(package.sums(mixed)) + '\n').encode('ascii')
+            package.write_room(self.archive, mixed)
+            self.assertEqual(package.read_room(self.archive), mixed)
+            with self.assertRaisesRegex(ValueError, 'Mixed native'):
+                package.stage(self.output, self.archive)
+            self.assertFalse(self.destination.exists())
+        files.update(native)
+        files['SHA256SUMS'] = ('\n'.join(package.sums(files)) + '\n').encode('ascii')
+        package.write_room(self.archive, files)
+        package.stage(self.output, self.archive)
+        self.assertPayload(files)
+
     def test_source_build_exports_only_matching_files(self):
         lab = self.root / 'isolated'
         here = self.root / 'tools' / 'EngineProbe'
@@ -116,7 +154,7 @@ class CloudPackageTest(TestCase):
             target = project.parent / 'bin/Release/net48'
             target.mkdir(parents=True)
             for name in (('JoinRoom.exe',) if project.name == 'JoinRoom.csproj' else package.PROGRAM):
-                (target / name).write_bytes(b'cloud')
+                (target / name).write_bytes(b'cloud\0NativeRecall\0NativePacket\0')
             (target / 'DXVision.woven.dll').write_bytes(b'game')
             (target / 'seat-1.zip').write_bytes(b'private')
 
@@ -126,7 +164,7 @@ class CloudPackageTest(TestCase):
         server = self.root / (self.output.name + '-room.zip')
         files = package.read_room(server)
         self.assertPayload(files)
-        self.assertEqual(files['TABMP.Multiplayer.dll'], b'cloud')
+        self.assertEqual(files['TABMP.Multiplayer.dll'], b'cloud\0NativeRecall\0NativePacket\0')
         self.assertNotIn('DXVision.woven.dll', files)
         self.assertNotIn('seat-1.zip', files)
         self.assertFalse(lab.exists())

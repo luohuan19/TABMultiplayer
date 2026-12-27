@@ -117,6 +117,30 @@ internal static class OrderWarmup
         Include(typeof(Hud), "MakeSelectionSet", "CommandFromId", "MakeTarget", "IsPlacement", "SlotOf");
         Include(typeof(Builds), "SiteHasPlayerStructure", "SiteCheck", "PlacePostfix", "SiteBlocker");
         Include(typeof(OrderMarkers), "OnCommand", "OnRightClick", "Add");
+        // The first complete publication is on the critical path for every
+        // player. Compile our hot paths before opening the lobby. Do not run
+        // a dummy tick or warm the client-only loaders on the authority.
+        if (ReplayClock.Native && ReplayClock.Optimize)
+        {
+            Include(typeof(Driver), "RunTick", "RunTickBody", "LocalPassParallel", "PhysicsBefore",
+                "FinishPhysicsBefore", "BuildTiles", "InterpolatePositions", "InterpolateOne");
+            Include(typeof(Engine), "Info", "Handlers", "BuildHandlers", "UpdateSharedTile",
+                "UpdateKnownPlain", "EntityUpdateFast", "SpriteProgressZX", "FastTick");
+            Include(typeof(PhysicsStep), "Pre", "Native", "Post", "StartNative", "Join", "Finish");
+            Include(typeof(TilePhase), "EnsureWorkers", "WorkerLoop", "RunTile", "ParallelFor");
+            Include(typeof(Checksum), "Capture", "FillParallel", "Globals", "TypeHash", "StableHash");
+            Include(typeof(NativeWorld), "Write", "Pack", "CaptureBlock", "BeginPacket", "Finish");
+            Include(typeof(NativeVisual), "Capture", "CaptureSpecial", "WriteCore", "Validate");
+            Include(typeof(NativeOrders), "Capture", "CaptureQueue", "WriteCore");
+            Include(typeof(NativeColony), "Write", "WriteLayer", "WriteResearch", "WriteCreated", "StateDigest");
+            Include(typeof(NativeGrid), "Begin", "Commit", "Write");
+            Include(typeof(NativeEffects), "Write", "WriteFlights", "WriteFlashes");
+            Include(typeof(NativeEvents), "Write");
+            Include(typeof(NativeSupply), "Observe", "Finish", "Write");
+            Include(typeof(NativePower), "Write");
+            Include(typeof(NativeDispatch), "Begin", "Receipts");
+            Include(typeof(ViewDelta), "WriteMotionFramed", "WriteFramed", "WriteMotion");
+        }
         // Prepare drawing and input paths before the first real click. Compile
         // only, without mutating the selection or issuing a synthetic command.
         if (ReplayClock.SmoothSeat)
@@ -125,6 +149,23 @@ internal static class OrderWarmup
             Include(typeof(Hud), "SelectedEntities");
             Include(typeof(Feedback), "OnCommand", "OnRightClick");
             Include(typeof(OrderMarkers), "Frame", "DrawOrder", "DrawBuilding");
+            // The first native update, construction and event can all reach
+            // code paths unused during loading. Compile their entry points
+            // before admission. Never instantiate a template or play a cue.
+            if (ReplayClock.NativeSeat)
+            {
+                Include(typeof(NativeWorld), "Read", "Unpack", "Spawn", "Retire", "CheckDisplayed", "Present", "Components");
+                Include(typeof(NativeVisual), "Read");
+                Include(typeof(NativeOrders), "Read");
+                Include(typeof(NativeEvents), "Read", "Parse", "Play", "SubjectActor", "ShowWonder");
+                Include(typeof(NativeEffects), "Read", "Parse", "Play", "Mirror", "Show");
+                Include(typeof(NativeColony), "Read");
+                Include(typeof(NativeGrid), "Read", "Commit");
+                Include(typeof(NativeSupply), "Read");
+                Include(typeof(NativeGarrison), "Read");
+                Include(typeof(NativeMayors), "Read");
+                Include(typeof(NativeWarnings), "Read");
+            }
         }
         Include(typeof(ProbeRecording), "Dispatched");
         Compile(Hud.RightClick);

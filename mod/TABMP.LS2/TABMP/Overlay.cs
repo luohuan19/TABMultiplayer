@@ -48,13 +48,35 @@ public static class Overlay
 
 	public static bool Shown => _shown ?? Session.Instance?.Cfg?.ShowInfo ?? true;
 
+	// Font(string, ...) can silently substitute a Latin font. DXVision draws its
+	// own glyphs, so system fallback in the launcher doesn't help the in-game HUD.
+	private static Font OverlayFont(float px, FontStyle style)
+	{
+		if (!UiText.Chinese)
+			return new Font("Arial", px, style, GraphicsUnit.Pixel);
+
+		foreach (string name in new[] { "Microsoft YaHei UI", "Microsoft YaHei", "DengXian", "SimSun", "Noto Sans CJK SC", "WenQuanYi Micro Hei" })
+		{
+			try
+			{
+				using (FontFamily family = new FontFamily(name))
+					return new Font(family, px, family.IsStyleAvailable(style) ? style : FontStyle.Regular, GraphicsUnit.Pixel);
+			}
+			catch (ArgumentException)
+			{
+				// This family isn't installed or doesn't support the requested face.
+			}
+		}
+		return DXTextRenderer.DefaultFont;
+	}
+
 	/// <summary>Makes one text object: pixel-sized, black border, always on top, not clickable.</summary>
 	private static DXTextObject Make(float px, FontStyle style, Color color, float border, ContentAlignment align, float width, float opacity)
 	{
 		DXTextObject dXTextObject = new DXTextObject();
 		try
 		{
-			dXTextObject.TextRenderer.Font = new Font(UiText.Chinese ? "Microsoft YaHei UI" : "Arial", px, style, GraphicsUnit.Pixel);
+			dXTextObject.TextRenderer.Font = OverlayFont(px, style);
 		}
 		catch
 		{

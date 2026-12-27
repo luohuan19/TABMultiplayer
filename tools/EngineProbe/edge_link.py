@@ -1,0 +1,744 @@
+"""TLS distribution for one TABMP room with a bandwidth-limited simulation host.
+
+The engine host initiates a mutually authenticated link across the private
+network. The second node accepts players only while this link is live.
+Invitations, saves, SSH and room management stay on the original host.
+"""
+
+import argparse
+import asyncio
+import base64
+from contextlib import suppress
+from dataclasses import dataclass
+import hashlib
+import ipaddress
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import ssl
+import stat
+import struct
+import sys
+
+from edge_codec import Decoder, Encoder, MAX_ENCODED, MAX_RAW
+
+
+MAX_STREAMS = 18
+MAX_QUEUE = 2 * 1024 * 1024
+HELLO = b'TABMP-EDGE-1\n'
+REVERSE = b'TABMP-EDGE-2\n'
+ACCEPT = b'\xa5'
+HEADER = struct.Struct('!BIH')  # message, channel, payload bytes
+OPEN, READY, INPUT, RAW, SHARED, CLOSE, PULSE = range(1, 8)
+EXCEPTIONS = (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError)
+PRIVATE = ipaddress.IPv4Network('100.64.0.0/10')
+IDLE = 630
+LINK_DEAD = 15
+DRAIN_LIMIT = 8
+
+
+def note(message):
+    print('EDGE', message, file=sys.stderr, flush=True)
+
+
+def _read(directory, name):
+    path = directory / name
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+            info.st_nlink != 1 or info.st_mode & 0o077 or not 0 < info.st_size <= 16384):
+        raise ValueError('Expected a private edge configuration file')
+    return path
+
+
+@dataclass(frozen=True)
+class Profile:
+    public: str
+    edge: str
+    engine: str
+    game_port: int
+    link_port: int
+
+    @classmethod
+    def read(cls, directory):
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or
+                info.st_uid != os.getuid()):
+            raise ValueError('Expected a private edge directory')
+        raw = _read(directory, 'profile.txt').read_bytes()
+        if len(raw) > 128 or not raw.startswith(HELLO):
+            raise ValueError('Invalid edge configuration')
+        public, edge, engine, port, link, end = raw[len(HELLO):].decode('ascii').split('\n')
+        addresses = [ipaddress.IPv4Address(x) for x in (public, edge, engine)]
+        ports = [int(port), int(link)]
+        if (end or not addresses[0].is_global or addresses[0].is_multicast or addresses[0].is_reserved
+                or not all(x in PRIVATE for x in addresses[1:]) or edge == engine
+                or [str(x) for x in addresses] != [public, edge, engine]
+                or [str(n) for n in ports] != [port, link] or port == link
+                or not all(1 <= n <= 65535 for n in ports)):
+            raise ValueError('Invalid edge addresses or ports')
+        return cls(public, edge, engine, *ports)
+
+    def describe(self):
+        return f'{self.public}\n{self.edge}\n{self.game_port}\n'.encode('ascii')
+
+
+class Identity:
+    def __init__(self, directory, gateway):
+        self.profile = Profile.read(directory)
+        self.bbr = _prefer_bbr(directory)
+        self.engine_public = _public_engine(directory, self.profile)
+        cert = _read(directory, 'cert.pem')
+        key = _read(directory, 'key.pem')
+        peer = _read(directory, 'peer.pem')
+        self.peer = ssl.PEM_cert_to_DER_cert(peer.read_text(encoding='ascii'))
+        own = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding='ascii'))
+        if own == self.peer:
+            raise ValueError('The two nodes must have separate identities')
+        self.fingerprint = hashlib.sha256(own if gateway else self.peer).hexdigest().upper()
+        method = ssl.PROTOCOL_TLS_SERVER if gateway else ssl.PROTOCOL_TLS_CLIENT
+        self.context = ssl.SSLContext(method)
+        self.context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.context.load_cert_chain(cert, key, password=b'')
+        self.context.load_verify_locations(cafile=str(peer))
+        self.context.verify_mode = ssl.CERT_REQUIRED
+        if gateway:
+            self.players = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.players.minimum_version = ssl.TLSVersion.TLSv1_2
+            self.players.load_cert_chain(cert, key, password=b'')
+
+    def check(self, writer, host):
+        tls = writer.get_extra_info('ssl_object')
+        if (writer.get_extra_info('peername')[0] != host or tls is None or
+                not secrets.compare_digest(tls.getpeercert(binary_form=True), self.peer)):
+            raise ValueError('Unexpected edge peer')
+
+
+def _configure(writer):
+    writer.get_extra_info('socket').setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+def _public_engine(directory, profile):
+    """A callback address is local policy, never supplied by the remote end."""
+    try:
+        text = _read(directory, 'engine-public').read_bytes().decode('ascii').strip()
+        address = ipaddress.IPv4Address(text)
+        if (str(address) == text and text != profile.public and address.is_global
+                and not address.is_multicast and not address.is_reserved):
+            return text
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        pass
+    note('ignoring invalid engine-public preference')
+    return None
+
+
+def _prefer_bbr(directory):
+    """An optional local preference. Never change the host's default."""
+    try:
+        mode = _read(directory, 'tcp-congestion').read_bytes().strip()
+        if mode in (b'system', b'bbr'):
+            return mode == b'bbr'
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        pass
+    note('ignoring invalid tcp-congestion preference')
+    return False
+
+
+class Downstream:
+    """Measure the two sending hops separately, without recording player details."""
+
+    def __init__(self, writer, hop, bbr):
+        self.sock = writer.get_extra_info('socket')
+        self.hop = hop
+        self.resent = 0
+        self.congested = False
+        if bbr:
+            try:
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, b'bbr')
+            except (OSError, AttributeError):
+                note(f'{hop} BBR unavailable, keeping system default')
+            else:
+                note(f'{hop} BBR enabled')
+
+    def sample(self):
+        if not sys.platform.startswith('linux') or not hasattr(socket, 'TCP_INFO'):
+            return
+        # Linux tcp_info. Older kernels may return only the initial fields.
+        try:
+            info = self.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 148)
+        except (OSError, AttributeError):
+            return
+        if len(info) < 104:
+            return
+        total, = struct.unpack_from('=I', info, 100)  # tcpi_total_retrans
+        queued = struct.unpack_from('=I', info, 144)[0] if len(info) >= 148 else 0
+        delta = (total - self.resent) & 0xffffffff
+        self.resent = total
+        stalled = queued >= 65536
+        if delta or stalled or self.congested:
+            note(f'{self.hop} retrans={delta} total={total} unsent={queued}')
+        self.congested = stalled
+
+
+async def _bounded(operation, seconds, *, opening=False):
+    # On older Python versions wait_for can lose a simultaneous outer
+    # cancellation and completion. A retiring channel must never go back
+    # to reading until the next 630-second idle deadline.
+    if hasattr(asyncio, 'timeout'):
+        async with asyncio.timeout(seconds):
+            return await operation
+    job = asyncio.ensure_future(operation)
+    returned = False
+    try:
+        done, _ = await asyncio.wait([job], timeout=seconds)
+        if not done:
+            raise asyncio.TimeoutError()
+        result = job.result()
+        returned = True
+        return result
+    finally:
+        if not job.done():
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+        if not returned and not job.cancelled() and job.exception() is None and opening:
+            # A TCP connection may be established in the same loop turn
+            # in which its owner is cancelled. Never leave it to finalizers.
+            await _close(job.result()[1])
+
+
+async def _close(writer):
+    if writer is None:
+        return
+    writer.close()
+    try:
+        await _bounded(writer.wait_closed(), 1)
+    except (OSError, asyncio.TimeoutError):
+        writer.transport.abort()
+
+
+async def _cancel(jobs):
+    jobs = list(jobs)
+    for job in jobs:
+        job.cancel()
+    await asyncio.gather(*jobs, return_exceptions=True)
+
+
+class Channel:
+    """Bounded independent writer. A slow seat never blocks the link reader."""
+
+    def __init__(self):
+        self.queue = asyncio.Queue(384)
+        self.queued = 0
+        self.downstream = None
+        self.opened = False
+        self.closed = False
+        self.task = None
+
+    def offer(self, payload):
+        if self.closed:
+            return
+        if self.queue.full() or self.queued + len(payload) > MAX_QUEUE:
+            self.closed = True
+            self.task.cancel()
+            return
+        self.queued += len(payload)
+        self.queue.put_nowait(payload)
+        if not payload:
+            self.closed = True
+
+    async def flush(self, writer):
+        while True:
+            payload = await self.queue.get()
+            if not payload:
+                return
+            self.queued -= len(payload)
+            writer.write(payload)
+            await _bounded(writer.drain(), DRAIN_LIMIT)
+
+
+class Link:
+    """One ordered history per link and independent duplex channels per seat.
+
+    Only game bytes from the fixed loopback bridge can enter the history.
+    Player input, bootstrap, tickets and the first bytes of each connection
+    are always separate. Never wait for another seat to receive a full frame.
+    """
+
+    def __init__(self, reader, writer, *, target=None, bbr=False):
+        self.reader, self.writer, self.target = reader, writer, target
+        self.engine = target is not None
+        self.codec = Encoder() if self.engine else Decoder()
+        self.channels = {}
+        self.highest = 0
+        self.raw = self.encoded = self.connections = 0
+        self.stopping = False
+        _configure(writer)
+        self.bbr = bbr
+        self.downstream = Downstream(writer, 'engine-to-edge', bbr) if self.engine else None
+
+    def send(self, kind, key=0, data=b''):
+        if self.stopping:
+            raise ConnectionError('Edge link closed')
+        try:
+            self.writer.write(HEADER.pack(kind, key, len(data)) + data)
+        except Exception:
+            # Never leave a missing dictionary entry on an otherwise live link.
+            self.writer.transport.abort()
+            raise
+
+    async def pulse(self):
+        while True:
+            await asyncio.sleep(4)
+            self.send(PULSE)
+            if self.downstream:
+                self.downstream.sample()
+            else:
+                for channel in self.channels.values():
+                    if channel.downstream:
+                        channel.downstream.sample()
+            await _bounded(self.writer.drain(), DRAIN_LIMIT)
+
+    async def forward(self, key, reader):
+        prefix = 1024
+        while True:
+            block = await _bounded(reader.read(MAX_RAW), IDLE)
+            if not block:
+                return
+            if self.engine:
+                self.raw += len(block)
+                if prefix:
+                    n = min(prefix, len(block))
+                    self.send(RAW, key, block[:n])
+                    self.encoded += HEADER.size + n
+                    block = block[n:]
+                    prefix -= n
+                if block:
+                    # No await between encoding and write. The peer must
+                    # decode these records in precisely the same order.
+                    if len(block) >= 128:
+                        coded = self.codec.encode(block)
+                        self.send(SHARED, key, coded)
+                    else:
+                        coded = block
+                        self.send(RAW, key, coded)
+                    self.encoded += HEADER.size + len(coded)
+            else:
+                self.send(INPUT, key, block)
+            await _bounded(self.writer.drain(), DRAIN_LIMIT)
+
+    async def run_channel(self, key, channel, reader=None, writer=None):
+        jobs = []
+        try:
+            if self.engine:
+                reader, writer = await _bounded(
+                    asyncio.open_connection('127.0.0.1', self.target, family=socket.AF_INET), 3, opening=True)
+                _configure(writer)
+                channel.opened = True
+                self.send(READY, key)
+            else:
+                self.send(OPEN, key)
+                # No client data reaches the engine before this handshake.
+                marker = await _bounded(channel.queue.get(), 4)
+                if marker != ACCEPT:
+                    return
+                channel.queued -= 1
+                writer.write(marker)
+                await _bounded(writer.drain(), DRAIN_LIMIT)
+            self.connections += 1
+            jobs = [asyncio.create_task(channel.flush(writer)),
+                    asyncio.create_task(self.forward(key, reader))]
+            await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+        except EXCEPTIONS:
+            pass
+        finally:
+            self.channels.pop(key, None)
+            if channel.downstream:
+                channel.downstream.sample()
+            if not self.stopping:
+                with suppress(OSError):
+                    self.send(CLOSE, key)
+            await _cancel(jobs)
+            if self.engine:
+                await _close(writer)
+
+    async def accept_player(self, reader, writer, token, *, via='local'):
+        supplied = await _bounded(reader.readexactly(32), 5)
+        if (not secrets.compare_digest(token, supplied) or self.stopping or
+                len(self.channels) >= MAX_STREAMS or self.highest == 0xffffffff):
+            return
+        self.highest += 1
+        key = self.highest
+        channel = self.channels[key] = Channel()
+        channel.task = asyncio.current_task()
+        channel.downstream = Downstream(writer, f'edge-to-player path={via} channel={key}', self.bbr)
+        await self.run_channel(key, channel, reader, writer)
+
+    async def receive(self):
+        while True:
+            header = await _bounded(self.reader.readexactly(HEADER.size), LINK_DEAD)
+            kind, key, size = HEADER.unpack(header)
+            if kind == PULSE and not key and not size:
+                continue
+            if not key or size > MAX_ENCODED:
+                raise ValueError('Invalid edge header')
+            if self.engine and kind == OPEN and not size:
+                if key != self.highest + 1:
+                    raise ValueError('Invalid edge channel number')
+                self.highest = key
+                if len(self.channels) >= MAX_STREAMS:
+                    self.send(CLOSE, key)
+                else:
+                    channel = self.channels[key] = Channel()
+                    channel.task = asyncio.create_task(self.run_channel(key, channel))
+                continue
+            if key > self.highest:
+                raise ValueError('Unopened edge channel')
+            channel = self.channels.get(key)
+            if kind == CLOSE and not size:
+                if channel is not None:
+                    channel.offer(b'')
+                continue
+            if not self.engine and kind == READY and not size:
+                if channel is not None:
+                    if channel.opened:
+                        raise ValueError('Duplicate edge ready')
+                    channel.opened = True
+                    channel.offer(ACCEPT)
+                continue
+            if (not size or kind not in ((INPUT,) if self.engine else (SHARED, RAW))
+                    or (size > MAX_RAW and kind != SHARED)):
+                raise ValueError('Invalid edge record')
+            block = await _bounded(self.reader.readexactly(size), LINK_DEAD)
+            # Decode even if the destination has disconnected. A later
+            # record for another channel can still reference these bytes.
+            if kind == SHARED:
+                block = self.codec.decode(block)
+            if channel is not None:
+                if not channel.opened:
+                    raise ValueError('Unconfirmed edge channel')
+                channel.offer(block)
+
+    async def run(self):
+        jobs = [asyncio.create_task(self.receive()), asyncio.create_task(self.pulse())]
+        try:
+            done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            self.stopping = True
+            await _cancel(jobs)
+            await _cancel(ch.task for ch in self.channels.values())
+            self.channels.clear()
+            if self.engine:
+                self.downstream.sample()
+                note(f'sessions={self.connections} raw={self.raw} encoded={self.encoded}')
+
+
+async def _server_stream(client, context, timeout=5):
+    # The distribution node is always the TLS server, even when it initiated
+    # the underlying TCP connection. Keep the existing certificate purposes.
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    protocol = asyncio.StreamReaderProtocol(reader)
+    client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    transport, _ = await loop.connect_accepted_socket(
+        lambda: protocol, client, ssl=context, ssl_handshake_timeout=timeout)
+    return reader, asyncio.StreamWriter(transport, protocol, reader, loop)
+
+
+class Listener:
+    """Bound handshakes as well as established channels on an explicit IPv4."""
+
+    def __init__(self, address, port, context, handler, limit, peer=None):
+        self.active = set()
+        self.context, self.handler, self.peer = context, handler, peer
+        self.slots = asyncio.Semaphore(limit)
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.socket.bind((address, port))
+            self.socket.listen(limit)
+            self.socket.setblocking(False)
+        except BaseException:
+            self.socket.close()
+            raise
+
+    async def serve(self, client):
+        writer = None
+        try:
+            reader, writer = await _server_stream(client, self.context)
+            await self.handler(reader, writer)
+        except EXCEPTIONS:
+            pass
+        finally:
+            if writer is None:
+                client.close()
+            else:
+                await _close(writer)
+
+    def retired(self, task):
+        self.active.discard(task)
+        self.slots.release()
+        if not task.cancelled() and task.exception() is not None:
+            note('connection failed')
+
+    async def accept(self):
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                await self.slots.acquire()
+                client, peer = await loop.sock_accept(self.socket)
+                if self.peer and self.peer != peer[0]:
+                    client.close()
+                    self.slots.release()
+                    continue
+                task = asyncio.create_task(self.serve(client))
+                self.active.add(task)
+                task.add_done_callback(self.retired)
+        finally:
+            self.socket.close()
+            await _cancel(self.active)
+
+
+class Gateway:
+    """The public-facing service holds no map, seat file or room password."""
+
+    def __init__(self, identity, bind):
+        self.identity, self.bind = identity, bind
+        self.current = None
+
+    async def attach(self, reader, writer):
+        cfg = self.identity.profile
+        self.identity.check(writer, cfg.engine)
+        if self.current is not None:
+            return
+        # Validate both ends' advertised endpoints before releasing the ticket.
+        expected = HELLO + cfg.describe()
+        data = await _bounded(reader.readexactly(len(expected) + 32), 5)
+        if self.current is not None:
+            return
+        token = data[len(expected):]
+        if data.startswith(expected):
+            await self.room(reader, writer, token, 'netbird')
+        elif self.identity.engine_public and data.startswith(REVERSE + cfg.describe()):
+            # Only a mutually authenticated engine can request this. The
+            # address is fixed by the administrator on both ends. The four
+            # bytes below are an assertion, never a connection destination.
+            check = await _bounded(reader.readexactly(4), 2)
+            if check != ipaddress.IPv4Address(self.identity.engine_public).packed:
+                return
+            await self.callback(writer, token)
+
+    async def callback(self, control, token):
+        cfg, engine = self.identity.profile, self.identity.engine_public
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        writer = None
+        try:
+            client.setblocking(False)
+            client.bind((self.bind, 0))
+            await _bounded(asyncio.get_running_loop().sock_connect(client, (engine, cfg.game_port)), 2)
+            control.write(ACCEPT)
+            await _bounded(control.drain(), 1)
+            reader, writer = await _server_stream(client, self.identity.context, 3)
+            self.identity.check(writer, engine)
+            expected = HELLO + cfg.describe() + token
+            if not secrets.compare_digest(await _bounded(reader.readexactly(len(expected)), 3), expected):
+                return
+            control.close()
+            await self.room(reader, writer, token, 'public')
+        finally:
+            if writer is None:
+                client.close()
+            else:
+                await _close(writer)
+
+    async def room(self, reader, writer, token, route):
+        if self.current is not None:
+            return
+        cfg = self.identity.profile
+        note('data path=' + route)
+        mux = self.current = Link(reader, writer, bbr=self.identity.bbr)
+        listeners, jobs = [], []
+
+        async def seat(client, outgoing):
+            local = outgoing.get_extra_info('sockname')
+            via = 'netbird' if local and local[0] == cfg.edge else 'public'
+            await mux.accept_player(client, outgoing, token, via=via)
+
+        try:
+            for ip in (cfg.edge, self.bind):
+                listeners.append(Listener(ip, cfg.game_port, self.identity.players, seat, MAX_STREAMS))
+            jobs = [asyncio.create_task(listener.accept()) for listener in listeners]
+            writer.write(ACCEPT)
+            await _bounded(writer.drain(), 3)
+            note('room ready')
+            jobs.append(asyncio.create_task(mux.run()))
+            done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            mux.stopping = True
+            for listener in listeners:
+                listener.socket.close()
+            await _cancel(jobs)
+            self.current = None
+            note('room closed')
+
+    async def serve(self):
+        cfg = self.identity.profile
+        listener = Listener(cfg.edge, cfg.link_port, self.identity.context, self.attach, 3, cfg.engine)
+        note('waiting for paired engine')
+        await listener.accept()
+
+
+class Engine:
+    """Keep the original host reachable even if the distribution node is down."""
+
+    def __init__(self, identity, target):
+        self.identity, self.target = identity, target
+        self.token = secrets.token_bytes(32)
+        self.job = None
+        self.online = asyncio.Event()
+        self.current = None
+
+    def ticket(self):
+        return (self.identity.profile.describe() + self.identity.fingerprint.encode('ascii') + b'\n'
+                + base64.b64encode(self.token) + b'\n')
+
+    async def _control(self):
+        cfg = self.identity.profile
+        return await _bounded(asyncio.open_connection(
+            cfg.edge, cfg.link_port, ssl=self.identity.context, ssl_handshake_timeout=3,
+            local_addr=(cfg.engine, 0), server_hostname='tabmp-room', family=socket.AF_INET), 4, opening=True)
+
+    async def _accept(self, listener):
+        # The room has not admitted players yet. Stop consuming the socket
+        # before publishing invitations. No public listener stays reserved
+        # for control connections once the room is running.
+        loop = asyncio.get_running_loop()
+        while True:
+            client, peer = await loop.sock_accept(listener)
+            if peer[0] == self.identity.profile.public:
+                break
+            client.close()
+            await asyncio.sleep(0)
+        try:
+            return await _bounded(asyncio.open_connection(
+                sock=client, ssl=self.identity.context, ssl_handshake_timeout=3,
+                server_hostname='tabmp-room'), 4, opening=True)
+        except BaseException:
+            client.close()
+            raise
+
+    async def connect(self, listener=None):
+        cfg = self.identity.profile
+        reader, writer = await self._control()
+        try:
+            self.identity.check(writer, cfg.edge)
+            if listener is not None:
+                writer.write(REVERSE + cfg.describe() + self.token +
+                             ipaddress.IPv4Address(self.identity.engine_public).packed)
+                await _bounded(writer.drain(), 2)
+                if await _bounded(reader.readexactly(1), 3) != ACCEPT:
+                    raise ValueError('Public route not confirmed')
+                control = writer
+                reader, writer = await _bounded(self._accept(listener), 5, opening=True)
+                # Only the new, separately authenticated data stream is
+                # retained. Its lifetime is independent of the rendezvous.
+                control.close()
+                self.identity.check(writer, cfg.public)
+            writer.write(HELLO + cfg.describe() + self.token)
+            await _bounded(writer.drain(), 3)
+            if await _bounded(reader.readexactly(1), 4) != ACCEPT:
+                raise ValueError('Distribution node did not confirm')
+            note('data path=' + ('public' if listener is not None else 'netbird'))
+            return Link(reader, writer, target=self.target, bbr=self.identity.bbr)
+        except BaseException:
+            await _close(writer)
+            raise
+
+    async def hold(self, link):
+        delay = 0.25
+        while True:
+            if link is not None:
+                self.current = link
+                self.online.set()
+                note('link ready')
+                try:
+                    with suppress(*EXCEPTIONS):
+                        await link.run()
+                finally:
+                    self.online.clear()
+                    self.current = None
+                    await _close(link.writer)
+                    link = None
+            await asyncio.sleep(delay)
+            try:
+                link = await self.connect()
+                delay = 0.25
+            except EXCEPTIONS:
+                delay = min(5, delay * 2)
+
+    async def start(self, *, listener=None, public=None):
+        link = None
+        if (listener is not None and public is not None and public == self.identity.engine_public
+                and listener.getsockname()[1] == self.identity.profile.game_port and hasattr(asyncio, 'timeout')):
+            try:
+                # Bound this first attempt so a blocked public port cannot
+                # consume the room's start deadline. On a later outage hold()
+                # dials over the private path without touching the listener.
+                listener.listen(MAX_STREAMS)
+                listener.setblocking(False)
+                async with asyncio.timeout(7):
+                    link = await self.connect(listener)
+            except EXCEPTIONS:
+                note('public path unavailable, trying NetBird')
+        if link is None:
+            link = await self.connect()
+        self.job = asyncio.create_task(self.hold(link))
+        try:
+            await self.online.wait()
+        except BaseException:
+            await self.close()
+            await _close(link.writer)
+            raise
+
+    async def close(self):
+        if self.job is not None:
+            await _cancel([self.job])
+            self.job = None
+
+
+async def run(directory, bind):
+    ip = ipaddress.IPv4Address(bind)
+    if ip.is_unspecified or ip.is_multicast or ip.is_reserved or str(ip) != bind:
+        raise ValueError('Expected an explicit local interface')
+    gateway = Gateway(Identity(directory, True), bind)
+    if bind == gateway.identity.profile.edge:
+        raise ValueError('Player interfaces must differ')
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, asyncio.current_task().cancel)
+    with suppress(asyncio.CancelledError):
+        await gateway.serve()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=['serve'])
+    parser.add_argument('--identity', type=Path, required=True)
+    parser.add_argument('--bind', required=True, help='Local IPv4 for the public-facing interface')
+    args = parser.parse_args()
+    try:
+        asyncio.run(run(args.identity, args.bind))
+    except (OSError, ValueError):
+        parser.exit(1, 'Check the paired identity, private network and listening addresses.\n')
+
+
+if __name__ == '__main__':
+    main()

@@ -118,6 +118,54 @@ static partial class Program
         Require(ballot.Decide(2, NoTie).Player == 2 && ballot.SecondCount == 0);
     }
 
+    static void SixSeatElections()
+    {
+        var pair = new[] { MayorPayload(), MayorPayload(index: 1) };
+        var votes = new NetCommand[6, 2];
+        for (int i = 0; i < 6; ++i)
+        for (int pick = 0; pick < 2; ++pick)
+            votes[i, pick] = new NetCommand {
+                Player = (byte)(i + 1), Kind = (ushort)CmdKind.ChooseMayor, Data = pair[pick]
+            };
+
+        // Each seat can be waiting, voting for A or voting for B. A player
+        // may have left after casting a vote, leaving a hole in the roster.
+        for (int code = 0; code < 729; ++code) // 3^6
+        for (int active = 0; active < 64; ++active)
+        for (int tie = 0; tie < 2; ++tie)
+        {
+            void Check(bool ok)
+            {
+                if (!ok) throw new Exception($"Mayor votes={code}, active={active}, coin={tie}");
+            }
+            var ballot = new MayorBallot(pair[0], pair[1]);
+            int first = 0, second = 0, voted = 0, flips = 0;
+            bool waiting = active == 0;
+            for (int i = 0, digits = code; i < 6; ++i, digits /= 3)
+            {
+                int pick = digits % 3 - 1;
+                bool present = (active & (1 << i)) != 0;
+                if (pick < 0) { waiting |= present; continue; }
+                voted |= 1 << i;
+                if (present && pick == 0) ++first;
+                if (present && pick == 1) ++second;
+                Check(ballot.Cast(votes[i, pick]) && ballot.Cast(votes[i, 1 - pick]));
+            }
+            Check(ballot.Voted == voted);
+            var result = ballot.Decide(active, () => { ++flips; return tie; });
+            if (waiting)
+            {
+                Check(result == null && flips == 0);
+                continue;
+            }
+            int winner = first == second ? tie : first > second ? 0 : 1;
+            Check(result != null && result.Data[0] == winner && (active & (1 << (result.Player - 1))) != 0);
+            Check(ballot.FirstCount == first && ballot.SecondCount == second);
+            Check(ballot.Decide(active, () => throw new Exception("Second mayor decision")) == null);
+            Check(flips == (first == second ? 1 : 0));
+        }
+    }
+
     static void MayorCodec()
     {
         var first = MayorPayload();
@@ -351,6 +399,13 @@ static partial class Program
         Pacing();
         SeatPacingTests.Run();
         SeatFrameTests.Run();
+        FrozenStatsTests.Run();
+        NativePacketTests.Run();
+        NativeFanoutTests.Run();
+        NativeReturnTests.Run();
+        NativeDrainRecoveryTests.Run();
+        NativeRecoveryTests.Run();
+        NativeSocialTests.Run();
         SeatFrameLimiterTests.Run();
         SeatInterpolationTests.Run();
         EntityTests.Run();
@@ -359,6 +414,7 @@ static partial class Program
         RoomChecks();
         MayorCodec();
         MayorElections();
+        SixSeatElections();
         RoomPasswordTests.Run();
         VoteHeartbeats();
         DesktopSeats();

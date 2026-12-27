@@ -266,7 +266,10 @@ internal static class SeatPacingTests
             Check(now - start >= (fps == 0 ? 0 : 1000.0 / fps) - .001, "bypassed the limiter");
             clock.RenderStarted(now);
         }
-        Check(180000 / now >= 80, "lost high-refresh request cadence");
+        // The first isolated input costs 14 ms even at a 12.5 ms cap.
+        // Every subsequent paint should meet that cap without drift.
+        if (fps == 80) Check(Math.Abs(now - (14 + 179 * 12.5)) < .001, "80 FPS input cadence drifted");
+        else Check(180000 / now >= 80, "lost high-refresh request cadence");
     }
 
     static void AfterHitch(int fps)
@@ -420,11 +423,11 @@ internal static class SeatPacingTests
     {
         IrregularSlowPoses();
         UnevenPoses();
-        foreach (int fps in new[] { 0, 60, 90, 120 }) ContinuousDrag(fps);
+        foreach (int fps in new[] { 0, 60, 80, 90, 120 }) ContinuousDrag(fps);
         foreach (int fps in new[] { 30, 60, 90 })
             foreach (int tps in new[] { 11, 15, 22, 30 }) SlowPoses(fps, tps);
         PaintDuringInput();
-        foreach (int fps in new[] { 0, 90, 120 }) FastInput(fps);
+        foreach (int fps in new[] { 0, 80, 90, 120 }) FastInput(fps);
         foreach (int fps in new[] { 50, 80, 120 }) AfterHitch(fps);
         Boundaries();
         foreach (int fps in new[] { 60, 75, 80, 90, 120, 144 })

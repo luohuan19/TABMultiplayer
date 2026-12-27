@@ -158,11 +158,79 @@ internal static class SeatFrameTests
         stats.Stop();
     }
 
+    static void NativeTimings()
+    {
+        var stats = new SeatFrameStats();
+        double now = 0;
+        stats.NativeDrawn(true, false);
+        stats.Begin(now, 0, 0);
+        void Frame(bool focused = true)
+        {
+            using (stats.Measure(SeatFrameStats.Part.NativeCheck)) { }
+            using (stats.Measure(SeatFrameStats.Part.NativeRead)) { }
+            using (stats.Measure(SeatFrameStats.Part.NativePresent)) { }
+            using (stats.Measure(SeatFrameStats.Part.NativeHud)) { }
+            stats.Took(2);
+            stats.NativeApplied(100, 200, 300, 12, 16);
+            stats.Took(1);
+            stats.NativeApplied(200, 300, 400, 8, 20);
+            stats.EndDriver(now + 3);
+            stats.EndOverlay(now + 4);
+            stats.NativeDrawn(true, false);
+            SeatFrameStats.ObserveFocus(focused);
+            stats.Begin(now += 20, 0, 4);
+        }
+        for (int i = 0; i < 128; i++) Frame();
+        stats.ResetWindow();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 100; i++) Frame();
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        if (bytes != 0) throw new Exception("Native frame timers allocated " + bytes + " bytes");
+        var peak = stats.Peak.Native;
+        if (peak.Changed != 20 || peak.Moving != 20 || peak.Poses != 300 ||
+            peak.Models != 500 || peak.World != 700 || peak.Check < 0 || peak.Read < 0 ||
+            !stats.Peak.Detail().Contains("nativeChanged=20 nativeMoving=20"))
+            throw new Exception("Lost native timings across a multi-tick desktop interval");
+        string Active(double fps = 50) => stats.NativeWindow(fps, 30, 42.2, 0, true);
+        var first = Active();
+        if (!first.Contains("nativeActive=1 ") || !first.Contains("fgLow=50.0/30.0/42.2/0/1 ") ||
+            !first.Contains("nativeWindowMs=2000.0 ") || !first.Contains("fgWindow=2000.0/100/20.0 ") ||
+            !first.Contains("fgLoad=300/2/4/20/20"))
+            throw new Exception("Incomplete foreground diagnostics: " + first);
+        stats.ResetWindow();
+        Frame(false);
+        Frame();
+        if (!Active(12).Contains("nativeActive=0 ") || !Active(12).Contains("fgLow=50.0/"))
+            throw new Exception("Lost-focus frame entered active statistics");
+        stats.ResetWindow();
+        stats.Begin(now += 100, 0, 3);
+        Frame();
+        if (!Active(10).Contains("nativeActive=0 ") || !Active(10).Contains("fgLow=50.0/"))
+            throw new Exception("Skipped draw counted as foreground");
+        stats.ResetWindow();
+        stats.NativeDrawn(true, false);
+        stats.Begin(now += 12.5, 0, 2);
+        if (!Active(80).Contains("nativeMaxChanged=0 nativeMaxMoving=0 nativeMaxSteps=0") ||
+            !Active(80).Contains("nativeWindowMs=12.5 ") || !Active(80).Contains("fgWindow=2000.0/100/20.0 ") ||
+            !Active(80).Contains("fgLow=50.0/"))
+            throw new Exception("Frame window survived reset or slow window was discarded");
+        stats.ResetWindow();
+        foreach (var dt in new[] { 10.0, 13.0, 11.0, 12.0, 1400.0 })
+        {
+            stats.NativeDrawn(true, false);
+            stats.Begin(now += dt, 0, 0);
+        }
+        if (!Active(3.5).Contains("fgWindow=1446.0/5/12.0 fgFrame=1400.0/1400.0/1400.0/1"))
+            throw new Exception("An isolated stall hid the typical frame interval");
+        stats.Stop();
+    }
+
     internal static void Run()
     {
         FramePercentiles();
         LongRenderGap();
         InputBetweenRenders();
+        NativeTimings();
         var stats = new SeatFrameStats();
         // Loading and the tick-zero barrier must not appear as bad frames.
         stats.Begin(9000, 1, 1);

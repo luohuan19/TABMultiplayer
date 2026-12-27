@@ -28,9 +28,13 @@ class SnapshotHooks(TestCase):
         self.before = self.sync.read_text()
         self.metadata = self.deep.read_text()
 
-    def test_only_plain_field_encoding_changes(self):
+    def test_only_capture_field_encoding_changes(self):
         prepare_snapshot.apply(self.lab)
         after = self.sync.read_text()
+        hook = 'array = CloudSnapshot.Field(fieldInfo.GetValue(obj));'
+        self.assertEqual(after.count(hook), 1)
+        self.assertIn(hook, section(after, 'private static void WriteDeep(', 'private static List<(int, byte[])> ReadDeepBlobs'))
+        after = after.replace(hook, 'array = DeepState.Bytes(fieldInfo.GetValue(obj));')
         start, end = 'using (MemoryStream valueStream', 'bw.Flush();'
         self.assertEqual(self.before.split(start)[0], after.split('long lengthAt =')[0])
         self.assertEqual(self.before.split(end, 1)[1], after.split(end, 1)[1])
@@ -39,6 +43,20 @@ class SnapshotHooks(TestCase):
         self.assertIn('bw.Write(memoryStream2.GetBuffer(), 0, checked((int)memoryStream2.Length));', after)
         self.assertEqual(self.metadata.split('FieldInfo[] BehaviourFields(Type t)')[1],
                          self.deep.read_text().split('FieldInfo[] SelectBehaviourFields(Type t)')[1])
+
+    @skipUnless(shutil.which('dotnet'), 'Requires .NET SDK')
+    def test_atlas_rejection_uses_actual_leaf_marker(self):
+        # Exercise the real writer's arrays, dictionaries, lists and sets.
+        # Only the two atlas leaf encodings are stand-ins for the engine.
+        containers = section(self.metadata, 'else if (v is Array', 'else if (v is DXBehaviourData')
+        project = self.lab / 'atlas'
+        project.mkdir()
+        (project / 'Test.csproj').write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
+            '<OutputType>Exe</OutputType><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
+        (project / 'Test.cs').write_text(ATLAS.replace('// CONTAINERS', containers))
+        shutil.copyfile(Path(__file__).with_name('CloudSnapshot.cs'), project / 'CloudSnapshot.cs')
+        subprocess.run(['dotnet', 'run', '--configuration', 'Release'], cwd=project, check=True, timeout=90)
 
     def test_unrecognized_layout_leaves_sources_untouched(self):
         self.deep.write_text(self.metadata.replace('BehaviourFields(Type t)', 'Changed(Type t)'))
@@ -121,6 +139,88 @@ class Test {
             if (!Encode(fields, true).SequenceEqual(Encode(fields, false)))
                 throw new Exception($"Snapshot byte mismatch for {fields.Count} fields");
         });
+    }
+}
+'''
+
+
+ATLAS = r'''
+using System;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Collections;
+using System.Collections.Generic;
+using DXVision;
+using TABMP.Sim;
+using Atlas = System.Collections.Generic.Dictionary<int, System.Collections.Generic.Dictionary<int, System.Collections.Generic.List<DXVision.DXAtlasImageInfo>>>;
+using Angles = System.Collections.Generic.Dictionary<int, System.Collections.Generic.List<DXVision.DXAtlasImageInfo>>;
+
+namespace DXVision
+{
+    public sealed class DXAtlasImageInfo
+    {
+        public int Id;
+    }
+}
+namespace TABMP.Sim
+{
+    static class DeepState
+    {
+        [ThreadStatic] internal static int visited;
+        static bool IsSet(Type t) => t.IsGenericType && t.GetGenericTypeDefinition()==typeof(HashSet<>);
+        static void WriteType(BinaryWriter w, Type t) => w.Write(t.FullName);
+        internal static byte[] Bytes(object v, int depth=0)
+        {
+            using var buffer = new MemoryStream();
+            using var writer = new BinaryWriter(buffer);
+            Write(writer,v,depth);
+            return buffer.ToArray();
+        }
+        static void Write(BinaryWriter w, object v, int depth)
+        {
+            Type type = v?.GetType();
+            if (v == null) w.Write((byte)0);
+            else if (v is int n) { w.Write((byte)1); w.Write(n); }
+            else if (v is DXAtlasImageInfo atlas)
+            {
+                visited++;
+                if (depth == 3 && atlas.Id < 0) w.Write((byte)9);
+                else { w.Write((byte)1); w.Write(atlas.Id); }
+            }
+            // CONTAINERS
+            else throw new Exception(type.FullName);
+        }
+    }
+}
+class Test
+{
+    class Derived<T> : List<T> {}
+    static void Same(object value, int visits = -1)
+    {
+        var before = DeepState.Bytes(value);
+        DeepState.visited = 0;
+        var after = CloudSnapshot.Field(value);
+        if (!before.SequenceEqual(after)) throw new Exception("Snapshot bytes changed");
+        if (visits >= 0 && visits != DeepState.visited) throw new Exception("Unexpected atlas traversal");
+    }
+    static void Main()
+    {
+        Same(null); Same(42);
+        Same(new Atlas());
+        Same(new Atlas { [0]=null, [1]=new Angles { [0]=new(), [1]=null, [2]=new(){null,null} } });
+        var frame = new DXAtlasImageInfo { Id = -1 };
+        var list = Enumerable.Repeat(frame,1732).ToList();
+        var map = new Atlas { [1] = null, [2] = new Angles { [0]=null, [1]=new(), [2]=list } };
+        Same(map, 1);
+        frame.Id = 123;
+        Same(map);
+        frame.Id = -1;
+        Same(map, 1); // Recheck after mutation. Never reuse an earlier field's classification.
+        Same(new Atlas { [0]=new Angles { [0]=new Derived<DXAtlasImageInfo> { frame, frame } } }, 2);
+        Same(new Angles { [2]=list }); // A different nesting depth has different leaf rules.
+        Parallel.For(0,128,i => Same(new Atlas { [3]=new Angles { [1]=new(){
+            null, new DXAtlasImageInfo { Id = i % 3 - 1 }, frame } } }));
     }
 }
 '''

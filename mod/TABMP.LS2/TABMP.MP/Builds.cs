@@ -65,7 +65,7 @@ public static class Builds
 		_costOf = G.M("ZX.ZXResourcesCost::smethod_2", typeof(Type));
 		_refund = G.M("ZX.ZXLevelState::method_75");
 		h.Patch(G.M("ZX.Commands.ZXCommand::method_19"), null, null, null, new HarmonyMethod(typeof(Builds), "Method19_Finalizer"));
-		h.Patch(original, null, null, null, new HarmonyMethod(typeof(Builds), "Method19_Finalizer"));
+		h.Patch(original, null, null, null, new HarmonyMethod(typeof(Builds), "Place_Finalizer"));
 		_targetArea = G.M("ZX.Commands.ZXCommandTarget::method_6");
 		_params = G.M("ZX.Entities.ZXEntity::method_22");
 		try
@@ -200,13 +200,23 @@ public static class Builds
 	}
 
 	/// <summary>Counts nested placement calls; the outermost one resets the failure flag.</summary>
-	private static void PlacePrefix()
+	private static void PlacePrefix(out int __state)
 	{
+		__state = _inPlace;
 		_inPlace++;
 		if (_inPlace == 1)
 		{
 			_failed = false;
 		}
+	}
+
+	// Harmony skips the postfix when a placement throws. Restore this call's
+	// entry depth even if an outer placement catches the error and retries.
+	private static Exception Place_Finalizer(Exception __exception, int __state)
+	{
+		_inPlace = __state;
+		if (_inPlace == 0) _failed = false;
+		return Method19_Finalizer(__exception);
 	}
 
 	/// <summary>

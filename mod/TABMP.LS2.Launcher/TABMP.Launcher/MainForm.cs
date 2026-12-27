@@ -1336,6 +1336,23 @@ internal sealed partial class MainForm : Form
 		_s = settings;
 		_s.Engine = "woven";
 		Text = (UiText.Chinese ? "亿万僵尸 · 非官方多人联机 Mod" : ModInfo.ProductName) + " " + ModInfo.DisplayVersion;
+		// The regular LAN mod and the cloud protocol have separate versions.
+		// Read only the executable resource, without loading a second assembly.
+		try
+		{
+			string room = Path.Combine(modDir, "CloudRoom", "JoinRoom.exe");
+			if (File.Exists(room))
+			{
+				var version = FileVersionInfo.GetVersionInfo(room);
+				if (version.ProductName == "TABMP Cloud Room" && version.FileMajorPart >= 4)
+					Text += $" · {Txt.CloudRoom} v{version.FileMajorPart}.{version.FileMinorPart}";
+			}
+		}
+		catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
+			error is System.ComponentModel.Win32Exception || error is ArgumentException)
+		{
+			// Keep the launcher available if the optional component is unreadable.
+		}
 		Invite.RegisterLinkType(_exe);
 		Updater.CleanOld(modDir);
 		SuspendLayout();
@@ -1922,10 +1939,17 @@ internal sealed partial class MainForm : Form
 			};
 			// Read the current selection on click. The About page can change it.
 			if (GameFolder.IsGameDir(_gameDir))
-				start.Arguments = "--game-dir \"" + GameFolder.Normalize(_gameDir) + "\"";
+			{
+				string path = GameFolder.Normalize(_gameDir);
+				if (path.EndsWith(":")) path += "\\.";
+				start.Arguments = "--game-dir \"" + path + "\"";
+			}
 			SaveSettings();
 			CloudOptions(start, _s, _info.SaveDir);
-			start.EnvironmentVariables["TABMP_CLOUD_MAP_TEXT"] = string.Join(" · ", _gTheme.Text, _gDur.Text, _gPop.Text);
+			string map = string.Join(" · ", _gTheme.Text, _gDur.Text, _gPop.Text);
+			if (_s.MapScale > 1.0)
+				map += " · " + string.Join(" · ", _gZSpread.Text, _gZTypes.Text, _gZExtras.Text);
+			start.EnvironmentVariables["TABMP_CLOUD_MAP_TEXT"] = map;
 			using Process client = Process.Start(start);
 		}
 		catch (Exception error)
@@ -1944,9 +1968,23 @@ internal sealed partial class MainForm : Form
 		var env = start.EnvironmentVariables;
 		foreach (string key in env.Keys.Cast<string>().Where(k => k.StartsWith("TABMP_CLOUD_", StringComparison.OrdinalIgnoreCase)).ToArray())
 			env.Remove(key);
+		// A diagnostic shell may have selected the old replay protocol.
+		// A normal cloud launch always follows the installed room package.
+		env["TABMP_NATIVE_ROOM"] = "1";
 		void Number(string key, int value) => env["TABMP_CLOUD_" + key] = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
 		env["TABMP_CLOUD_WINDOW"] = string.IsNullOrEmpty(config.Window) ? "game" : config.Window;
+		env["TABMP_CLOUD_ROLE"] = settings.Hosting ? "host" : "join";
 		if (!string.IsNullOrEmpty(config.Password)) env["TABMP_CLOUD_PASSWORD"] = config.Password;
+		// The desktop seat is launched with --auto in a fresh folder. Pass
+		// presentation choices separately from map generation and room rules.
+		env["TABMP_CLOUD_PLAYER"] = config.PlayerName ?? "";
+		Number("SHOW_MOVE", config.ShowMoveMarkers ? 1 : 0);
+		Number("SHOW_BUILD", config.ShowBuildMarkers ? 1 : 0);
+		Number("SHOW_GHOSTS", config.ShowGhosts ? 1 : 0);
+		Number("SHOW_PINGS", config.ShowPings ? 1 : 0);
+		Number("PING_SOUND", config.PingSound ? 1 : 0);
+		Number("PING_SECONDS", config.PingSeconds);
+		Number("SHOW_INFO", config.ShowInfo ? 1 : 0);
 		Number("MONITOR", config.Monitor);
 		Number("THREADS", config.Parallel);
 		Number("DELAY", config.AutoDelay ? 0 : config.InputDelay);

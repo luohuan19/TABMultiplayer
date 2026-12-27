@@ -1,5 +1,7 @@
 """Avoid a redundant tile pass and contended counters in optimized cloud rooms."""
 
+from textwrap import indent
+
 
 def _replace(source, old, new):
     if source.count(old) != 1:
@@ -31,8 +33,33 @@ def apply(lab):
 			int x = Math.Max(0, cell.X), y = Math.Max(0, cell.Y);
 			int num3 = shift16 ? x >> 4 : x / TileCells;
 			int num4 = shift16 ? y >> 4 : y / TileCells;''')
+    # Boot assigns ModInfo.Build after matching the actual executable.
+    # Read it at the tick boundary, never cache ModInfo's GOG default at
+    # class initialization. Other builds retain the serial indexing path.
+    build = "/// <summary>\n\t/// Sorts this tick's shared units into tiles by their cell"
+    d = _replace(d, build, CELL_JOBS + build)
+    start = '\t\tint num2 = 0;\n\t\tfor (int j = 0; j < count; j++)\n\t\t{\n\t\t\tDXEntity unit = _shared[j];'
+    end = '\n\t\tint num6 = 0;\n\t\t_allCount = 0;'
+    if d.count(start) != 1 or d.count(end) != 1 or d.index(end) < d.index(start):
+        raise ValueError('Unexpected tile indexing loop')
+    serial = d[d.index(start) + len('\t\tint num2 = 0;\n'):d.index(end)]
+    d = _replace(d, serial, '''		if (ReplayClock.Optimize && count >= 8 * TileCellBlock && ThreadsWanted >= 4 &&
+			TileCells > 0 && ModInfo.Build?.Id == "gog" && ModInfo.Build.Md5 == ModInfo.ExpectedExeMd5)
+			ordered = MapTileCells(count, out num2);
+		else
+		{
+''' + indent(serial, '\t') + '''
+		}''')
+    # Keep the new read phase separate from the existing sort measurements.
+    p = _replace(p, '"pose", "checksum", "other" };', '"pose", "checksum", "other", "cells" };')
+    p = _replace(p, 'case "BuildTiles": return 1;', '''case "BuildTiles": return 1;
+				case "MapTileCells": return 7;''')
     sort = 'TilePhase.ParallelFor(_allCount, _sortTile, ThreadsWanted);'
     d = _replace(d, sort, 'if (!ordered) ' + sort)
+    # The sprite and position passes select their existing 2x2 groups in
+    # RunPass. Pass the same flag through without changing any run order.
+    colour = 'TilePhase.RunColour(array[i], num, _runOrder, _tileEnts, body, ThreadsWanted'
+    d = _replace(d, colour + ');', colour + ', near: near);')
 
     # All jobs in a worker generation are complete before the coordinator
     # drains the lists. Keep a worker-local diagnostic count even on failure.
@@ -43,7 +70,7 @@ def apply(lab):
     for counter, local in (('OpsCaptured', '_writesDone'), ('TilesRun', '_tilesDone')):
         op = f'Interlocked.Increment(ref {counter});'
         p = _replace(p, op, f'if (ReplayClock.Optimize) {local}++;\n\t\telse {op}')
-    done = 'if (Interlocked.Decrement(ref _pending) == 0 && (ReplayClock.Optimize || ReplayClock.SmoothSeat))'
+    done = 'if (_elastic && !LeaveRound()) continue;'
     p = _replace(p, done, '''if (ReplayClock.Optimize)
 			{
 				if (_tilesDone != 0) Interlocked.Add(ref TilesRun, _tilesDone);
@@ -54,3 +81,58 @@ def apply(lab):
 
     driver.write_text(d, encoding='utf-8')
     phase.write_text(p, encoding='utf-8')
+
+
+CELL_JOBS = '''private const int TileCellBlock = 512;
+
+	// The checked GOG build reads _Cell and _ID without lazy writes. The
+	// shared list is complete at this barrier. Workers never update an
+	// entity, a tile count, a rank or a random stream in this pass.
+	private static readonly Action<int> _readTileCells = delegate(int block)
+	{
+		int start = block * TileCellBlock;
+		int end = Math.Min(start + TileCellBlock, _shared.Count);
+		int width = TileCells;
+		bool ordered = true;
+		// Include the pair across the block boundary in the strict ID check.
+		ulong previous = start == 0 ? 0 : _shared[start - 1].ID;
+		for (int j = start; j < end; ++j)
+		{
+			var unit = _shared[j];
+			Point cell = unit.Cell;
+			ulong id = unit.ID;
+			if (j > 0 && id <= previous) ordered = false;
+			previous = id;
+			int x = Math.Max(0, cell.X), y = Math.Max(0, cell.Y);
+			int column = width == 16 ? x >> 4 : x / width;
+			int row = width == 16 ? y >> 4 : y / width;
+			_tileOf[j] = Math.Min(62, column) | (Math.Min(62, row) << 6);
+		}
+		// Keys are nonnegative. Tag only this worker's first key rather
+		// than updating a shared flag or allocating a second results array.
+		if (!ordered) _tileOf[start] = ~_tileOf[start];
+	};
+
+	private static bool MapTileCells(int count, out int extent)
+	{
+		TilePhase.ParallelFor((count + TileCellBlock - 1) / TileCellBlock, _readTileCells, ThreadsWanted);
+		bool ordered = true;
+		for (int start = 0; start < count; start += TileCellBlock)
+		{
+			if (_tileOf[start] >= 0) continue;
+			_tileOf[start] = ~_tileOf[start];
+			ordered = false;
+		}
+		extent = 0;
+		for (int j = 0; j < count; ++j)
+		{
+			int key = _tileOf[j];
+			_tileCount[key]++;
+			int column = key & 63, row = key >> 6;
+			if (column >= extent) extent = column + 1;
+			if (row >= extent) extent = row + 1;
+		}
+		return ordered;
+	}
+
+	'''

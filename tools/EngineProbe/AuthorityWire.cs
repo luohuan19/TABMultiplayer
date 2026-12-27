@@ -18,16 +18,23 @@ internal static class AuthorityWire
     internal static long Bound(long ticks) => ticks == 0 ? long.MaxValue : ticks;
     internal const int MaxPlayers = 6;
     internal const int Window = 180;
+    // A native desktop can keep receiving during a slow shader/asset load.
+    // Allow up to a minute at 30 TPS for small updates. The independent
+    // 15 MiB limit still wins for busy worlds or a large initial checkpoint.
+    // Ordinary checksum peers retain their original six-second limit.
+    internal const int NativeWindow = 60 * 30;
     internal const int PendingLimit = 16;
     internal const int LobbyMs = 180000;
     internal const int RoomMs = 600000;
     const int Magic = 0x02424154; // TAB, experiment 2
+    internal const byte DisplayAlive = 7; // 6 is NativeSocial.Message
     const byte Input = 1, Verified = 2, VerifiedWithEcho = 3, VoteAlive = 4, Finished = 5;
     // Ordinary echoes are ~tick. No room can run to long.MaxValue.
     internal const long VoteWaitHeader = long.MinValue;
     const long SavingHeader = long.MinValue + 2;
     const long PauseHeader = long.MinValue + 3;
     const long EndHeader = long.MinValue + 4;
+    const long ManualPauseHeader = long.MinValue + 6; // +5 is NativeSocial.Header
     const long CandidatesHeader = long.MinValue + 1;
     // During one 10 s read timeout, allow five 2 s heartbeats plus
     // immediate progress updates while the other five seats vote.
@@ -80,11 +87,12 @@ internal static class AuthorityWire
     }
 
     internal static Guid JoinSeat(Stream stream, Guid ticket, ulong seed, byte[] start, long ticks,
-                                  int slot, int players)
+                                  int slot, int players, Action lobbyReturn = null)
     {
         if (start == null) throw new InvalidDataException("Missing starting world");
         Guid key = RoomProbe.Authenticate(stream, ticket, slot, players, ticks,
-            typeof(AuthorityWire).Module.ModuleVersionId, seed, start, 10000);
+            typeof(AuthorityWire).Module.ModuleVersionId, seed, start, 10000,
+            returning: lobbyReturn != null, lobbyReturn: lobbyReturn);
         stream.ReadTimeout = stream.WriteTimeout = 10000;
         return key;
     }
@@ -97,6 +105,11 @@ internal static class AuthorityWire
         internal readonly long Accepted;
         internal int Index;
         internal bool Joining;
+        internal bool Returning;
+        internal Peer Generation;
+        NativeReturns returns;
+        Guid[] lobbyKeys;
+        bool lobbyReturn, recall;
         byte[] hello, nonce, world;
         ulong seed;
         Guid ticket, module;
@@ -123,19 +136,29 @@ internal static class AuthorityWire
             return available >= (AwaitingHello ? RoomProbe.HelloSize : RoomProbe.MacSize);
         }
 
-        internal void Challenge(Guid[] tickets, ulong roomSeed, byte[] initial)
+        internal void Challenge(Guid[] tickets, ulong roomSeed, byte[] initial, NativeReturns returns = null,
+                                Guid[] lobbyKeys = null)
         {
             var stream = Socket.GetStream();
             hello = Exact(new BinaryReader(stream), RoomProbe.HelloSize);
             using var r = new BinaryReader(new MemoryStream(hello));
             int magic = r.ReadInt32();
-            Joining = magic == RoomProbe.JoinMagic;
-            if (!Joining && magic != RoomProbe.CheckMagic)
+            recall = magic == RoomProbe.ReturnJoinMagic || magic == RoomProbe.ReturnCheckMagic;
+            Joining = magic == RoomProbe.JoinMagic || magic == RoomProbe.ReturnJoinMagic;
+            if (!Joining && magic != RoomProbe.CheckMagic && !recall)
                 throw new InvalidDataException("Unsupported room protocol");
             int slot = r.ReadInt32();
             if (slot < 1 || slot > tickets.Length) throw new InvalidDataException("Invalid seat");
             Index = slot - 1;
-            ticket = tickets[Index];
+            this.returns = returns;
+            this.lobbyKeys = lobbyKeys;
+            lobbyReturn = recall && returns == null;
+            if (lobbyReturn && (lobbyKeys == null || lobbyKeys[Index] == Guid.Empty))
+                throw new InvalidDataException("No previous admission");
+            ticket = lobbyReturn ? lobbyKeys[Index] :
+                returns == null ? tickets[Index] : returns.Select(Index, Joining, out Generation, out Returning);
+            if (recall && !lobbyReturn && !Returning)
+                throw new InvalidDataException("Seat still connected");
             players = r.ReadInt32();
             ticks = r.ReadInt64();
             module = new Guid(Exact(r, 16));
@@ -160,19 +183,46 @@ internal static class AuthorityWire
             if (remainingMs <= 0) status = RoomProbe.Status.Expired;
             else if (module != typeof(AuthorityWire).Module.ModuleVersionId) status = RoomProbe.Status.Version;
             else if (players != peers.Length || ticks != limit) status = RoomProbe.Status.Parameters;
-            else if (reconnect ? (!Joining || peers[Index]?.Failure != null) : peers[Index] != null) status = RoomProbe.Status.Occupied;
+            else if (returns != null && recall && !Joining && Returning && !Generation.Ending &&
+                     Generation.Reconnecting && Generation.Failure == null)
+                status = RoomProbe.Status.Releasing;
+            else if (returns != null ? !returns.Available(Index, Generation, Returning) :
+                reconnect ? (!Joining || peers[Index]?.Failure != null) : peers[Index] != null) status = RoomProbe.Status.Occupied;
+            // A guest stays assigned even after a lobby disconnect. Only
+            // that process's persisted return credential can reclaim it.
+            // The host can still fetch the original host ticket over SSH.
+            else if (lobbyKeys != null && (lobbyReturn ? lobbyKeys[Index] != ticket :
+                     Index != 0 && lobbyKeys[Index] != Guid.Empty)) status = RoomProbe.Status.Occupied;
             else if (!Joining && remainingMs < RoomProbe.MinLoadMs) status = RoomProbe.Status.TooLate;
-            var w = new BinaryWriter(stream);
-            w.Write((int)status);
-            w.Write(RoomProbe.Mac(ticket, RoomProbe.Step.Result, hello, nonce, seed, world, status));
+            bool reserved = Joining && Returning && status == RoomProbe.Status.Ready &&
+                            returns.BeginConfirmation(Index, Generation, Socket);
+            if (Joining && Returning && status == RoomProbe.Status.Ready && !reserved)
+                status = RoomProbe.Status.Occupied;
+            try
+            {
+                var w = new BinaryWriter(stream);
+                var result = Joining && lobbyReturn && status == RoomProbe.Status.Ready ?
+                    RoomProbe.Status.LobbyReturn : status;
+                w.Write((int)result);
+                w.Write(RoomProbe.Mac(ticket, RoomProbe.Step.Result, hello, nonce, seed, world, result));
+            }
+            catch
+            {
+                if (reserved) returns.CancelConfirmation(Index, Socket);
+                throw;
+            }
             return Joining && status == RoomProbe.Status.Ready;
         }
+
+        internal Guid LobbyCredential(Guid streamKey) =>
+            lobbyReturn ? ticket : NativeReturns.Credential(streamKey, Index + 1);
     }
 
     internal static void AdmitRoom(TcpListener listener, Guid[] tickets, Peer[] peers, ulong seed, byte[] initial,
                                    long limit, Action<int> admitted, int timeoutMs = RoomMs,
                                    bool recover = false, CancellationToken? listening = null,
-                                   Action checkLobby = null, Action hostLeft = null)
+                                   Action checkLobby = null, Action hostLeft = null, bool native = false,
+                                   NativeReturns returns = null, Action<int> guestLeft = null)
     {
         const int maxPending = MaxPlayers * 4;
         var pending = new List<Greeting>(maxPending);
@@ -181,22 +231,28 @@ internal static class AuthorityWire
         try
         {
             bool reconnect = listening.HasValue;
-            // Nobody has simulated a tick or started a peer reader yet. A
-            // disconnected host can therefore re-load the original world.
-            // Never replace a live peer, a guest, or a running game's peer.
-            void ReleaseHost()
+            Guid[] lobbyKeys = native && recover && !reconnect ? new Guid[peers.Length] : null;
+            // No reader or game tick has started. Release only the dead
+            // socket, retaining the original assignment for a fresh process.
+            void ReleaseDisconnected()
             {
-                if (reconnect || hostLeft == null || peers[0]?.LobbyDisconnected != true) return;
-                peers[0].Dispose();
-                peers[0] = null;
-                count--;
-                hostLeft();
+                if (reconnect) return;
+                for (int j = 0; j < peers.Length; j++)
+                {
+                    if (lobbyKeys == null && (j != 0 || hostLeft == null)) continue;
+                    if (peers[j]?.LobbyDisconnected != true) continue;
+                    peers[j].Dispose();
+                    peers[j] = null;
+                    count--;
+                    if (j == 0) hostLeft?.Invoke();
+                    else guestLeft?.Invoke(j + 1);
+                }
             }
             while (count < peers.Length && listening?.IsCancellationRequested != true)
             {
                 if (!reconnect && clock.ElapsedMilliseconds >= timeoutMs) throw new TimeoutException("Room expired");
                 if (!reconnect) checkLobby?.Invoke();
-                ReleaseHost();
+                ReleaseDisconnected();
                 while (pending.Count < maxPending && listener.Pending())
                 {
                     var socket = listener.AcceptTcpClient();
@@ -214,7 +270,7 @@ internal static class AuthorityWire
                             if (!entry.Ready()) continue;
                             if (entry.AwaitingHello)
                             {
-                                entry.Challenge(tickets, seed, initial);
+                                entry.Challenge(tickets, seed, initial, returns, lobbyKeys);
                                 continue;
                             }
                             accepted = entry.Confirm(peers, limit, reconnect ? RoomMs : timeoutMs - clock.ElapsedMilliseconds, reconnect);
@@ -229,16 +285,25 @@ internal static class AuthorityWire
                     int index = entry.Index;
                     if (reconnect)
                     {
-                        if (!peers[index].Reconnect(entry.Socket)) entry.Socket.Close();
+                        bool taken;
+                        if (entry.Returning)
+                        {
+                            try { taken = returns.Enqueue(index, entry.Generation, entry.RecoveryKey, entry.Socket); }
+                            finally { returns.CancelConfirmation(index, entry.Socket); }
+                        }
+                        else taken = (entry.Generation ?? peers[index]).Reconnect(entry.Socket);
+                        if (!taken) entry.Socket.Close();
                         continue;
                     }
+                    var key = recover ? entry.RecoveryKey : Guid.Empty;
+                    if (lobbyKeys != null) lobbyKeys[index] = entry.LobbyCredential(key);
                     peers[index] = new Peer(entry.Socket, (byte)(index + 1), limit, room: true, players: peers.Length,
-                                            recoveryKey: recover ? entry.RecoveryKey : Guid.Empty);
+                                            recoveryKey: key, native: native, lobbyCredential: lobbyKeys?[index] ?? Guid.Empty);
                     admitted(index + 1);
                     count++;
                     if (count == peers.Length)
                     {
-                        ReleaseHost();
+                        ReleaseDisconnected();
                         if (count == peers.Length) break;
                     }
                 }
@@ -251,22 +316,27 @@ internal static class AuthorityWire
         }
     }
 
-    // Only the keys negotiated during initial admission are accepted here.
-    // No new seats or replacements of the logical Peer are allowed.
-    internal static IDisposable KeepListening(TcpListener listener, Peer[] peers, ulong seed, byte[] initial, long limit)
-        => new RecoveryListener(listener, peers, seed, initial, limit);
+    // Only keys negotiated during initial admission are accepted here.
+    // Optional native return reuses the same slot after a permanent failure.
+    internal static IDisposable KeepListening(TcpListener listener, Peer[] peers, ulong seed, byte[] initial, long limit,
+                                               NativeReturns returns = null)
+        => new RecoveryListener(listener, peers, seed, initial, limit, returns);
 
     sealed class RecoveryListener : IDisposable
     {
         readonly CancellationTokenSource stop = new CancellationTokenSource();
         readonly Thread worker;
         readonly TcpListener listener;
-        internal RecoveryListener(TcpListener listener, Peer[] peers, ulong seed, byte[] initial, long limit)
+        readonly NativeReturns returns;
+        internal RecoveryListener(TcpListener listener, Peer[] peers, ulong seed, byte[] initial, long limit,
+                                  NativeReturns returns)
         {
             this.listener = listener;
+            this.returns = returns;
+            returns?.Open(peers, limit);
             var keys = peers.Select(p => p.RecoveryKey).ToArray();
             worker = new Thread(() => {
-                try { AdmitRoom(listener, keys, peers, seed, initial, limit, null, listening: stop.Token); }
+                try { AdmitRoom(listener, keys, peers, seed, initial, limit, null, listening: stop.Token, returns: returns); }
                 catch (Exception ex) when (ex is SocketException || ex is InvalidOperationException || ex is IOException)
                 {
                     // Existing streams remain authoritative if accepting a
@@ -278,6 +348,7 @@ internal static class AuthorityWire
         public void Dispose()
         {
             stop.Cancel();
+            returns?.Close();
             listener.Stop();
             worker.Join();
             stop.Dispose();
@@ -285,9 +356,13 @@ internal static class AuthorityWire
     }
 
     // The desktop client checks the same limits before it assigns a request ID.
-    static bool HudSize(CmdKind kind, int size) =>
+    const int LegacySelectionLimit = 128;
+    internal const int NativeSelectionLimit = NativePacket.SelectionLimit;
+    static bool HudSize(CmdKind kind, int size, bool native = false) =>
         (kind == CmdKind.HudExecute || kind == CmdKind.HudRightClick)
-        && size >= 69 && size <= 69 + 128 * 8;
+        && size >= NativePacket.HudBytes
+        && size <= NativePacket.HudBytes + (native ? NativeSelectionLimit : LegacySelectionLimit) * 8
+            + (native && kind == CmdKind.HudExecute ? NativePacket.SlotBytes : 0);
 
     const int MayorIdBytes = 120;
     static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
@@ -332,21 +407,21 @@ internal static class AuthorityWire
 
     const int MaxIdentityBytes = 512;
 
-    static bool RoomOrderSize(CmdKind kind, int size) => kind switch
+    static bool RoomOrderSize(CmdKind kind, int size, bool native) => kind switch
     {
         CmdKind.RepairAll => size == 0,
         CmdKind.CancelOrder => size >= 13 && size <= 14 + MaxIdentityBytes,
-        _ => HudSize(kind, size)
+        _ => HudSize(kind, size, native)
     };
 
     // Queue.Queue_ writes the entity, queue index (-1 for current) and
     // BinaryWriter's length-prefixed type identity. An empty identity is
     // legal when the order has already disappeared at the time of the click.
-    internal static bool ValidRoomOrder(CmdKind kind, byte[] data)
+    internal static bool ValidRoomOrder(CmdKind kind, byte[] data, bool native = false)
     {
-        if (data == null || !RoomOrderSize(kind, data.Length)) return false;
+        if (data == null || !RoomOrderSize(kind, data.Length, native)) return false;
         if (kind == CmdKind.RepairAll) return true;
-        if (kind != CmdKind.CancelOrder) return ValidHud(kind, data);
+        if (kind != CmdKind.CancelOrder) return ValidHud(kind, data, native);
         using var r = new BinaryReader(new MemoryStream(data));
         if (r.ReadUInt64() == 0 || r.ReadInt32() < -1) return false;
         int start = 13, size = data[12];
@@ -366,33 +441,22 @@ internal static class AuthorityWire
         return true;
     }
 
-    static byte[] ReadOrder(BinaryReader r, CmdKind kind, bool room)
+    static byte[] ReadOrder(BinaryReader r, CmdKind kind, bool room, bool native = false)
     {
         int size = r.ReadInt32();
         bool mayor = room && kind == CmdKind.ChooseMayor;
-        if (!(mayor ? MayorSize(size) : room ? RoomOrderSize(kind, size) : HudSize(kind, size)))
+        if (!(mayor ? MayorSize(size) : room ? RoomOrderSize(kind, size, native) : HudSize(kind, size)))
             throw new InvalidDataException("Unsupported room order");
         byte[] data = Exact(r, size);
-        if (!(mayor ? ValidMayor(data, out _) : room ? ValidRoomOrder(kind, data) : ValidHud(kind, data)))
+        if (!(mayor ? ValidMayor(data, out _) : room ? ValidRoomOrder(kind, data, native) : ValidHud(kind, data)))
             throw new InvalidDataException("Invalid room order");
         return data;
     }
 
-    internal static bool ValidHud(CmdKind kind, byte[] data)
-    {
-        if (data == null || !HudSize(kind, data.Length)) return false;
-        using var b = new BinaryReader(new MemoryStream(data));
-        int selected = b.ReadInt32();
-        if (selected < 0 || selected > 128 || data.Length != 69 + selected * 8) return false;
-        b.BaseStream.Position += selected * 8 + 8;
-        for (int i = 0; i < 8; i++)
-        {
-            if (i == 2) b.BaseStream.Position += 20; // cell, command and target id
-            float v = b.ReadSingle();
-            if (float.IsNaN(v) || Math.Abs(v) > 1000000) return false;
-        }
-        return b.ReadByte() <= 1 && (b.ReadInt32() & ~0x107) == 0;
-    }
+    internal static bool ValidHud(CmdKind kind, byte[] data, bool native = false) =>
+        data != null && HudSize(kind, data.Length, native) &&
+        NativePacket.ValidHudPayload(data, native ? NativeSelectionLimit : LegacySelectionLimit,
+                                     native && kind == CmdKind.HudExecute, out _);
 
     internal static void Submit(BinaryWriter w, uint request, CmdKind kind, byte[] data)
     {
@@ -457,7 +521,9 @@ internal static class AuthorityWire
     internal static List<NetCommand> Receive(BinaryReader r, long tick, int players,
                                             ref uint sequence, out ulong hash, Action<long> echo = null, bool room = false,
                                             Action<int, int, int, uint> voteWait = null, Action<byte[]> offer = null,
-                                            Action<uint> saving = null, Action<uint> paused = null, bool allowFinish = false)
+                                            Action<uint> saving = null, Action<uint> paused = null, bool allowFinish = false,
+                                            NativeSocial.Inbox social = null, bool native = false,
+                                            Action<uint> manualPause = null)
     {
         long header = r.ReadInt64();
         while (header < 0)
@@ -478,11 +544,18 @@ internal static class AuthorityWire
                 hash = 0;
                 return null;
             }
-            if (header == PauseHeader)
+            if (header == NativeSocial.Header)
             {
-                if (!room || tick <= 0 || paused == null)
+                if (!room || !native || tick <= 0 || social == null)
+                    throw new InvalidDataException("Unexpected room display message");
+                social.Read(r);
+            }
+            else if (header == PauseHeader || header == ManualPauseHeader)
+            {
+                var handler = header == PauseHeader ? paused : native ? manualPause : null;
+                if (!room || tick <= 0 || handler == null)
                     throw new InvalidDataException("Unexpected room pause");
-                paused(r.ReadUInt32());
+                handler(r.ReadUInt32());
             }
             else if (header == SavingHeader)
             {
@@ -523,7 +596,7 @@ internal static class AuthorityWire
                 if (hasMayor) throw new InvalidDataException("Multiple mayor decisions in one frame");
                 hasMayor = true;
             }
-            cmd.Data = ReadOrder(r, (CmdKind)cmd.Kind, room);
+            cmd.Data = ReadOrder(r, (CmdKind)cmd.Kind, room, native);
             list.Add(cmd);
         }
         return list;
@@ -533,17 +606,29 @@ internal static class AuthorityWire
     // pending queue and the number of unverified frames (including TCP buffers).
     internal sealed class Peer : IDisposable
     {
-        readonly BlockingCollection<(byte[] Data, bool Final)> frames;
+        readonly BlockingCollection<(byte[] Data, bool Final, long Tick)> frames;
         readonly BlockingCollection<(NetCommand Order, long Seen)> pending =
             new BlockingCollection<(NetCommand, long)>(PendingLimit);
         (NetCommand Order, long Seen) held;
         readonly BlockingCollection<uint> heartbeats = new BlockingCollection<uint>(VoteWindow);
         NetCommand pendingMayor;
         uint voteSerial;
-        readonly ulong[] hashes = new ulong[Window];
+        readonly ulong[] hashes;
+        readonly int[] nativeSizes;
+        int nativeBytes;
+        long firstTick, returnDeadline;
+        readonly object inputGate = new object();
+        uint lastRequest;
+        internal uint LastRequest { get { lock (inputGate) return lastRequest; } }
+        internal bool Native => nativeSizes != null;
+        internal readonly NativeSocial.Source Social;
+        const long SocialTick = -2;
+        int socialQueued;
+        internal bool Ending => Interlocked.Read(ref finishing) != 0 || Interlocked.Read(ref published) == limit - 1;
         readonly TcpClient socket;
         readonly Stream stream;
         internal readonly Guid RecoveryKey;
+        internal readonly Guid LobbyCredential;
         internal bool Reconnecting => (stream as ResumeStream)?.Recovering == true;
         internal int Recoveries => (stream as ResumeStream)?.Restored ?? 0;
         internal bool Reconnect(TcpClient replacement) =>
@@ -554,7 +639,7 @@ internal static class AuthorityWire
         readonly int players;
         long ack = -1, published = -1, finishing;
         internal volatile bool FinishReceived;
-        int duplicates;
+        int duplicates, disposed;
         string failure;
 
         internal long VerifiedTick => Interlocked.Read(ref ack);
@@ -573,23 +658,43 @@ internal static class AuthorityWire
             }
         }
 
-        internal Peer(TcpClient client, byte player, long ticks, bool room = false, int players = MaxPlayers, Guid recoveryKey = default)
+        internal Peer(TcpClient client, byte player, long ticks, bool room = false, int players = MaxPlayers,
+                      Guid recoveryKey = default, bool native = false, Guid lobbyCredential = default)
         {
             socket = client;
             RecoveryKey = recoveryKey;
-            stream = recoveryKey == Guid.Empty ? (Stream)socket.GetStream() : new ResumeStream(socket.GetStream());
+            LobbyCredential = lobbyCredential;
+            stream = recoveryKey == Guid.Empty ? (Stream)socket.GetStream() :
+                new ResumeStream(socket.GetStream(), native: native, sharedPackets: native);
+            hashes = new ulong[native ? NativeWindow : Window];
+            if (native) nativeSizes = new int[hashes.Length];
             slot = player;
             limit = Bound(ticks);
             this.room = room;
             this.players = players;
             // Allow room for replies without extending the verification window.
-            frames = new BlockingCollection<(byte[], bool)>(Window + (room ? EchoWindow + VoteWindow : 0));
+            if (room && native) Social = new NativeSocial.Source();
+            frames = new BlockingCollection<(byte[], bool, long)>(hashes.Length +
+                (room ? EchoWindow + VoteWindow + 1 : 0) + (Social != null ? 1 : 0));
         }
 
         internal void Start()
         {
             new Thread(() => Run(Read)) { IsBackground = true }.Start();
             new Thread(() => Run(Write)) { IsBackground = true }.Start();
+        }
+
+        internal void StartAt(long tick, ulong hash, uint request, byte[] header, byte[] packet)
+        {
+            if (!Native || !room || published != -1 || tick < 0 || tick >= limit)
+                throw new InvalidOperationException("Invalid native return");
+            firstTick = tick;
+            returnDeadline = Stopwatch.GetTimestamp() + 30L * Stopwatch.Frequency;
+            lastRequest = request;
+            frames.Add((header, false, -1));
+            Publish(tick, hash, packet);
+            if (Failure != null) throw new InvalidDataException(Failure);
+            Start();
         }
 
         void Run(Action action)
@@ -600,11 +705,23 @@ internal static class AuthorityWire
 
         void Read()
         {
-            var r = new BinaryReader(stream);
-            uint last = 0;
+            // Read the tag, tick and hash of a native ACK in one socket read
+            // when available. The sole reader keeps this buffer across
+            // reconnects. The writer and history still use the original stream.
+            var r = new BinaryReader(Native ? new BufferedStream(stream, 4096) : stream);
             while (VerifiedTick < limit - 1)
             {
                 byte message = r.ReadByte();
+                if (ReturnExpired()) return;
+                if (message == DisplayAlive && Native && room)
+                {
+                    long latest = Interlocked.Read(ref published);
+                    long applied = VerifiedTick;
+                    if (Interlocked.Read(ref finishing) > 0 || latest == limit - 1 ||
+                        (applied >= 0 && applied < latest))
+                        continue; // liveness only, never an ACK, input, or extension of the frame window
+                    throw new InvalidDataException("Unexpected display heartbeat");
+                }
                 if (message == Finished)
                 {
                     long next = r.ReadInt64();
@@ -625,26 +742,53 @@ internal static class AuthorityWire
                     long tick = r.ReadInt64();
                     ulong hash = r.ReadUInt64();
                     long latest = Interlocked.Read(ref published);
-                    if (tick != VerifiedTick + 1 || tick > latest || hash != hashes[tick % Window]
+                    long previous = VerifiedTick;
+                    if (tick != (previous < 0 ? firstTick : previous + 1) || tick > latest || hash != hashes[tick % hashes.Length]
                         || (message == VerifiedWithEcho && (!room || !EchoDue(tick, limit))))
                         throw new InvalidDataException("Invalid acknowledgement");
-                    Interlocked.Exchange(ref ack, tick);
-                    if (message == VerifiedWithEcho && latest < limit - 1 && !frames.TryAdd((Echo(tick), false)))
+                    // Retire bytes before releasing this ring slot to Publish.
+                    if (nativeSizes != null)
+                    {
+                        Interlocked.Add(ref nativeBytes, -nativeSizes[tick % hashes.Length]);
+                        (stream as ResumeStream)?.Retire(tick);
+                    }
+                    if (Native && previous < 0)
+                    {
+                        // A first receipt and the lobby deadline must have
+                        // one winner. Never revive an expired generation.
+                        lock (inputGate)
+                        {
+                            if (Failure != null || ReturnExpired()) return;
+                            Interlocked.Exchange(ref ack, tick);
+                        }
+                    }
+                    else Interlocked.Exchange(ref ack, tick);
+                    if (message == VerifiedWithEcho && latest < limit - 1 && !QueueFrame(Echo(tick)))
                         throw new InvalidDataException("Room reply queue full");
+                    continue;
+                }
+                if (message == NativeSocial.Message && Social != null && VerifiedTick >= 0)
+                {
+                    Social.Read(r);
                     continue;
                 }
                 if (message != Input) throw new InvalidDataException("Unknown client message");
                 if (VerifiedTick < 0) throw new InvalidDataException("Input before start verification");
                 uint id = r.ReadUInt32();
                 ushort kind = r.ReadUInt16();
-                var data = ReadOrder(r, (CmdKind)kind, room);
-                if (id == 0 || id > last + 1) throw new InvalidDataException("Request gap");
-                if (id <= last)
+                var data = ReadOrder(r, (CmdKind)kind, room, Native);
+                lock (inputGate)
                 {
-                    Interlocked.Increment(ref duplicates);
-                    continue;
+                    if (Failure != null) return;
+                    if (id == 0) throw new InvalidDataException("Request gap");
+                    if (id <= lastRequest)
+                    {
+                        Interlocked.Increment(ref duplicates);
+                        continue;
+                    }
+                    if (id != lastRequest + 1) throw new InvalidDataException("Request gap");
+                    lastRequest = id;
                 }
-                last = id;
                 // HUD orders stay queued during a paused vote. A full HUD
                 // queue cannot prevent this seat from casting its ballot.
                 var cmd = new NetCommand { Player = slot, Kind = kind, Seq = id, Data = data };
@@ -662,11 +806,24 @@ internal static class AuthorityWire
             foreach (var frame in frames.GetConsumingEnumerable())
             {
                 if (Failure != null) return;
-                stream.Write(frame.Data, 0, frame.Data.Length);
+                if (Native && stream is ResumeStream link) link.WritePacket(frame.Data, frame.Tick);
+                else stream.Write(frame.Data, 0, frame.Data.Length);
+                if (frame.Tick == SocialTick) Volatile.Write(ref socialQueued, 0);
                 // A concurrently queued reply can no longer be read after
                 // the client has received the final authoritative frame.
                 if (frame.Final) return;
             }
+        }
+
+        internal bool CanSendSocial => Social != null && Volatile.Read(ref socialQueued) == 0 &&
+            frames.Count <= 2 && Failure == null && !Ending && !Reconnecting && VerifiedTick >= 0;
+
+        internal bool SendSocial(byte[] packet)
+        {
+            if (!CanSendSocial || Interlocked.CompareExchange(ref socialQueued, 1, 0) != 0) return false;
+            if (QueueFrame(packet, tick: SocialTick)) return true;
+            Volatile.Write(ref socialQueued, 0);
+            return false;
         }
 
         // Only the simulation thread drains the FIFO. Fix the scheduling
@@ -683,7 +840,36 @@ internal static class AuthorityWire
 
         internal NetCommand TakeVote() => Failure == null ? Interlocked.Exchange(ref pendingMayor, null) : null;
 
+        internal bool? TakePause()
+        {
+            var state = Social?.TakePause();
+            return state.HasValue && VerifiedTick >= 0 && Failure == null && !Reconnecting && !Ending ? state : null;
+        }
+
         internal void RejectMayorVote() => Fail("Invalid mayor vote");
+
+        internal void ExpireStart()
+        {
+            lock (inputGate)
+                if (Native && firstTick == 0 && VerifiedTick < 0) Fail("Start acknowledgement timeout");
+        }
+
+        // A recovered socket can answer save and voting heartbeats even
+        // when its display thread never applies the checkpoint. Give the
+        // first real ACK its own deadline, including during a pause.
+        internal void ExpireReturn(long now)
+        {
+            if (returnDeadline == 0 || now < returnDeadline) return;
+            lock (inputGate)
+                if (VerifiedTick < 0) Fail("Return acknowledgement timeout");
+        }
+
+        bool ReturnExpired()
+        {
+            if (returnDeadline == 0 || VerifiedTick >= 0) return false;
+            ExpireReturn(Stopwatch.GetTimestamp());
+            return Failure != null;
+        }
 
         internal void ExpireFinish() => Fail("Final acknowledgement timeout");
 
@@ -699,25 +885,25 @@ internal static class AuthorityWire
             using var writer = new BinaryWriter(packet);
             writer.Write(EndHeader);
             writer.Write(next);
-            if (!frames.TryAdd((packet.ToArray(), true))) Fail("Frame queue full");
+            if (!QueueFrame(packet.ToArray(), true)) Fail("Frame queue full");
         }
 
-        internal void SaveHeartbeat(bool paused = false)
+        internal void SaveHeartbeat(bool paused = false, bool manual = false)
         {
-            if (Failure != null) return;
+            if (Failure != null || ReturnExpired()) return;
             long latest = Interlocked.Read(ref published);
             if (!room || latest < 0 || latest >= limit - 1) return;
             if (!heartbeats.TryAdd(++voteSerial)) { Fail("Save reply timeout"); return; }
             using var packet = new MemoryStream();
             using var writer = new BinaryWriter(packet);
-            writer.Write(paused ? PauseHeader : SavingHeader);
+            writer.Write(!paused ? SavingHeader : manual && Native ? ManualPauseHeader : PauseHeader);
             writer.Write(voteSerial);
-            if (!frames.TryAdd((packet.ToArray(), false))) Fail("Frame queue full");
+            if (!QueueFrame(packet.ToArray())) Fail("Frame queue full");
         }
 
         internal void VoteHeartbeat(int round, int votedMask, int activeMask)
         {
-            if (Failure != null) return;
+            if (Failure != null || ReturnExpired()) return;
             long latest = Interlocked.Read(ref published);
             if (!room || latest < 0 || latest >= limit - 1 ||
                 !ValidVoteWait(round, votedMask, activeMask, players) || (activeMask & (1 << (slot - 1))) == 0)
@@ -730,28 +916,54 @@ internal static class AuthorityWire
             writer.Write((byte)votedMask);
             writer.Write((byte)activeMask);
             writer.Write(voteSerial);
-            if (!frames.TryAdd((packet.ToArray(), false))) Fail("Frame queue full");
+            if (!QueueFrame(packet.ToArray())) Fail("Frame queue full");
         }
 
         internal void Publish(long tick, ulong hash, byte[] frame)
         {
-            if (Failure != null) return;
-            if (tick - VerifiedTick > Window) { Fail("Verification window full"); return; }
-            hashes[tick % Window] = hash;
+            if (Failure != null || ReturnExpired()) return;
+            long previous = VerifiedTick;
+            if (tick - (previous < 0 ? firstTick - 1 : previous) > hashes.Length) { Fail("Verification window full"); return; }
+            if (nativeSizes != null)
+            {
+                if (frame.Length > (tick == firstTick ? NativePacket.MaxStartBytes : NativePacket.MaxPacketBytes) ||
+                    Interlocked.Add(ref nativeBytes, frame.Length) > NativePacket.WindowBytes)
+                {
+                    Fail("原生状态帧待确认数据超出限制。");
+                    return;
+                }
+                nativeSizes[tick % hashes.Length] = frame.Length;
+            }
+            hashes[tick % hashes.Length] = hash;
             Interlocked.Exchange(ref published, tick);
-            if (!frames.TryAdd((frame, tick == limit - 1))) Fail("Frame queue full");
+            if (!QueueFrame(frame, tick == limit - 1, tick)) Fail("Frame queue full");
+        }
+
+        bool QueueFrame(byte[] packet, bool final = false, long tick = -1)
+        {
+            // A reader may retire its own native connection after the
+            // publisher checked Failure, including during a save heartbeat.
+            try { return frames.TryAdd((packet, final, tick)); }
+            catch (InvalidOperationException) when (Volatile.Read(ref disposed) != 0) { return false; }
         }
 
         void Fail(string reason)
         {
-            // Only the owner closes the queue, so a concurrent TryAdd never
-            // throws on the game thread. A failed seat cannot issue new orders.
-            Interlocked.CompareExchange(ref failure, reason, null);
+            // Freeze the input high-water mark before a new process can
+            // inherit it. No read or write of the socket occurs in this lock.
+            lock (inputGate)
+                if (Interlocked.CompareExchange(ref failure, reason, null) != null) return;
+            // Wake the old client immediately, even when no more frames
+            // are due. Closing a congested socket must never stall the world.
+            if (Native && Volatile.Read(ref disposed) == 0)
+                ThreadPool.QueueUserWorkItem(_ => Run(Dispose));
         }
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
             frames.CompleteAdding();
+            while (frames.TryTake(out _)) { }
             socket.Close();
             stream.Dispose();
         }

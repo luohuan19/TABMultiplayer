@@ -1,0 +1,154 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using TABMP.MP;
+using static TABMP.MP.AuthorityWire;
+
+static partial class Program
+{
+    static PublicRoom EdgeChecks(X509Certificate2 primary, string primaryPin, string original, byte[] primaryPass)
+    {
+        using var rsa = RSA.Create(2048);
+        var request = new CertificateRequest("CN=tabmp-room", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddDnsName("tabmp-room");
+        request.CertificateExtensions.Add(names.Build());
+        using var edge = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        string pin = Convert.ToHexString(SHA256.HashData(edge.RawData));
+        byte[] pass = RoomProbe.Nonce();
+        string encoded = Convert.ToBase64String(pass);
+        const string ip = "1.1.1.1", overlay = "100.96.0.4";
+        string text = original.Replace("PUBLIC-1", "PUBLIC-2") + $"{ip}\n{overlay}\n25565\n{pin}\n{encoded}\n";
+        PublicRoom Parse(string value) => PublicRoom.Parse(Encoding.ASCII.GetBytes(value));
+        var gateway = Parse(text);
+        Require(gateway.SameEndpoint(Parse(original)) && Encoding.ASCII.GetString(gateway.DirectTicket()) == original);
+        Require(gateway.Edge.Address.ToString() == ip && gateway.Edge.Port == 25565 &&
+                gateway.Edge.Overlay.ToString() == overlay && gateway.Overlay == null && gateway.Edge.Edge == null);
+        foreach (string valid in new[] { "100.64.0.0", "100.127.255.255" })
+            Require(Parse(text.Replace(overlay, valid)).Edge.Overlay.ToString() == valid);
+        foreach (string bad in new[] { "0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "192.168.1.1",
+                 "224.0.0.1", "::1", "edge.example", "01.1.1.1", "1.1.1.1:1", "" })
+            Reject(() => Parse(text.Replace(ip, bad)));
+        foreach (string bad in new[] { ip, "127.0.0.1", "100.63.255.255", "100.128.0.0", "192.168.1.1",
+                 "::ffff:100.96.0.4", "netbird.example", "100.096.0.4", "" })
+            Reject(() => Parse(text.Replace(overlay, bad)));
+        foreach (string bad in new[] { "0", "-1", "+123", "08212", "65536", "" })
+            Reject(() => Parse(text.Replace("25565", bad)));
+        foreach (string bad in new[] { text.TrimEnd(), text + "\n", text.Replace("\n", "\r\n"),
+                 text.Replace("PUBLIC-2", "PUBLIC-1"), text.Replace(pin, primaryPin),
+                 text.Replace(pin, new string('a', 64)), text.Replace(pin, pin.Substring(1)),
+                 text.Replace(encoded, Convert.ToBase64String(primaryPass)), text.Replace(encoded, new string('!', 44)),
+                 text.Replace(encoded, new string('A', 42) + "B="), text.Replace(encoded, new string('A', 44)),
+                 text.Replace(encoded, ""), text + new string('a', 352) })
+            Reject(() => Parse(bad));
+        Reject(() => PublicRoom.ParseServer(Encoding.ASCII.GetBytes(text)));
+
+        // Only the test dialer knows the loopback listener's port. Exercise
+        // the real TLS pin, preamble, ACK and the lifetime of every socket.
+        void Exercise(string expectedRoute, params string[] steps)
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var attempts = new List<TcpClient>();
+            var responses = new List<Task>();
+            var socket = new TcpClient(AddressFamily.InterNetwork);
+            Task Dial(TcpClient current, IPAddress address, int port)
+            {
+                Require(ReferenceEquals(socket, current));
+                int index = attempts.Count;
+                attempts.Add(current);
+                Require(address.Equals(index == 0 ? gateway.Edge.Address : index == 1 ? gateway.Edge.Overlay : gateway.Address));
+                bool direct = index == 2;
+                Require(port == (direct ? gateway.Port : gateway.Edge.Port));
+                string step = steps[index];
+                if (step == "timeout") return new TaskCompletionSource<bool>().Task;
+                if (step == "refused") throw new SocketException((int)SocketError.ConnectionRefused);
+                responses.Add(Task.Run(() =>
+                {
+                    using var server = listener.AcceptTcpClient();
+                    Configure(server);
+                    using var stream = new SslStream(server.GetStream());
+                    if (step == "wrong pin")
+                    {
+                        try
+                        {
+                            stream.AuthenticateAsServer(primary, false, SslProtocols.Tls12, false);
+                            Require(stream.ReadByte() == -1);
+                        }
+                        catch (AuthenticationException) { }
+                        catch (IOException) { }
+                        return;
+                    }
+                    stream.AuthenticateAsServer(direct ? primary : edge, false, SslProtocols.Tls12, false);
+                    var token = new byte[32];
+                    stream.ReadExactly(token);
+                    Require(token.AsSpan().SequenceEqual(direct ? primaryPass : pass));
+                    if (step == "closed") return;
+                    if (step == "silent")
+                    {
+                        // The edge accepted TLS but never established its
+                        // backhaul. There must still be time for a direct dial.
+                        try { Require(stream.ReadByte() == -1); }
+                        catch (IOException) { }
+                        return;
+                    }
+                    if (step == "not ready")
+                    {
+                        stream.WriteByte(0);
+                        Require(stream.ReadByte() == -1);
+                        return;
+                    }
+                    Require(step == "ready");
+                    if (!direct) stream.WriteByte(0xA5);
+                    Require(stream.ReadByte() == 27);
+                    stream.WriteByte(73);
+                }));
+                return current.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
+            }
+            try
+            {
+                using var transport = RoomProbe.ConnectSeat(ref socket, gateway.Address, gateway.Port, 3000,
+                    gateway, out string selected, connect: Dial);
+                Require(selected == expectedRoute && attempts.Count == steps.Length);
+                Require(ReferenceEquals(socket, attempts[steps.Length - 1]) && socket.Connected);
+                for (int i = 0; i < attempts.Count - 1; ++i)
+                    Require(attempts[i].Client == null || attempts[i].Client.SafeHandle.IsClosed);
+                transport.WriteByte(27);
+                Require(transport.ReadByte() == 73 && Task.WaitAll(responses.ToArray(), 5000));
+            }
+            finally { socket.Close(); }
+        }
+        Exercise("公网分发", "ready");
+        Exercise("NetBird 分发", "timeout", "ready");
+        Exercise("NetBird 分发", "wrong pin", "ready");
+        Exercise("公网直连（已回退）", "not ready", "closed", "ready");
+        Exercise("公网直连（已回退）", "silent", "refused", "ready");
+        Exercise("公网直连（已回退）", "refused", "refused", "ready");
+
+        // A game closing while a relay attempt is in flight must not
+        // recreate its socket or start another route.
+        var cancelled = new TcpClient(AddressFamily.InterNetwork);
+        Task Cancel(TcpClient current, IPAddress address, int port)
+        {
+            Require(ReferenceEquals(current, cancelled) && address.Equals(gateway.Edge.Address));
+            Interlocked.Exchange(ref cancelled, null).Close();
+            throw new IOException();
+        }
+        try
+        {
+            RoomProbe.ConnectSeat(ref cancelled, gateway.Address, gateway.Port, 3000, gateway, out _, connect: Cancel);
+            throw new Exception("Cancelled game opened another connection");
+        }
+        catch (ObjectDisposedException) { Require(cancelled == null); }
+        return gateway;
+    }
+}

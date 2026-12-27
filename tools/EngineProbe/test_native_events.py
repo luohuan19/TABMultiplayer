@@ -1,0 +1,581 @@
+"""Compile the event codec with isolated HUD, game and patch targets."""
+
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from unittest import TestCase, skipUnless
+
+
+class NativeEventTests(TestCase):
+    def test_original_subject_and_sound_overloads(self):
+        mod = Path(__file__).resolve().parents[2] / "mod" / "TABMP.LS2"
+        for suffix in ('', '.steam'):
+            rows = (mod / f'TABMP.namemap{suffix}.tsv').read_text().splitlines()
+            for name, signature in {
+                "Class54::method_69": "DXVision.DXEntity|System.String|System.Drawing.Color|DXVision.DXProjectImage",
+                "Class54::method_71": "ZX.Entities.ZXEntity",
+                "Class51::method_24": "ZX.ZXSoundCategory|System.String|System.Boolean",
+                "Class51::method_37": "",
+                "ZX.Entities.Wonder::get_WonderBonusText": "",
+                "ZX.Entities.ZXEntity::method_22": "",
+                "ZX.ZXEntityDefaultParams::get_Name": "",
+                "ZX.ZXEntityDefaultParams::get_Description": "",
+                "ZX.Entities.ZXEntity::method_12": "",
+                "ZX.Components.CSelectable::get_Enabled": "",
+                "ZX.Entities.ZXEntity::get_Team": "",
+                "ZX.Entities.Human::method_41": "System.Int32",
+                "ZX.ZXLevelState::method_89": "System.Int32",
+                "Class51::method_14": "ZX.ZXSoundCategory|ZX.ZXUniqueSoundType|System.Collections.Generic.List`1<System.String>",
+                "Class51::method_22": "ZX.ZXSoundCategory|System.Collections.Generic.List`1<System.String>"
+            }.items():
+                self.assertIn(f"S\t{name}\t{signature}", rows, suffix + " " + name)
+            for name in ('TheAcademy', 'TheCrystalPalace', 'TheGreatTelescope',
+                         'TheSpire', 'TheTransmutator', 'TheVictorious'):
+                self.assertTrue(any(r.startswith(f'T\tZX.Entities.{name}\t') for r in rows))
+
+    @skipUnless(shutil.which('dotnet'), 'Requires a .NET SDK')
+    def test_events(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(Path(__file__).with_name('NativeEvents.cs'), root / 'NativeEvents.cs')
+            (root / 'Program.cs').write_text(HARNESS)
+            (root / 'Tests.csproj').write_text(
+                '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
+                '<OutputType>Exe</OutputType><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
+            subprocess.run(['dotnet', 'run', '--configuration', 'Release'], cwd=root, check=True, timeout=90)
+
+
+HARNESS = r'''
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using DXVision;
+using TABMP.Game;
+using TABMP.MP;
+using TABMP.Sim;
+
+namespace DXVision
+{
+    class DXEntityTemplate
+    {
+        public ulong ID;
+        public string Name;
+        public Type ClassType;
+        public DXEntity _Entity;
+        public DXEntity Entity => throw new Exception("Created a template entity");
+    }
+    class DXEntity
+    {
+        public Point Cell;
+        public DXEntityTemplate Template;
+        public ulong ID;
+        public bool Disposed, InScene;
+    }
+    class DXGame
+    {
+        public static DXGame Current = new();
+        public DXEntity Member;
+        public DXEntity GetEntityByID(ulong id) => Member?.ID == id ? Member : null;
+    }
+    class DXProjectImage { public ulong ID = 101; }
+    class DXProject
+    {
+        internal static readonly DXProject Current = new();
+        public Dictionary<ulong, DXEntityTemplate> EntityTemplates = new();
+        public static bool NoSounds;
+        public Dictionary<string, List<string>> SoundListPerFolder =>
+            NoSounds ? throw new DirectoryNotFoundException() : new() {
+            ["Effects"] = new() { "One.ogg" },
+            ["Sounds/Effects/"] = new() { "Two.ogg" },
+            ["Interface"] = new() { "Level.ogg", "One.ogg", "Finish.ogg", "Ambiguous.ogg", "Ambiguous.wav" },
+            ["UnitVoices"] = new() { "Leave.ogg" },
+            ["Other"] = new() { "Ignore.ogg" }
+        };
+        internal DXProjectImage ImageGalleryFromID(ulong id) => id == 101 ? new DXProjectImage() :
+            throw new KeyNotFoundException();
+    }
+    static class DXWorldGrid
+    {
+        public static bool ExistCell(Point p) => (uint)p.X < 32 && (uint)p.Y < 32;
+        public static Point CellFromPoint(PointF p) => Point.Round(p);
+    }
+}
+namespace HarmonyLib
+{
+    class HarmonyMethod
+    {
+        public HarmonyMethod(Type owner, string method)
+        {
+            if (owner.GetMethod(method, G.All) == null) throw new Exception("Missing hook");
+        }
+    }
+    class Harmony
+    {
+        public static MethodBase GetOriginalMethodFromStackframe(System.Diagnostics.StackFrame f) => f.GetMethod();
+        public void Patch(MethodInfo m, HarmonyMethod prefix, HarmonyMethod finalizer)
+        {
+            if (m == null) throw new Exception("Missing original");
+        }
+    }
+}
+namespace TABMP.Sim
+{
+    class SimContext
+    {
+        public static bool InSim, Visual;
+        public static void EnterVisual() => Visual = true;
+        public static void ExitVisual() => Visual = false;
+    }
+    class Driver { public static bool InTick; }
+}
+namespace TABMP.Game
+{
+    class Log { internal static void Info(string msg) {} internal static void Warn(string msg) {} }
+    enum Category { Effects, Other, Interface, UnitVoices, Music }
+    enum Unique { Event, EntityVoice }
+    enum Team { Player, Enemy }
+    class CSelectable { public bool Enabled { get; set; } = true; }
+    class Actor : DXEntity
+    {
+        public Team Team { get; set; }
+        public CSelectable Selectable = new();
+        public CSelectable method_12() => Selectable;
+        public Info Stats;
+        public Info method_22() => Stats;
+    }
+    class Info
+    {
+        public string Name { get; init; }
+        public string Description { get; init; }
+    }
+    class Wonder : Actor
+    {
+        public static int Created;
+        public Wonder() => Created++;
+        public virtual string WonderBonusText => "Bonus";
+    }
+    class TheAcademy : Wonder { public override string WonderBonusText => "+100 XP"; }
+    class TheCrystalPalace : Wonder { }
+    class TheGreatTelescope : Wonder { }
+    class TheSpire : Wonder { }
+    class TheTransmutator : Wonder { }
+    class TheVictorious : Wonder { }
+    enum Notice { None, UnitsAttacked, ResearchCompeted, NewUnitsAvailable, NewTechnologiesAvailable,
+        NewBuildingsAvailable, InfectedAttackingWalls, InfectedAttackingBuildings, BuildingsInfected,
+        BuildingCompeted, TrainArrival }
+    static class G
+    {
+        public const BindingFlags All = BindingFlags.Instance | BindingFlags.Static |
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        public static FieldInfo F(string s) => typeof(Player).GetField(s.Split("::")[1], All);
+        public static Type T(string s) => s == "ZX.ZXNotificationType" ? typeof(Notice) :
+            s.StartsWith("ZX.Entities.") ? typeof(Actor).Assembly.GetType("TABMP.Game." + s.Split('.').Last(), true) :
+            s == "ZX.ZXUniqueSoundType" ? typeof(Unique) : typeof(Category);
+        public static MethodInfo M(string s) => (s.StartsWith("ZX.Entities.ZXEntity::") ? typeof(Actor) :
+            s.StartsWith("ZX.Components.CSelectable::") ? typeof(CSelectable) :
+            s.StartsWith("ZX.Entities.Wonder::") ? typeof(Wonder) :
+            s.StartsWith("ZX.ZXEntityDefaultParams::") ? typeof(Info) :
+            typeof(Player)).GetMethod(s.Split("::")[1], All);
+    }
+    class Hud
+    {
+        public static Type ZXEntityType => typeof(Actor);
+        public static Player Current() => Player.class51_0;
+    }
+    class Player
+    {
+        public static readonly Player class51_0 = new();
+        public static Player smethod_2() => class51_0;
+        public Dictionary<string, Info> dictionary_0 = new();
+        public void method_71(Actor e) => throw new Exception("Displayed a blocking modal");
+        public int method_24(Category c, string s, bool loop)
+        {
+            if (c != Category.Interface || loop) throw new Exception("Invalid cue");
+            Add("cue:" + s);
+            return 0;
+        }
+        public static List<string> Seen = new();
+        public static bool Shuffle;
+        public static bool MissingFile;
+        public static List<List<string>> Mixed = new();
+        static void Add(string s)
+        {
+            if (!SimContext.Visual || SimContext.InSim) throw new Exception("Wrong scope");
+            Seen.Add(s);
+        }
+        public void method_26(Notice n, Point? p) => Add(n.ToString() + p?.X);
+        public void method_37()
+        {
+            if (MissingFile) throw new FileNotFoundException();
+            Add("rejected");
+        }
+        public void method_67() { }
+        public void method_69(DXEntity e, string s, Color c, DXProjectImage image) => Add("select"+s+e.Cell.X);
+        public void method_14(Category c, Unique u, List<string> items) => Add(c.ToString()+u+items.First());
+        public void method_22(Category c, List<string> items) { Mixed.Add(items); Add(c+items.First()); }
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public void method_41(Action<object,List<string>> call, List<string> items) => call(Category.Interface, items);
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public void method_89(Action<object,object,List<string>> call, List<string> items) =>
+            call(Category.UnitVoices, Unique.EntityVoice, items);
+        public void method_68(Point? p, string s, Color c, DXProjectImage image) => Add(s + image?.ID + p?.X);
+        public void method_70(Point p, string s, DXProjectImage image, int ms) => Add(s + ms);
+        public void method_18(Category c, PointF p, string s)
+        {
+            if (MissingFile) throw new FileNotFoundException();
+            Add(s);
+        }
+        public void method_19(Category c, PointF p, string s, int ms) => Add(s + ms);
+        static void Mix(List<string> s)
+        {
+            Mixed.Add(s);
+            if (Shuffle) s.Reverse(); // deterministic stand-in for method_5's in-place shuffle
+        }
+        public void method_20(Category c, PointF p, List<string> s, bool mode) { Mix(s); Add(s.First() + mode); }
+        public void method_21(Category c, PointF p, List<string> s) { Mix(s); Add(s.Last()); }
+    }
+}
+class Tests
+{
+    static void Check(bool condition, string reason)
+    {
+        if (!condition) throw new Exception(reason);
+    }
+    static void Call(string name, params object[] args) =>
+        typeof(NativeEvents).GetMethod(name, G.All).Invoke(null, args);
+    static byte[] Send(NativeEvents source, int tick)
+    {
+        using var bytes = new MemoryStream();
+        source.Write(new BinaryWriter(bytes), tick);
+        return bytes.ToArray();
+    }
+    static void Receive(NativeEvents target, int tick, byte[] data) =>
+        target.Read(new BinaryReader(new MemoryStream(data)), tick);
+    static void Reject(NativeEvents target, int tick, byte[] data)
+    {
+        try { Receive(target, tick, data); }
+        catch (InvalidDataException) { return; }
+        catch (EndOfStreamException) { return; }
+        throw new Exception("Invalid batch accepted");
+    }
+    static void Wonders()
+    {
+        Player.Seen.Clear();
+        var source = new NativeEvents(true);
+        var seat = new NativeEvents(false);
+        var teammate = new NativeEvents(false);
+        var catalog = DXProject.Current.EntityTemplates;
+        var telescope = catalog[60] = new() { ID = 60, ClassType = typeof(TheGreatTelescope), Name = "beholder" };
+        var academy = catalog[70] = new() { ID = 70, ClassType = typeof(TheAcademy), Name = "academy" };
+        var temporary = new TheGreatTelescope { ID = 88, Template = telescope };
+        var real = new TheAcademy { ID = 42, InScene = true, Template = academy, Stats = new() { Name = "server only" } };
+        var local = new TheAcademy { ID = 42, InScene = true, Template = academy, Stats = new() { Name = "学院" } };
+        DXGame.Current.Member = local;
+        var table = Player.class51_0.dictionary_0;
+        table[telescope.Name] = new() { Name = "窥视者", Description = "揭开地图" };
+        var begin = typeof(NativeEvents).GetMethod("BeginWonder", G.All);
+        object Open(DXEntity entity)
+        {
+            object[] args = { entity, null };
+            begin.Invoke(null, args);
+            return args[1];
+        }
+        void Cue(string name) => Call("WonderCue", Category.Interface, name, false);
+        void Close(object state, Exception e=null) => Call("EndWonder", state, e);
+        int created = Wonder.Created;
+        // A build on the command center enters inside the tick. The detached
+        // preview has no world identity. A different window's opening cue
+        // cannot be confused with the first, dedicated one.
+        Cue("One.ogg");
+        SimContext.InSim = true;
+        var current = Open(temporary);
+        Call("WonderCue", Category.Music, "One.ogg", false);
+        Call("WonderCue", Category.Interface, "One.ogg", true);
+        Cue("Finish");
+        Cue("One.ogg");
+        Close(current);
+        Call("PlainMessage", "建成", Color.Green, null);
+        SimContext.InSim = false;
+        // Other celebrations are scheduled on the next start frame.
+        current = Open(real);
+        var inner = Open(new Actor { Template = academy });
+        Cue("One.ogg");
+        Close(inner);
+        Cue("Level.ogg");
+        Close(current);
+        Cue("One.ogg");
+        Close(Open(real), new Exception("Window failed"));
+        Close(Open(new Actor { Template = academy }));
+        var batch = Send(source, 0);
+        Check(BitConverter.ToUInt16(batch, 0) == 3 && BitConverter.ToUInt64(batch, 12) == 0 &&
+            !Encoding.UTF8.GetString(batch).Contains("Level") && !Encoding.UTF8.GetString(batch).Contains("server only"),
+            "unapproved event, detached ID, nonlocal sound or label");
+        for (int i = 0; i < batch.Length; i++) Reject(seat, 0, batch.Take(i).ToArray());
+        var bad = batch.ToArray();
+        bad[3] = 6;
+        Reject(seat, 0, bad);
+        bad = batch.ToArray();
+        Array.Clear(bad, 4, 8);
+        Reject(seat, 0, bad);
+        Check(Player.Seen.Count == 0, "played incomplete wonder");
+        Receive(seat, 0, batch);
+        Receive(seat, 0, batch);
+        Check(Player.Seen.SequenceEqual(new[] { "窥视者 · 揭开地图", "cue:Finish.ogg", "建成", "学院 · +100 XP",
+            "cue:Level.ogg" }), "wonder order or transfer: " + string.Join(",", Player.Seen));
+        table[telescope.Name] = new() { Name = "Beholder", Description = "Shows the map" };
+        local.Stats = new() { Name = "Academy" };
+        Player.Seen.Clear();
+        Receive(teammate, 0, batch);
+        Check(Player.Seen[0] == "Beholder · Shows the map" && Player.Seen[3] == "Academy · +100 XP",
+            "a teammate inherited the wrong language");
+        Player.Seen.Clear();
+        using var checkpoint = new MemoryStream();
+        NativeEvents.WriteEmpty(new BinaryWriter(checkpoint), 0);
+        var returning = new NativeEvents(false);
+        Receive(returning, 0, checkpoint.ToArray());
+        Check(Player.Seen.Count == 0, "checkpoint repeated a celebration");
+        // Rebuilds are real new events. Only a matching, already loaded
+        // local template can supply the bonus after the live actor retires.
+        local.InScene = false;
+        academy._Entity = local;
+        current = Open(real);
+        Cue("Ambiguous");
+        Close(current);
+        Close(Open(real));
+        var next = Send(source, 1);
+        Receive(returning, 1, next);
+        Check(Player.Seen.SequenceEqual(new[] { "Academy · +100 XP", "Academy · +100 XP" }),
+            "rebuild, cached definition or ambiguous cue");
+        Player.Seen.Clear();
+        SimContext.InSim = true;
+        Call("PlainMessage", "Academy · +100 XP", Color.Green, null);
+        SimContext.InSim = false;
+        Close(Open(real));
+        Receive(returning, 2, Send(source, 2));
+        Check(Player.Seen.SequenceEqual(new[] { "Academy · +100 XP" }), "duplicate notice");
+        Player.Seen.Clear();
+        academy.ClassType = typeof(TheCrystalPalace);
+        Receive(returning, 3, next);
+        Check(Player.Seen.Count == 0 && created == Wonder.Created && !SimContext.Visual,
+            "spawned a preview or accepted a mismatched template");
+    }
+    static void Main()
+    {
+        NativeEvents.Install(new HarmonyLib.Harmony(), true);
+        var ballot = new NativeEvents(true);
+        var voter = new NativeEvents(false);
+        NativeEvents.ElectionResult(0, 1);
+        NativeEvents.ElectionResult(2, 2);
+        NativeEvents.ElectionResult(0, 6);
+        NativeEvents.ElectionResult(2, 3);
+        byte[] outcome = Send(ballot, 0);
+        Receive(voter, 0, outcome);
+        Receive(voter, 0, outcome);
+        Check(Player.Seen.Count == 3 && Player.Seen[0].Contains("平票") &&
+              Player.Seen[1].Contains("全票") && Player.Seen[2].Contains("3 比 2"),
+              "aggregate election notices");
+        Player.Seen.Clear();
+        var source = new NativeEvents(true);
+        var receiver = new NativeEvents(false);
+        NativeEvents.OrderRefused();
+        Player.MissingFile = true;
+        NativeEvents.OrderRefused();
+        Player.MissingFile = false;
+        SimContext.InSim = true;
+        NativeEvents.OrderRefused();
+        SimContext.InSim = false;
+        Check(Player.Seen.SequenceEqual(new[] { "rejected" }) && !SimContext.Visual, "private refusal feedback");
+        Player.Seen.Clear();
+        var p = new Point(8, 3);
+        var world = new PointF(5, 4);
+        var icon = new DXProjectImage();
+        Call("Notification", Notice.TrainArrival, p); // Outside simulation.
+        SimContext.InSim = true;
+        Call("Notification", Notice.UnitsAttacked, p);
+        Call("Notification", Notice.None, null);
+        Call("CellMessage", p, "建造", Color.Red, icon, false);
+        Call("PlainMessage", "nested", Color.Red, icon);
+        Call("Unwrap", true);
+        Call("PlainMessage", "ready", Color.White, null);
+        Call("MapMarker", p, "attack", icon, 500);
+        Call("At", Category.Other, world, "One.ogg");
+        Call("At", Category.Effects, world, "Elsewhere/One.ogg");
+        Call("AtTimed", Category.Effects, world, "Two.ogg", 1000);
+        var variants = new List<string> { "One.ogg", "Two.ogg" };
+        Call("AtVariants", Category.Effects, world, variants, true);
+        Call("AtDistant", Category.Effects, world, variants);
+        Call("At", Category.Effects, world, "Ignore.ogg");
+        Call("At", Category.Effects, new PointF(41, 2), "Two.ogg");
+        SimContext.InSim = false;
+        var packet = Send(source, 0);
+        Check(!Encoding.UTF8.GetString(packet).Contains(".ogg"), "Remote filename");
+        Reject(receiver, -1, packet);
+        Reject(receiver, 0, packet.Append((byte)0).ToArray());
+        for (int i=0; i<packet.Length; i++) Reject(receiver, 0, packet.Take(i).ToArray());
+        var malformed = packet.ToArray();
+        int message = malformed.AsSpan().IndexOf(Encoding.UTF8.GetBytes("建造"));
+        malformed[message] = 0xff;
+        Reject(receiver, 0, malformed);
+        Check(Player.Seen.Count == 0, "Part of a malformed batch played");
+        Receive(receiver, 0, packet);
+        Receive(receiver, 0, packet);
+        Reject(receiver, 2, packet);
+        Check(!SimContext.Visual && Player.Seen.SequenceEqual(new[] {
+            "UnitsAttacked8", "建造1018", "ready", "attack500", "One.ogg", "Two.ogg1000", "One.oggTrue", "Two.ogg"
+        }), string.Join(",", Player.Seen));
+        Reject(receiver, 1, new byte[] { 1, 0, 255 });
+        Receive(receiver, 1, Send(source, 1));
+        Driver.InTick = true;
+        for (int i = 0; i < 2100; i++) Call("Notification", Notice.TrainArrival, null);
+        Driver.InTick = false;
+        Receive(receiver, 2, Send(source, 2));
+        Receive(receiver, 3, Send(source, 3));
+        Check(Player.Seen.Count == 2108 && Player.Seen.Last() == "TrainArrival", "Event drain");
+        using var blank = new MemoryStream();
+        NativeEvents.WriteEmpty(new BinaryWriter(blank), 620);
+        var reconnect = new NativeEvents(false);
+        Receive(reconnect, 620, blank.ToArray());
+        Reject(reconnect, 622, packet);
+        Check(Player.Seen.Count == 2108, "Old notifications during rejoin");
+        Receive(reconnect, 621, packet);
+        Receive(reconnect, 621, packet);
+        Check(Player.Seen.Count == 2116, "Reconnect event replay");
+
+        // A burst larger than the sound backlog must not break the room.
+        // Keep all accepted sounds ordered and still admit a full HUD batch.
+        Player.Seen.Clear();
+        SimContext.InSim = true;
+        for (int i = 0; i < 9100; i++) Call("AtTimed", Category.Effects, world, "One.ogg", i);
+        for (int i = 0; i < 2100; i++) Call("Notification", Notice.TrainArrival, null);
+        SimContext.InSim = false;
+        for (int tick = 4; tick <= 9; tick++) Receive(receiver, tick, Send(source, tick));
+        Check(Player.Seen.Count == 8192 + 2048, "bounded backlog");
+        for (int i = 0; i < 8192; i++) Check(Player.Seen[i] == "One.ogg" + i, "sound order");
+        Check(Player.Seen.Skip(8192).All(x => x == "TrainArrival"), "notification reserve");
+        Driver.InTick = true;
+        Call("At", Category.Effects, world, "Two.ogg");
+        Driver.InTick = false;
+        Receive(receiver, 10, Send(source, 10));
+        Check(Player.Seen.Count == 8192 + 2049 && Player.Seen.Last() == "Two.ogg", "queue recovery");
+
+        Player.Seen.Clear();
+        Player.Mixed.Clear();
+        Player.Shuffle = true;
+        SimContext.InSim = true;
+        Call("AtVariants", Category.Effects, world, variants, true);
+        Call("AtVariants", Category.Effects, world, variants, true);
+        variants.Reverse(); // the other mixer's order can differ as well
+        Call("AtDistant", Category.Effects, world, variants);
+        Call("AtDistant", Category.Effects, world, new List<string> { "One.ogg", "Ignore.ogg" });
+        Call("AtVariants", Category.Effects, world, new List<string> { "Two.ogg", "One.ogg", "One.ogg" }, false);
+        Call("AtVariants", Category.Effects, world, new List<string> { "One.ogg", "Two.ogg", "One.ogg" }, false);
+        Call("AtVariants", Category.Effects, world, new List<string> { "One.ogg", "Two.ogg", "Two.ogg" }, false);
+        SimContext.InSim = false;
+        Receive(receiver, 11, Send(source, 11));
+        var lists = Player.Mixed;
+        Check(lists.Count == 6 && lists[0] == lists[1] && lists[1] == lists[2] &&
+            lists[3] == lists[4] && lists[3] != lists[5] && lists[3].Count(s => s == "One.ogg") == 2,
+            "in-place shuffle broke playback, weights or mixer cooldown identity");
+        Check(Player.Seen.Take(3).SequenceEqual(new[] { "Two.oggTrue", "One.oggTrue", "One.ogg" }),
+            "mixer order overwritten");
+        Player.Shuffle = false;
+        Player.Seen.Clear();
+        var actor = new Actor { ID = 201, Template = new() { ID = 67 }, InScene = true, Cell = p };
+        var current = new Actor { ID = 201, Template = new() { ID = 67 }, InScene = true, Cell = new Point(19,2) };
+        DXGame.Current.Member = current;
+        SimContext.InSim = true;
+        Call("EntityMessage", actor, "unit", Color.Green, icon, false);
+        Call("PlainMessage", "duplicate", Color.Green, icon);
+        Call("Unwrap", true);
+        SimContext.InSim = false;
+        byte[] subject = Send(source, 12);
+        var invalid = subject.ToArray();
+        Array.Clear(invalid, 11, 8);
+        Reject(receiver, 12, invalid);
+        // A garrisoned unit retains its selector. Leaving the tower should
+        // restore selection for subsequent notices on the same seat.
+        var garrison = new NativeEvents(false);
+        current.Selectable.Enabled = false;
+        Receive(garrison, 0, subject);
+        current.Selectable.Enabled = true;
+        Receive(garrison, 1, subject);
+        Check(Player.Seen.SequenceEqual(new[] { "unit1018", "selectunit19" }), "garrison notice target");
+        Player.Seen.Clear();
+        Receive(receiver, 12, subject);
+        Receive(receiver, 12, subject);
+        Check(Player.Seen.SequenceEqual(new[] { "selectunit19" }), "entity notice lost current location");
+        current.Team = Team.Enemy;
+        Receive(receiver, 13, subject);
+        current.Team = Team.Player;
+        current.Selectable = null;
+        Receive(receiver, 14, subject);
+        current.Selectable = new();
+        current.Template.ID = 72;
+        Receive(receiver, 15, subject);
+        current.Template.ID = 67;
+        current.Disposed = true;
+        Receive(receiver, 16, subject);
+        DXGame.Current.Member = null;
+        Receive(receiver, 17, subject);
+        Check(Player.Seen.Count == 6 && Player.Seen.Skip(1).All(x => x == "unit1018"),
+            "stale or unavailable actor should leave a normal cell notice");
+        for (int i=13; i<=17; i++) Send(source, i);
+        Player.Seen.Clear();
+        var promoted = typeof(NativeEvents).GetMethod("Promoted", G.All)
+            .CreateDelegate<Action<object,List<string>>>();
+        var deserted = typeof(NativeEvents).GetMethod("Deserted", G.All)
+            .CreateDelegate<Action<object,object,List<string>>>();
+        var player = Player.class51_0;
+        player.method_41(promoted, new() { "Level.ogg" });
+        SimContext.InSim = true;
+        promoted(Category.Interface, new() { "Level.ogg" });
+        promoted(Category.Music, new() { "Level.ogg" });
+        deserted(Category.UnitVoices, Unique.EntityVoice, new() { "Leave.ogg" });
+        player.method_41(promoted, new() { "Level.ogg" });
+        player.method_89(deserted, new() { "Leave.ogg" });
+        player.method_41(promoted, new() { "Leave.ogg" }); // outside local UI catalog
+        player.method_89(deserted, new() { "Level.ogg" }); // outside local voice catalog
+        Call("AtVariants", Category.Effects, world, new List<string> { "One.ogg" }, false);
+        player.method_41(promoted, new() { "One.ogg" });
+        Call("CellMessage", p, "unknown", Color.Red, new DXProjectImage { ID = 999 }, false);
+        Call("Unwrap", true);
+        SimContext.InSim = false;
+        var voices = Send(source, 18);
+        Check(!Encoding.UTF8.GetString(voices).Contains(".ogg"), "voice filename on wire");
+        Receive(receiver, 18, voices);
+        Receive(receiver, 18, voices);
+        Check(Player.Seen.SequenceEqual(new[] { "InterfaceLevel.ogg", "UnitVoicesEntityVoiceLeave.ogg",
+            "One.oggFalse", "InterfaceOne.ogg", "unknown8" }), "announcement scope: "+string.Join(",",Player.Seen));
+        Check(Player.Mixed.Last() != Player.Mixed[Player.Mixed.Count-2], "cooldowns crossed sound banks");
+
+        Player.Seen.Clear();
+        DXProject.NoSounds = true;
+        var silent = new NativeEvents(false);
+        DXProject.NoSounds = false;
+        SimContext.InSim = true;
+        Call("At", Category.Effects, world, "One.ogg");
+        player.method_41(promoted, new() { "Level.ogg" });
+        player.method_89(deserted, new() { "Leave.ogg" });
+        Call("PlainMessage", "still here", Color.Green, null);
+        SimContext.InSim = false;
+        var audio = Send(source, 19);
+        Receive(silent, 19, audio);
+        Receive(silent, 20, audio);
+        Check(Player.Seen.SequenceEqual(new[] { "still here", "still here" }) && !SimContext.Visual,
+            "missing audio directory prevented join or suppressed non-audio messages");
+        Player.Seen.Clear();
+        Player.MissingFile = true;
+        Receive(receiver, 19, audio);
+        Player.MissingFile = false;
+        Receive(receiver, 20, audio);
+        Check(Player.Seen.Count == 7 && Player.Seen[2] == "still here" && Player.Seen[3] == "One.ogg" &&
+            !SimContext.Visual, "one unavailable file prevented playback of remaining or future events");
+        Wonders();
+    }
+}
+'''

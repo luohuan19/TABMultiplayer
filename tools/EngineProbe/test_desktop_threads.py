@@ -44,7 +44,7 @@ class DesktopThreads(TestCase):
         clock = (HERE / 'ReplayClock.cs').read_text()
         desktop = (HERE / 'DesktopSeat.cs').read_text()
         self.assertIn('PerformanceSeat = SmoothSeat && Environment.GetEnvironmentVariable("TABMP_SEAT_PERFORMANCE") == "1";', clock)
-        self.assertIn('cfg.Smooth = ReplayClock.SmoothSeat && !ReplayClock.PerformanceSeat;', desktop)
+        self.assertIn('cfg.Smooth = ReplayClock.SmoothSeat && !ReplayClock.PerformanceSeat && !ReplayClock.NativeSeat;', desktop)
         self.assertIn('if (ReplayClock.SmoothSeat && checkedTick >= 0) CheckInterpolationKey();', desktop)
         self.assertIn('return ReplayClock.SmoothSeat ? displayClock.FrameBudget(', desktop)
 
@@ -66,7 +66,8 @@ using System;
 class Test {
     class Request { public bool Headless, Compact, Performance; }
     /* desktop */
-    bool interpolationKey;
+    bool interpolationKey, nativeSmooth;
+    static class ReplayClock { public static bool NativeSeat; }
     long checkedTick = 12;
     double sampleAt = 500;
     int notices;

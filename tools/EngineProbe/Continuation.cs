@@ -64,6 +64,10 @@ public sealed partial class Session
                 w.Write(state);
                 Ownership.Write(w);
                 Colonies.Write(w);
+                // continuation.py retains the original header. Keep legacy
+                // starts unmarked and refresh the image at this exact cut.
+                if (Get(NativePower.Key) == NativePower.Version)
+                    NativePower.Write(w, SimContext.SessionSeed);
             }
             File.WriteAllBytes(Path.Combine(dir, "grid.bin"), GridSync.Capture());
             File.WriteAllBytes(Path.Combine(dir, "level.bin"), LevelBytes());

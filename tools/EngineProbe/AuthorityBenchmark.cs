@@ -16,6 +16,8 @@ internal static class AuthorityBenchmark
     internal static bool Paced { get; private set; }
     internal static bool ExportView { get; private set; }
     internal static int LiveSeats { get; private set; }
+    internal static int NativeSeats { get; private set; }
+    internal static int RoundTripMs { get; private set; }
     internal static bool Spectator { get; private set; }
     internal static bool RoomTiming { get; private set; }
     internal static bool Cold { get; private set; }
@@ -39,6 +41,16 @@ internal static class AuthorityBenchmark
         Cold = benchmark && Option("COLD", 1) == 1;
         ExportView = benchmark && Option("VIEW", 1) == 1;
         LiveSeats = benchmark ? Option("LIVE", 6) : 0;
+        NativeSeats = benchmark ? Option("NATIVE_SEATS", AuthorityWire.MaxPlayers) : 0;
+        if (NativeSeats > 0)
+        {
+            string setting = Environment.GetEnvironmentVariable("TABMP_PROBE_RTT_MS") ?? "40";
+            if (!ReplayClock.Native || !Paced || Cold || Baseline || !int.TryParse(setting,
+                    System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
+                    out int latency) || latency < 0 || latency > 1000)
+                throw new InvalidDataException("Native seat benchmark requires pacing and 0-1000 ms RTT");
+            RoundTripMs = latency;
+        }
         Spectator = benchmark && Option("SPECTATOR", 1) == 1;
         RoomTiming = benchmark && !ReplayClock.Extending && Option("ROOM_TIMING", 1) == 1;
         if (RoomTiming && !Paced) throw new InvalidDataException("Room timing requires pacing");
@@ -92,7 +104,16 @@ public sealed partial class Session
         using var live = AuthorityBenchmark.LiveSeats > 0 ? new ViewLive(_runDir, AuthorityBenchmark.LiveSeats, 6) : null;
         live?.Start();
         using var spectator = AuthorityBenchmark.Spectator ? new SpectatorFeed(_runDir, limit) : null;
-        var publishUs = live == null && spectator == null ? null : new long[limit];
+        if (ReplayClock.Native)
+        {
+            if (view != null || live != null || spectator != null || baseline != 0)
+                throw new InvalidOperationException("Native publication needs a dedicated optimized run");
+            nativeWorld = new NativeWorld(game, Checksum.Take(-1), true);
+            AuthorityBenchmark.Sorted = AuthorityBenchmark.Skipped = 0; // timed ticks only
+        }
+        using var fanout = AuthorityBenchmark.NativeSeats > 0
+            ? new NativeFanout(AuthorityBenchmark.NativeSeats, AuthorityBenchmark.RoundTripMs) : null;
+        var publishUs = live == null && spectator == null && nativeWorld == null ? null : new long[limit];
         OrderTrace.Start();
         Log.Info($"BENCH START workers={workers} baseline={baseline} paced={paced}");
         if (AuthorityBenchmark.RoomTiming) Log.Info("BENCH ROOM TIMING periodicSnapshots=0");
@@ -105,14 +126,18 @@ public sealed partial class Session
             if (paced != 0) PaceAuthority(clock, ref due, pacing, i, physics);
             long start = clock.ElapsedTicks;
             var orders = _refCmds.TryGetValue(i, out var phases) ? phases[0] : empty;
+            if (nativeWorld != null) NativeDispatch.Begin(i, orders);
             ulong hash = AuthorityStep(game, i, orders);
             if (!_refHashes.TryGetValue(i, out var expected) || expected.Hash != hash)
                 throw new InvalidDataException($"Authority benchmark mismatch at tick {i}");
-            AuthorityWire.Complete(i, hash, orders);
+            var packet = AuthorityWire.Complete(i, hash, orders);
             view?.Record(i);
             if (publishUs != null)
             {
                 long copyStart = clock.ElapsedTicks;
+                if (nativeWorld != null)
+                    packet = nativeWorld.Write(i, hash, packet, NativeDispatch.Receipts(i, orders));
+                fanout?.Publish(i, hash, packet);
                 live?.Publish(Checksum.Get(i));
                 spectator?.Publish(game, i);
                 publishUs[i] = (clock.ElapsedTicks - copyStart) * 1000000 / Stopwatch.Frequency;
@@ -126,12 +151,18 @@ public sealed partial class Session
             if (i == 0 && paced != 0) due = clock.Elapsed.TotalMilliseconds + 1000.0 / 30;
         }
         clock.Stop();
+        if (fanout != null)
+        {
+            fanout.Finish();
+            Log.Info("NATIVE FANOUT " + fanout.Summary);
+        }
         live?.Finish();
         spectator?.Dispose();
         if (publishUs != null)
         {
             Array.Sort(publishUs);
-            string name = spectator == null ? "VIEW" : "SPECTATOR";
+            string name = nativeWorld != null ? "NATIVE BENCH" : (spectator == null ? "VIEW" : "SPECTATOR");
+            if (nativeWorld != null) Log.Info("NATIVE SOURCE " + nativeWorld.Summary);
             Log.Info($"{name} PUBLISH ticks={limit} p95Us={publishUs[(95 * limit - 1) / 100]} maxUs={publishUs[limit-1]}");
         }
         if (pacing != null) Log.Info(pacing.Report);

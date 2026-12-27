@@ -24,7 +24,7 @@ internal static class SceneDrawProbe
     public static void Install(Config cfg)
     {
         if (cfg.Mode != Mode.Record || string.IsNullOrEmpty(cfg.Continue) ||
-            Environment.GetEnvironmentVariable("TABMP_ENGINE_PROBE") == "headless-record") return;
+            Environment.GetEnvironmentVariable("TABMP_ENGINE_PROBE") is "headless-record" or "desktop-frozen") return;
         InstallDraw(new Harmony("tabmp.diagnostics.draw"));
     }
 
@@ -65,6 +65,8 @@ internal static class SceneDrawProbe
     static void AfterInput(SeatFrameStats.Phase __state)
     {
         SeatFrameStats.Mark(__state);
+        if ((ReplayClock.Display || ReplayClock.MeasureNative) && Session.LockstepRunning)
+            Session.Instance.ObserveFrozenInput();
         if (__state == SeatFrameStats.Phase.Between && ReplayClock.SmoothSeat)
             Session.Instance?.SeatInputProcessed();
     }
@@ -107,9 +109,23 @@ internal static class SceneDrawProbe
 
     static bool Draw(DXScene scene)
     {
+        if (ReplayClock.Display)
+        {
+            bool rendered = original(scene);
+            if (rendered && Session.LockstepRunning && ReferenceEquals(scene, DXScene.Current) &&
+                scene.RootObject is DXIsometricGridObject) Session.Instance.FrozenDraw(scene);
+            return rendered;
+        }
         if (ReplayClock.Seat)
         {
-            using (SeatFrameStats.TimeView(SeatFrameStats.Part.Draw)) return original(scene);
+            bool rendered;
+            using (SeatFrameStats.TimeView(SeatFrameStats.Part.Draw)) rendered = original(scene);
+            if (ReplayClock.NativeSeat && rendered && Session.LockstepRunning)
+            {
+                Session.Instance.NativeDrawn(scene);
+                if (ReplayClock.MeasureNative) Session.Instance.FrozenDraw(scene);
+            }
+            return rendered;
         }
         if (TABMP.Sim.Driver.TicksRun < 3 || !Session.LockstepRunning || DXGame.Current == null || DXGame.Current.Paused ||
             !(DXScene.Current?.RootObject is DXIsometricGridObject) || !ReferenceEquals(scene, DXScene.Current))

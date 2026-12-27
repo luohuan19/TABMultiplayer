@@ -21,6 +21,7 @@ public sealed partial class Session
     Action<CmdKind, byte[]> ProbeSubmit;
     static readonly bool PlayerRoom = Environment.GetEnvironmentVariable("TABMP_AUTHORITY_ROOM") == "1";
     sealed class LobbyCancelled : OperationCanceledException { }
+    sealed class VoteAbandoned : OperationCanceledException { }
 
     internal void RunAuthorityProbe(DXGame game, long limit)
     {
@@ -36,6 +37,7 @@ public sealed partial class Session
         var loaded = Checksum.Take(-1);
         File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
         byte[] initial = StartingWorld(loaded);
+        if (ReplayClock.Native) nativeWorld = new NativeWorld(game, loaded, true);
         Log.Info($"AUTH READY slot={slot} players={players} start={loaded.Hash:X16}");
         Log.Info($"AUTH ENGINE slot={slot} optimized={ReplayClock.Optimize} workers={AuthorityBenchmark.Workers}");
         try
@@ -48,6 +50,13 @@ public sealed partial class Session
             Log.Info("AUTH LOBBY CANCELLED");
             Diag.Shutdown("host cancelled the lobby");
             Environment.Exit(20);
+            return;
+        }
+        catch (VoteAbandoned)
+        {
+            Log.Info("AUTH EMPTY VOTE ABANDONED");
+            Diag.Shutdown("host discarded an empty room with an unresolved election");
+            Environment.Exit(21);
             return;
         }
 
@@ -71,6 +80,7 @@ public sealed partial class Session
         // Seat bundles are usable only with the same diagnostic Mod binary.
         w.Write(typeof(Session).Module.ModuleVersionId.ToByteArray());
         w.Write(typeof(DXGame).Module.ModuleVersionId.ToByteArray());
+        if (ReplayClock.Native) w.Write(NativeWorld.Version);
         foreach (var name in new[] { "header.txt", "session.zxsav", "session.zxcheck", "start.bin", "grid.bin" })
         {
             using var input = File.OpenRead(Path.Combine(_recDir, name));
@@ -98,7 +108,7 @@ public sealed partial class Session
         Engine.WaitForGameLogic.Invoke(game, null);
         var state = Checksum.Get(tick);
         if (state == null || Driver.TicksRun != tick + 1 || Driver.DeferredRanFor != tick + 1 ||
-            _compared != tick + 1 || EndGame.Active)
+            _compared != tick + 1 || (EndGame.Active && nativeWorld == null))
             throw new InvalidOperationException($"Incomplete boundary at {tick}");
         if (tick == 0)
             File.WriteAllBytes(Path.Combine(_runDir, "probe-start.bin"), Checksum.Serialize(state));
@@ -117,7 +127,44 @@ public sealed partial class Session
         }
     }
 
-    static IDisposable Lobby(string room, AuthorityWire.Peer[] peers, byte[] initial, long limit)
+    Action awaitFirstNativeReceipt;
+
+    void VerifyRoomStart(AuthorityWire.Peer[] peers, ulong hash)
+    {
+        // The lobby still requires every requested seat. A desktop can
+        // disappear after admission while applying the first world packet.
+        // Only the native protocol can recover it from a later checkpoint.
+        if (nativeReturns == null)
+        {
+            WaitFor(() => peers.Any(p => p.Failure != null) || peers.All(p => p.VerifiedTick == 0), 15000);
+            if (peers.Any(p => p.Failure != null)) throw new InvalidDataException("Start verification failed");
+        }
+        else
+        {
+            try { WaitFor(() => peers.All(p => p.Failure != null || p.VerifiedTick == 0), 15000); }
+            catch (TimeoutException)
+            {
+                foreach (var peer in peers)
+                    if (peer.Failure == null && peer.VerifiedTick < 0) peer.ExpireStart();
+            }
+            // No input can have been accepted before the first real ACK.
+            // Do not run tick zero twice or write a save to recover it.
+            if (!peers.Any(p => p.VerifiedTick == 0) && nativeWorld.Result == null)
+                awaitFirstNativeReceipt();
+            awaitFirstNativeReceipt = null;
+        }
+        var missing = new List<int>();
+        for (int i = 0; i < peers.Length; i++)
+            // An ACK followed by a disconnect is a valid start. The normal
+            // empty-room hold takes over before tick one.
+            if (peers[i].VerifiedTick != 0 || (nativeReturns == null && peers[i].Failure != null)) missing.Add(i + 1);
+        if (missing.Count == peers.Length || missing.Count > 0 && nativeReturns == null)
+            throw new InvalidDataException("Start verification failed");
+        string suffix = missing.Count == 0 ? "" : " nativeOffline=" + string.Join(",", missing);
+        Log.Info($"AUTH START verified={peers.Length - missing.Count} tick=0 hash={hash:X16}{suffix}");
+    }
+
+    IDisposable Lobby(string room, AuthorityWire.Peer[] peers, byte[] initial, long limit)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         var tickets = new Guid[peers.Length];
@@ -160,6 +207,9 @@ public sealed partial class Session
                     if (new FileInfo(request).Length != 1 || File.ReadAllText(request, MarkerEncoding) != "1") return;
                 }
                 catch (FileNotFoundException) { return; }
+                // In the gap between admission and ACK 0 a return can
+                // already have passed its proof on the existing listener.
+                if (nativeReturns != null && !nativeReturns.TryCloseEmpty()) return;
                 Mark(Path.Combine(CloudDirectory, "cancelled"), "1");
                 throw new LobbyCancelled();
             }
@@ -167,8 +217,13 @@ public sealed partial class Session
             void HostLeft()
             {
                 joined--;
-                Mark(vacant, "1");
+                if (managed) Mark(vacant, "1");
                 Log.Info($"AUTH LOBBY HOST LEFT joined={joined}/{peers.Length}");
+            }
+            void GuestLeft(int slot)
+            {
+                joined--;
+                Log.Info($"AUTH LOBBY GUEST LEFT slot={slot} joined={joined}/{peers.Length}");
             }
             void Admitted(int slot)
             {
@@ -179,12 +234,20 @@ public sealed partial class Session
             }
             if (PlayerRoom)
                 AuthorityWire.AdmitRoom(listener, tickets, peers, SimContext.SessionSeed, initial, limit, Admitted,
-                    recover: true, checkLobby: managed ? CheckLobby : null, hostLeft: managed ? HostLeft : null);
+                    recover: true, checkLobby: managed ? CheckLobby : null, hostLeft: managed || ReplayClock.Native ? HostLeft : null,
+                    native: ReplayClock.Native, guestLeft: GuestLeft);
             else
                 AdmitLoopback(listener, tickets, peers, initial, limit, Admitted);
             foreach (var peer in peers) peer.Start();
             if (!PlayerRoom) return null;
-            var recovery = AuthorityWire.KeepListening(listener, peers, SimContext.SessionSeed, initial, limit);
+            if (ReplayClock.Native)
+            {
+                nativeReturns = new NativeReturns();
+                awaitFirstNativeReceipt = () => WaitForFirstNativeReceipt(peers, () => clock.ElapsedMilliseconds,
+                    managed ? CheckLobby : null, managed ? room : null,
+                    Mayors.RoomRound > 0 ? Mayors.RoomChoice(0) : null);
+            }
+            var recovery = AuthorityWire.KeepListening(listener, peers, SimContext.SessionSeed, initial, limit, nativeReturns);
             retain = true;
             return recovery;
         }
@@ -238,17 +301,37 @@ public sealed partial class Session
         due += 1000.0 / 30;
     }
 
+    // A hard wire limit closes both ends at the last packet, even when
+    // that packet opens an election. Managed timers use the live protocol
+    // and send the ordinary explicit Finish after a complete boundary.
+    static int CloudTimer(long wireLimit)
+    {
+        string timer = Environment.GetEnvironmentVariable("TABMP_CLOUD_TIMER");
+        if (string.IsNullOrEmpty(timer)) return 0;
+        if (!PlayerRoom || string.IsNullOrEmpty(CloudDirectory) || wireLimit != 0 ||
+            !int.TryParse(timer, out int ticks) || ticks < 240 || ticks > 100000 || timer != ticks.ToString())
+            throw new InvalidDataException("Invalid managed room timer");
+        return ticks;
+    }
+
     long Serve(DXGame game, string room, int players, byte[] initial, long limit)
     {
+        int timer = CloudTimer(limit);
         var peers = new AuthorityWire.Peer[players];
         try
         {
             using var listener = Lobby(room, peers, initial, limit);
-            using var csv = limit == 0 ? null : new StreamWriter(Path.Combine(_runDir, "progress.csv"));
+            if (nativeReturns != null) nativeSocial = new NativeSocial(peers);
+            using var csv = limit == 0 && timer == 0 ? null : new StreamWriter(Path.Combine(_runDir, "progress.csv"));
             using var journal = limit == 0 ? null : new BinaryWriter(File.Create(Path.Combine(_runDir, "commands.bin")));
             limit = AuthorityWire.Bound(limit);
             bool finished = false;
             uint sequence = 0;
+            // A lab-only player can submit ordinary building orders in a
+            // finite loopback run. A managed player room never injects them.
+            var play = nativeWorld != null && limit <= 100000 && string.IsNullOrEmpty(CloudDirectory) &&
+                Environment.GetEnvironmentVariable("TABMP_PROBE_PLAY") == "1" ? new NativePlayTest() : null;
+            uint generated = 0;
             int delay = 0;
             if (PlayerRoom)
             {
@@ -263,11 +346,29 @@ public sealed partial class Session
             var pacing = AuthorityBenchmark.Smooth ? new AuthorityPacing() : null;
             for (long tick = 0; tick < limit; tick++)
             {
-                if (PlayerRoom && peers.All(p => p.Failure != null))
+                if (tick > 0) nativeSocial?.Pump();
+                if (PlayerRoom && nativeReturns == null && peers.All(p => p.Failure != null))
                 {
                     if (tick > 0) SaveCloudBoundary(game, tick, true);
                     throw new IOException("All room participants disconnected");
                 }
+                // A confirmed return can spend an arbitrary time in a
+                // manual pause and disconnect again before resuming. Use
+                // the normal empty-room grace for each new absence without
+                // advancing a tick or clearing the host's pause request.
+                while (nativeReturns != null && tick > 0 && Mayors.RoomRound == 0 && peers.All(p => p.Failure != null))
+                {
+                    if (WaitEmptyRoom(game, tick, peers, clock))
+                    {
+                        finished = true;
+                        limit = tick;
+                        if (!closedEmpty)
+                            foreach (var peer in peers) peer.Finish(limit);
+                        break;
+                    }
+                    due = clock.Elapsed.TotalMilliseconds;
+                }
+                if (finished) break;
                 NetCommand decision = null;
                 if (PlayerRoom && tick > 0 && Mayors.RoomRound > 0)
                 {
@@ -276,6 +377,8 @@ public sealed partial class Session
                     clock.Start();
                     due = clock.Elapsed.TotalMilliseconds;
                 }
+                if (timer > 0 && tick >= timer && decision == null)
+                    throw new InvalidDataException("Only an election decision may extend the room timer");
                 bool physics = pacing != null && Driver.AuthorityPhysicsDue(tick);
                 PaceAuthority(clock, ref due, pacing, tick, physics);
                 long begin = clock.ElapsedTicks;
@@ -283,15 +386,24 @@ public sealed partial class Session
                 for (int i = 0; i < (decision == null ? peers.Length : 1); i++)
                 {
                     var cmd = decision ?? peers[i].Take(tick, delay);
+                    if (i == 0 && cmd == null && play != null)
+                    {
+                        cmd = play.Next(tick, 1);
+                        if (cmd != null) cmd.Seq = ++generated;
+                    }
                     if (cmd == null) continue;
                     uint request = cmd.Seq;
                     cmd.IssueTime = cmd.Seq = ++sequence;
                     orders.Add(cmd);
                     Log.Info($"AUTH ACCEPT tick={tick} slot={cmd.Player} request={request} seq={sequence} kind={cmd.Kind}");
                 }
+                if (nativeWorld != null) NativeDispatch.Begin(tick, orders);
                 ulong hash = AuthorityStep(game, tick, orders);
+                if (timer > 0 && tick >= timer) Log.Info($"CLOUD TIMER decision tick={tick}");
                 var packet = AuthorityWire.Complete(tick, hash, orders,
-                    PlayerRoom && Mayors.RoomRound > 0 ? Mayors.RoomChoice(0) : null);
+                    PlayerRoom && !EndGame.Active && Mayors.RoomRound > 0 ? Mayors.RoomChoice(0) : null);
+                if (nativeWorld != null)
+                    packet = nativeWorld.Write(tick, hash, packet, NativeDispatch.Receipts(tick, orders));
                 pacing?.Observe(tick, physics, orders.Count != 0,
                     (clock.ElapsedTicks - begin) * 1000.0 / Stopwatch.Frequency);
                 if (journal != null && orders.Count != 0)
@@ -301,32 +413,94 @@ public sealed partial class Session
                     NetCommand.WriteList(journal, orders);
                 }
                 foreach (var peer in peers) peer.Publish(tick, hash, packet);
+                lastSequence = sequence;
+                bool completedGame = nativeWorld?.Result != null;
+                if (!completedGame && EndGame.Active && nativeWorld != null)
+                    throw new InvalidDataException("Game finished without a confirmed outcome");
+                bool timedOut = timer > 0 && tick + 1 >= timer;
+                // Preserve the generation which acknowledged the opening
+                // world until its receipt has been counted by VerifyRoomStart.
+                if (tick > 0 && !completedGame && !timedOut && Mayors.RoomRound == 0 && tick + 1 < limit) ApplyReturns();
                 csv?.WriteLine($"{tick},{clock.ElapsedMilliseconds}," + string.Join(",", peers.Select(p => p.VerifiedTick)));
-                if (PlayerRoom && tick > 0 && tick + 1 < limit && tick % 5 == 0 &&
-                    ControlBoundary(game, tick + 1, peers, clock))
+                if (tick == 0)
+                {
+                    // The lobby keeps its own deadline. Time spent waiting
+                    // for a desktop to open or reopen is not simulation work.
+                    if (nativeReturns != null) clock.Stop();
+                    VerifyRoomStart(peers, hash);
+                    if (PlayerRoom && !string.IsNullOrEmpty(CloudDirectory))
+                        Mark(Path.Combine(CloudDirectory, "started"), "1");
+                    if (nativeReturns != null) clock.Start();
+                    due = clock.Elapsed.TotalMilliseconds + 1000.0 / 30;
+                }
+                if (completedGame)
+                {
+                    Log.Info($"NATIVE END next={tick + 1} result={nativeWorld.Result}");
+                    if (tick + 1 < limit)
+                    {
+                        finished = true;
+                        limit = tick + 1;
+                        foreach (var peer in peers) peer.Finish(limit);
+                    }
+                    break;
+                }
+                if (timedOut)
+                {
+                    // Keep the live election open, including its normal
+                    // return, voting and host-abandonment rules. On the
+                    // first complete boundary save before waiting for ACKs.
+                    if (Mayors.RoomRound > 0) continue;
+                    if (!SaveCloudBoundary(game, tick + 1, true, peers, clock, timed: true))
+                        throw new IOException("Cloud timer save failed");
+                }
+                if (timedOut || (PlayerRoom && tick > 0 && tick + 1 < limit &&
+                    (ReadSeatPause(peers, Mayors.RoomRound > 0) || tick % 5 == 0) &&
+                    ControlBoundary(game, tick + 1, peers, clock)))
                 {
                     finished = true;
                     limit = tick + 1;
                     foreach (var peer in peers) peer.Finish(limit);
                     break;
                 }
-                if (tick == 0)
-                {
-                    WaitFor(() => peers.Any(p => p.Failure != null) || peers.All(p => p.VerifiedTick == 0), 15000);
-                    if (peers.Any(p => p.Failure != null)) throw new InvalidDataException("Start verification failed");
-                    Log.Info($"AUTH START verified={players} tick=0 hash={hash:X16}");
-                    if (PlayerRoom && !string.IsNullOrEmpty(CloudDirectory))
-                        Mark(Path.Combine(CloudDirectory, "started"), "1");
-                    due = clock.Elapsed.TotalMilliseconds + 1000.0 / 30;
-                }
             }
+            nativeReturns?.StopReturns();
             ReportElapsed(clock, limit);
+            if (nativeWorld != null) Log.Info("NATIVE SOURCE " + nativeWorld.Summary);
+            if (play != null) Log.Info("NATIVE PLAY done " + play.Summary);
             if (pacing != null) Log.Info(pacing.Report);
             // The final drain is outside the measured simulation. A lost seat
             // invalidates this test, but does not interrupt any previous tick.
             bool Confirmed(AuthorityWire.Peer p) =>
                 p.VerifiedTick == limit - 1 && (!finished || p.FinishReceived);
-            try { WaitFor(() => peers.All(p => p.Failure != null || Confirmed(p)), 15000); }
+            // A live renderer can still be loading assets when the room
+            // ends. Allow its normal backlog at 30 TPS plus five seconds
+            // to resume. Failed links leave immediately. Only a real ACK
+            // resets this timer, and the whole drain remains bounded.
+            const int nativeIdleMs = AuthorityWire.NativeWindow * 1000 / 30 + 5000;
+            var drain = Stopwatch.StartNew();
+            long[] lastAck = new long[players], lastProgress = new long[players];
+            bool Drained()
+            {
+                bool waiting = false;
+                for (int i = 0; i < peers.Length; i++)
+                {
+                    var peer = peers[i];
+                    if (peer.Failure != null || Confirmed(peer)) continue;
+                    long ack = peer.VerifiedTick, now = drain.ElapsedMilliseconds;
+                    if (ack != lastAck[i])
+                    {
+                        lastAck[i] = ack;
+                        lastProgress[i] = now;
+                    }
+                    if (nativeWorld != null && now - lastProgress[i] >= nativeIdleMs)
+                    {
+                        if (!Confirmed(peer)) peer.ExpireFinish();
+                    }
+                    else waiting = true;
+                }
+                return !waiting;
+            }
+            try { WaitFor(Drained, nativeWorld == null ? 15000 : 90000); }
             catch (TimeoutException) when (PlayerRoom)
             {
                 // One expired link must not invalidate everyone else's ACKs.
@@ -340,11 +514,11 @@ public sealed partial class Session
                 Log.Info($"AUTH FINAL slot={i + 1} ack={peer.VerifiedTick} duplicates={peer.Duplicates} failure={peer.Failure ?? "none"}");
                 if (!PlayerRoom && peer.Failure != null) throw new IOException(peer.Failure);
             }
-            if (PlayerRoom && !peers.Any(p => p.Failure == null && Confirmed(p)))
-                throw new IOException("No participant verified the final tick");
-            if (PlayerRoom && !finished && !string.IsNullOrEmpty(CloudDirectory) &&
+            bool unverified = PlayerRoom && !closedEmpty && !peers.Any(p => p.Failure == null && Confirmed(p));
+            if (PlayerRoom && nativeWorld?.Result == null && !finished && !string.IsNullOrEmpty(CloudDirectory) &&
                 !SaveCloudBoundary(game, limit, true))
                 throw new IOException("Cloud final save failed");
+            if (unverified) throw new IOException("No participant verified the final tick");
             return limit;
         }
         finally

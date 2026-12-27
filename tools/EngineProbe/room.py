@@ -18,6 +18,27 @@ from check_replay import ROW, check_clock
 from roundtrip import read_hud, snapshot
 
 
+def import_clr_crash(code, console):
+    """Recognize only the Wine/.NET 4.8 crash seen in offline cloud imports."""
+    if code != 2:
+        return False
+    # Wine prints literal backslash-n inside each quoted event. Require
+    # adjacent records from a single Wine thread, ending the process log.
+    with console.open('rb') as stream:
+        end = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, end - 2048))
+        if end > 2048:
+            stream.readline(2048)  # discard any partial line at the cut
+        tail = stream.read(2048)
+    return re.search(
+        rb'^(?P<thread>[\da-fA-F]{4,8}):err:eventlog:ReportEventW L"Application: '
+        rb'They Are Billions Unofficial Multiplayer Mod\.exe\\n"\r?\n'
+        rb'(?P=thread):err:eventlog:ReportEventW L"Framework Version: v4\.0\.30319\\n"\r?\n'
+        rb'(?P=thread):err:eventlog:ReportEventW L"Description: The process was terminated due to '
+        rb'an internal error in the \.NET Runtime at IP [\da-fA-F]{16} \([\da-fA-F]{16}\) '
+        rb'with exit code 80131506\.\\n"(?:\r?\n)?\Z', tail, re.MULTILINE) is not None
+
+
 def read_ticket(path):
     """Parse only the two lines written atomically by AuthorityProbe.Lobby."""
     with path.open("rb") as stream:
@@ -41,7 +62,7 @@ def publish_seats(room, world, players, ticks):
     # Keep the archive within the Windows JoinRoom reader's limits. Reserve
     # space for seat.txt and the optional public TLS entrance metadata.
     mib = 1024 * 1024
-    remaining = 256 * mib - 128 - 160
+    remaining = 256 * mib - 128 - 352
     for name in authority.START:
         size = (world / name).stat().st_size
         maximum = mib if name == 'header.txt' else 128 * mib
@@ -169,25 +190,47 @@ def runner_heartbeat(cloud):
             pass
 
 
-def report_admissions(room, pending):
+def report_admissions(room, pending, was_recall=False):
     # The engine retires the private ticket only after the player's handshake.
     # Publish slot numbers only, never the ticket or the reconnect secret.
     vacant = (room / 'host.vacant').is_file()
-    if vacant and 1 not in pending:
+    # After all handshakes the host can only use the saved return record.
+    # A disconnect and the last admission may fall in the same polling interval.
+    marker = room / 'host.recall'
+    try:
+        recall = (vacant and not marker.is_symlink() and marker.is_file()
+                  and marker.stat().st_size == 1 and marker.read_bytes() == b'1')
+    except FileNotFoundError:
+        recall = False
+    if vacant and (1 not in pending or recall != was_recall):
         pending.add(1)
-        print('VACANT  1', flush=True)
+        print('RECALL  1' if recall else 'VACANT  1', flush=True)
     for slot in sorted(pending):
         if slot == 1 and vacant:
             continue
         if not (room / f'seat-{slot}.txt').exists():
             pending.remove(slot)
             print(f'TAKEN  {slot}', flush=True)
+    return recall
 
 
 def lobby_cancelled(cloud):
     marker = cloud / 'cancelled'
-    return (not (cloud / 'started').exists() and not marker.is_symlink() and marker.is_file()
-            and marker.stat().st_size == 1 and marker.read_bytes() == b'1')
+    return (not any(os.path.lexists(cloud / name) for name in ('started', 'abandoned'))
+            and not marker.is_symlink() and marker.is_file() and marker.stat().st_size == 1
+            and marker.read_bytes() == b'1')
+
+
+def ballot_abandoned(cloud):
+    """A distinct engine acknowledgement, never a clean save or a lobby cancellation."""
+    if any(os.path.lexists(cloud / name) for name in ('cancelled', 'finished')):
+        return False
+    for name in ('started', 'abandoned'):
+        marker = cloud / name
+        if (marker.is_symlink() or not marker.is_file() or marker.stat().st_nlink != 1
+                or marker.stat().st_size != 1 or marker.read_bytes() != b'1'):
+            return False
+    return True
 
 
 def run(game, source, room, ticks, players, server_workers=0, smooth=False, *, stopping=None):
@@ -203,6 +246,7 @@ def run(game, source, room, ticks, players, server_workers=0, smooth=False, *, s
     scratch = Path(tempfile.mkdtemp(dir=room)).resolve()
     process = env = None
     failed = True
+    abandoned = False
     try:
         env = authority.clone(prefix, program, scratch, 0)
         if Path(env['WINEPREFIX']).resolve(strict=True) != scratch / '0/prefix':
@@ -211,7 +255,14 @@ def run(game, source, room, ticks, players, server_workers=0, smooth=False, *, s
             raise KeyboardInterrupt
         env.update(authority.seat_settings(0, server_workers, smooth))
         env.update(TABMP_PROBE_PLAYERS=str(players), TABMP_AUTHORITY_ROOM='1')
-        args = ['bash', authority.HERE / 'run-headless.sh', game, world, str(ticks), '--authority']
+        # A seat with a fixed wire limit closes immediately on that packet.
+        # Let the host finish a pending election and checkpoint before
+        # explicitly closing a managed room, even when it has a timer.
+        wire_ticks = 0 if managed else ticks
+        env.pop('TABMP_CLOUD_TIMER', None)
+        if managed and ticks:
+            env['TABMP_CLOUD_TIMER'] = str(ticks)
+        args = ['bash', authority.HERE / 'run-headless.sh', game, world, str(wire_ticks), '--authority']
         with (world / 'console.log').open('wb') as log:
             process = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT,
                                        start_new_session=True)
@@ -224,18 +275,19 @@ def run(game, source, room, ticks, players, server_workers=0, smooth=False, *, s
             # The room and its host gateway share the Linux monotonic clock.
             # Time spent compressing/copying the map counts towards admission.
             print(f'LOBBY  {int(time.monotonic())}', flush=True)
-        port, target = publish_seats(room, world, players, ticks)
+        port, target = publish_seats(room, world, players, wire_ticks)
         print(f'PORT  {port}', flush=True)
         for slot in range(1, players + 1):
             print(f'SEAT  {slot} {target / f"seat-{slot}.zip"}', flush=True)
         pending = set(range(1, players + 1)) if managed else set()
         cloud = Path('/home/probe/cloud')
         lobby = managed
+        recall = False
         while True:
             if stopping and stopping():
                 raise KeyboardInterrupt
             if lobby:
-                report_admissions(room, pending)
+                recall = report_admissions(room, pending, recall)
                 lobby = bool(pending) or not (cloud / 'started').is_file()
             now = time.monotonic()
             if watchdog and now >= next_heartbeat:
@@ -253,12 +305,18 @@ def run(game, source, room, ticks, players, server_workers=0, smooth=False, *, s
             print('CANCELLED', flush=True)
             failed = False
             return False
+        if code == 21 and managed and env.get('TABMP_NATIVE_ROOM') != '0' and ballot_abandoned(cloud):
+            abandoned = True
+            failed = False
+            return False
         if code:
             raise ValueError(f'Server exited with {code}. See {world}')
         failed = False
         return True
     finally:
         finish(process, env, scratch, room, world, players, failed)
+        if abandoned:
+            print('ABANDONED', flush=True)
 
 
 def live_summary(world):
@@ -267,6 +325,7 @@ def live_summary(world):
     markers = ('HEADLESS platform selected', 'CLOCK PROBE took over', 'HEADLESS images=',
                'Recorded start state applied:', 'World grid vs the recording:', 'ORDER PREP',
                'AUTH ENGINE ', 'AUTH START ', 'AUTH FINAL ', 'AUTH COMPLETE ', 'PACE SMOOTH',
+               'NATIVE BEGIN source=True ', 'NATIVE END ', 'NATIVE EMPTY closed ', 'CLOUD TIMER decision ',
                'DIVERGED at tick', 'Applying the recorded start state failed', 'CLOCK PROBE stopped')
     lines = []
     clock = ''
@@ -282,47 +341,95 @@ def live_summary(world):
     return ''.join(lines) + '\n' + clock
 
 
-def verified_ticks(log, requested, managed):
-    reported = re.findall(r'AUTH COMPLETE ticks=([1-9][0-9]*) slot=0(?:\r?$)', log, flags=re.MULTILINE)
-    if len(reported) != 1:
+def engine_events(log, message):
+    # Never count message fragments embedded in e.g. a peer's failure text
+    # as a completed checkpoint, end result or seat acknowledgement.
+    prefix = r'^(?:\d\d:\d\d:\d\d\.\d{3} \[INF\] \[T\d+\] )?'
+    return re.findall(prefix + message + r'\r?$', log, flags=re.MULTILINE)
+
+
+def completion(log, requested, managed):
+    reported = engine_events(log, r'AUTH COMPLETE ticks=([1-9][0-9]*) slot=0')
+    if len(reported) != 1 or log.count('AUTH COMPLETE ') != 1:
         raise ValueError('Missing unique room completion')
     actual = int(reported[0])
-    if actual != requested:
-        if not managed or (requested and actual > requested):
-            raise ValueError('Unexpected room duration')
-        saved = re.findall(r'CLOUD SAVE complete next=(\d+) final=True(?:\r?$)', log, flags=re.MULTILINE)
-        if saved != reported:
-            raise ValueError('Missing final save at requested stop')
-    return actual
+    decisions = engine_events(log, r'CLOUD TIMER decision tick=(\d+)')
+    extra = max(0, actual - requested) if managed and requested else 0
+    if (len(decisions) != log.count('CLOUD TIMER decision ') or len(decisions) != extra
+            or any(tick != str(requested + i) for i, tick in enumerate(decisions))
+            or (not managed and actual > requested)):
+        raise ValueError('Unexpected room duration')
+    saved = engine_events(log, r'CLOUD SAVE complete next=(\d+) final=True')
+    outcomes = engine_events(log, r'NATIVE END next=(\d+) result=(Won|Lost)')
+    empty = engine_events(log, r'NATIVE EMPTY closed next=(\d+)')
+    if len(outcomes) != log.count('NATIVE END ') or len(empty) != log.count('NATIVE EMPTY closed '):
+        raise ValueError('Malformed authority completion')
+    if outcomes:
+        if len(outcomes) != 1 or outcomes[0][0] != reported[0] or empty or saved:
+            raise ValueError('Inconsistent native game result')
+        return actual, outcomes[0][1], False
+    if empty:
+        if not managed or empty != reported or saved != reported:
+            raise ValueError('Unconfirmed empty room archive')
+        return actual, None, True
+    if managed and saved != reported:
+        raise ValueError('Missing final save at requested stop')
+    if not managed and actual != requested:
+        raise ValueError('Unexpected room duration')
+    return actual, None, False
 
 
-def verify(room, ticks, players, server_workers=0, smooth=False, *, managed=False):
+def verified_ticks(log, requested, managed):
+    return completion(log, requested, managed)[0]
+
+
+def verify_room_start(log, players, checksum=None, events=()):
+    """Require a receipt for every seat except explicitly offline native seats."""
+    starts = engine_events(log, r'AUTH START verified=([1-6]) tick=0 hash=([A-F0-9]{16})'
+                               r'(?: nativeOffline=([1-6](?:,[1-6]){0,4}))?')
+    if (len(starts) != 1 or log.count('AUTH START ') != 1 or
+            any(event[0] == 0 for event in events)):
+        raise ValueError('Missing or inconsistent room start verification')
+    confirmed, digest, offline = starts[0]
+    if checksum is not None and digest != f'{checksum:016X}':
+        raise ValueError('Initial verification does not match the authority')
+    missing = [int(slot) for slot in offline.split(',')] if offline else []
+    if (int(confirmed) + len(missing) != players or missing != sorted(set(missing)) or
+            (missing and (max(missing) > players or len(engine_events(
+                log, r'NATIVE BEGIN source=True count=[1-9]\d* rows=[A-F0-9]{16}')) != 1))):
+        raise ValueError('Incorrect native admission accounting')
+
+
+def verify(room, ticks, players, server_workers=0, smooth=False, *, managed=False, timer=0):
     world = room / 'world-0'
+    if timer and (ticks or not managed):
+        raise ValueError('Managed timers require live seats')
     live = ticks == 0
     if live:
         log = live_summary(world)
     else:
         result, = world.glob('replay-*')
         log = (result / 'probe-replay.log').read_text(encoding='utf-8-sig', errors='replace')
-    ticks = verified_ticks(log, ticks, managed)
+    ticks, outcome, archived_empty = completion(log, timer or ticks, managed)
     authority.check_loaded(log)
     authority.verify_engine(log, 0, server_workers)
     authority.check_smoothing(log, ticks, smooth)
     elapsed, _ = check_clock(log, ticks, slot=0)
     if live:
-        if re.findall(r'AUTH START verified=(\d+) tick=0 hash=[A-F0-9]{16}\b', log) != [str(players)]:
-            raise ValueError('Missing live room start verification')
+        verify_room_start(log, players)
         orders = ''
     else:
         orders = f'{verify_journal(result, log, ticks, players)} orders, '
-    finals = re.findall(r'AUTH FINAL slot=(\d+) ack=(-?\d+) duplicates=\d+ failure=([^\r\n]+)', log)
+    finals = engine_events(log, r'AUTH FINAL slot=(\d+) ack=(-?\d+) duplicates=\d+ failure=([^\r\n]+)')
     if [int(slot) for slot, _, _ in finals] != list(range(1, players + 1)):
         raise ValueError('Incomplete seat results')
     healthy = [int(ack) for _, ack, failure in finals if failure == 'none']
-    if not healthy or any(ack != ticks - 1 for ack in healthy):
+    if (not healthy and not archived_empty) or any(ack != ticks - 1 for ack in healthy):
         raise ValueError('Missing final acknowledgement')
     print(f'COMPLETE  {len(healthy)}/{players} players, {ticks} ticks, {orders}'
           f'{elapsed} ms, {ticks * 1000 / elapsed:.3f} TPS', flush=True)
+    if outcome:
+        print('RESULT ' + outcome.upper(), flush=True)
 
 
 def verify_journal(result, log, ticks, players):
@@ -338,7 +445,7 @@ def verify_journal(result, log, ticks, players):
             if recorded != tick:
                 raise ValueError(f'Missing checksum at tick {tick}')
             if tick == 0:
-                authority.verify_start(log, events, players, checksum)
+                verify_room_start(log, players, checksum, events)
     # Check the server's global sequence and dispatch without any bot transcripts.
     authority.verify_orders([log], events, ticks)
     return len(events)
@@ -378,7 +485,8 @@ def main():
             raise KeyboardInterrupt
         if not completed:
             return
-        verify(room, args.ticks, args.players, args.server_workers, args.smooth, managed=managed)
+        verify(room, 0 if managed else args.ticks, args.players, args.server_workers, args.smooth,
+               managed=managed, timer=args.ticks if managed else 0)
     except KeyboardInterrupt:
         parser.exit(130, 'Authority room interrupted\n')
     except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:

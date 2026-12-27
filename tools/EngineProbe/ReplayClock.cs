@@ -23,6 +23,10 @@ internal static class ReplayClock
     internal static bool RestoringCheckpoint => resume;
     internal static bool Streaming { get; private set; }
     internal static bool Seat { get; private set; }
+    internal static bool Display { get; private set; }
+    internal static bool Native { get; private set; }
+    internal static bool NativeSeat => Native && Seat;
+    internal static bool MeasureNative { get; private set; }
     internal static bool TestSeat { get; private set; }
     internal static bool SmoothSeat { get; private set; }
     // The desktop scheduler stays active even with visual interpolation off.
@@ -46,8 +50,14 @@ internal static class ReplayClock
         Extending = mode == "headless-extend" || Sampling;
         Benchmark = mode == "headless-benchmark" || Extending;
         TestSeat = mode == "headless-seat";
-        Seat = TestSeat || mode == "desktop-authority";
-        SmoothSeat = Seat && !TestSeat && Environment.GetEnvironmentVariable("TABMP_SEAT_CLASSIC") != "1";
+        Display = mode == "desktop-frozen";
+        Seat = TestSeat || Display || mode == "desktop-authority";
+        Native = (mode == "headless-benchmark" && Environment.GetEnvironmentVariable("TABMP_PROBE_NATIVE") == "1") ||
+                 (TestSeat || mode == "desktop-authority" || (mode == "headless-authority" &&
+            Environment.GetEnvironmentVariable("TABMP_AUTHORITY_ROOM") == "1")) &&
+            NativeRecall.Enabled;
+        MeasureNative = NativeSeat && !TestSeat && Environment.GetEnvironmentVariable("TABMP_PROBE_VISUAL") == "1";
+        SmoothSeat = Seat && !TestSeat && !Display && Environment.GetEnvironmentVariable("TABMP_SEAT_CLASSIC") != "1";
         PerformanceSeat = SmoothSeat && Environment.GetEnvironmentVariable("TABMP_SEAT_PERFORMANCE") == "1";
         Streaming = mode == "headless-authority" || Benchmark || Seat;
         headless = (Streaming && (!Seat || TestSeat)) || warmProjectile || recording || capture || resume || recover ||
@@ -56,18 +66,19 @@ internal static class ReplayClock
         Unlimited = cfg.MaxTicks == 0 && (Seat || (mode == "headless-authority" &&
             Environment.GetEnvironmentVariable("TABMP_AUTHORITY_ROOM") == "1" &&
             !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TABMP_CLOUD_STORAGE"))));
-        if (cfg.Mode != (recording ? Mode.Record : Mode.Replay) || (!Unlimited && cfg.MaxTicks <= 0) || cfg.MaxTicks > 100000 ||
+        if (cfg.Mode != (recording || Display ? Mode.Record : Mode.Replay) || (!Unlimited && cfg.MaxTicks <= 0) || cfg.MaxTicks > 100000 ||
             cfg.LiveInput || cfg.CameraJitter != 0 || !cfg.QuitAtEnd || cfg.ResultDialog)
             throw new InvalidOperationException("The clock probe requires a bounded unattended offline run.");
         if (recording) ProbeRecording.Validate(cfg);
-        if (Streaming && ((!Benchmark && !Unlimited && cfg.MaxTicks < 240) || cfg.ChecksumInterval != 1 || cfg.Bot ||
+        if (Display) Session.ValidateDisplay(cfg);
+        if (Streaming && ((!Benchmark && !Unlimited && !Display && cfg.MaxTicks < 240) || cfg.ChecksumInterval != 1 || cfg.Bot ||
                           cfg.TwoProcess || !string.IsNullOrEmpty(cfg.Reference)))
             throw new InvalidOperationException("Authority probe requires a fresh baseline and per-tick checksums.");
         if (Streaming && !Seat) AuthorityBenchmark.Configure(cfg, Benchmark);
         // The unattended launcher enables stack walks for transient IDs and
         // scene touches. These can run under the ID lock during combat. Keep
         // the actual tick checks, order log, and timing counters in all modes.
-        if ((Optimize || SmoothSeat) && Environment.GetEnvironmentVariable("TABMP_ROOM_TRACE") != "1")
+        if ((Optimize || SmoothSeat || Display || NativeSeat) && Environment.GetEnvironmentVariable("TABMP_ROOM_TRACE") != "1")
             cfg.Diagnostics = false;
         accelerated = Streaming || capture || resume || recover || mode == "clock-fast" || mode == "headless-fast";
         // Session.Pump can make the level ready in the middle of a desktop
@@ -80,6 +91,15 @@ internal static class ReplayClock
         h.Patch(AccessTools.Method(typeof(Replay), nameof(Replay.Execute)),
             postfix: new HarmonyMethod(typeof(ProbeRecording), nameof(ProbeRecording.Dispatched)));
         if (headless) NullPlatform.Install();
+        if (Native)
+        {
+            if (cfg.NoFog || cfg.ShowFullMap || !cfg.GridFix)
+                throw new InvalidOperationException("Native rooms need shared fog and the original resource grid");
+            NativeWorld.Install(h);
+            NativeMinimap.Install(h);
+            NativeEvents.Install(h, !NativeSeat);
+            NativeEffects.Install(h, !NativeSeat);
+        }
         if (Seat)
         {
             Session.InstallSeat(h, cfg);

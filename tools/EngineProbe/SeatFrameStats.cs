@@ -8,7 +8,8 @@ namespace TABMP.MP;
 // the SAME interval as the peak, not a sum of unrelated per-phase peaks.
 internal sealed class SeatFrameStats
 {
-    internal enum Part { Join, Physics, Deferred, Orders, Draw, LogicWait, Capture, Restore }
+    internal enum Part { Join, Physics, Deferred, Orders, Draw, LogicWait, Capture, Restore,
+        NativeCheck, NativeRead, NativePresent, NativeHud }
 
     // The interval runs from one seat budget check to the next, crossing
     // OnRender's return and the next invocation. These are the previously
@@ -113,6 +114,10 @@ internal sealed class SeatFrameStats
                 case Part.Physics: owner.frame.Physics += ms; break;
                 case Part.Deferred: owner.frame.Deferred += ms; break;
                 case Part.Orders: owner.frame.Orders += ms; break;
+                case Part.NativeCheck: owner.frame.Native.Check += ms; break;
+                case Part.NativeRead: owner.frame.Native.Read += ms; break;
+                case Part.NativePresent: owner.frame.Native.Present += ms; break;
+                case Part.NativeHud: owner.frame.Native.Hud += ms; break;
                 case Part.LogicWait:
                     owner.frame.LogicWait += ms;
                     owner.frame.Waits++;
@@ -132,6 +137,32 @@ internal sealed class SeatFrameStats
         }
     }
 
+    internal struct NativeParts
+    {
+        internal double Check, Read, Present, Hud;
+        internal long Poses, Models, World;
+        internal int Changed, Moving, Draws;
+        internal bool Interrupted;
+
+        // Changed counts all records applied in one desktop interval. The
+        // interpolator sees at most Moving actors after an individual update.
+        internal void Add(in NativeParts value)
+        {
+            Check += value.Check;
+            Read += value.Read;
+            Present += value.Present;
+            Hud += value.Hud;
+            Poses += value.Poses;
+            Models += value.Models;
+            World += value.World;
+            Changed = Math.Max(Changed, value.Changed);
+            Moving = Math.Max(Moving, value.Moving);
+        }
+
+        internal string Detail() => Draws == 0 ? "" : FormattableString.Invariant(
+            $" nativeCheckMs={Check:F2} nativeReadMs={Read:F2} nativePresentMs={Present:F2} nativeHudMs={Hud:F2} nativeChanged={Changed} nativeMoving={Moving}");
+    }
+
     internal struct Interval
     {
         internal long Tick;
@@ -140,11 +171,12 @@ internal sealed class SeatFrameStats
         internal double Draw, LogicWait, Smooth, Scene, Limit;
         internal int Draws, Waits;
         internal Spans View;
+        internal NativeParts Native;
         internal bool HasFocusSample, Unfocused, Miss;
         internal string Focus => Unfocused ? "off" : HasFocusSample ? "on" : "unknown";
 
         internal string Detail() => FormattableString.Invariant(
-            $"tick={Tick} queue={Before}->{After} steps={Steps} orders={Commands} driverMs={Driver:F1} joinMs={Join:F1} physicsMs={Physics:F1} deferredMs={Deferred:F1} ordersMs={Orders:F1} overlayMs={Overlay:F1} outsideMs={Math.Max(0, Gap - Driver - Overlay):F1} drawMs={Draw:F1} logicWaitMs={LogicWait:F1} smoothMs={Smooth:F1} sceneMs={Scene:F1} limitMs={Limit:F1} gc={Gen0}/{Gen1}/{Gen2} focus={Focus} emptyDue={Miss} {View.Text()}");
+            $"tick={Tick} queue={Before}->{After} steps={Steps} orders={Commands} driverMs={Driver:F1} joinMs={Join:F1} physicsMs={Physics:F1} deferredMs={Deferred:F1} ordersMs={Orders:F1} overlayMs={Overlay:F1} outsideMs={Math.Max(0, Gap - Driver - Overlay):F1} drawMs={Draw:F1} logicWaitMs={LogicWait:F1} smoothMs={Smooth:F1} sceneMs={Scene:F1} limitMs={Limit:F1} gc={Gen0}/{Gen1}/{Gen2} focus={Focus} emptyDue={Miss} {View.Text()}") + Native.Detail();
     }
 
     // Keep the legacy segment count separate from actual render starts and
@@ -176,6 +208,10 @@ internal sealed class SeatFrameStats
     // can exceed 2000 ms, so use the actual peak for that rank.
     readonly int[] frameTimes = new int[20001];
     int samples, misses, totalMisses, unfocusedLong;
+    int activeIntervals, maxSteps, maxQueue;
+    bool previousPlaying;
+    double lowestFps = double.PositiveInfinity;
+    string slowWindow;
     double start = -1;
     internal Interval Peak { get; private set; }
     internal Interval Worst { get; private set; }
@@ -204,6 +240,28 @@ internal sealed class SeatFrameStats
     internal void Took(int commands) { frame.Steps++; frame.Commands += commands; }
     internal void Missed() => frame.Miss = true;
 
+    // Called only for successful draws of the current scene. Keep the
+    // boundary across ResetWindow so that an interruption spanning a
+    // reporting boundary cannot masquerade as a slow foreground interval.
+    internal void NativeDrawn(bool playing, bool interrupted)
+    {
+        if (!playing || !previousPlaying || interrupted) frame.Native.Interrupted = true;
+        previousPlaying = playing;
+        frame.Native.Draws++;
+    }
+
+    internal void InterruptNative() => frame.Native.Interrupted = true;
+
+    internal void NativeApplied(long poses, long models, long world, int changed, int moving)
+    {
+        if (start < 0) return;
+        frame.Native.Poses += poses;
+        frame.Native.Models += models;
+        frame.Native.World += world;
+        frame.Native.Changed += changed;
+        frame.Native.Moving = Math.Max(frame.Native.Moving, moving);
+    }
+
     internal void Begin(double now, long nextTick, int queued)
     {
         Mark(Phase.None);
@@ -225,12 +283,20 @@ internal sealed class SeatFrameStats
             if (frame.Unfocused && frame.Gap > 50) unfocusedLong++;
             windowLoops.Add(in frame);
             sessionLoops.Add(in frame);
+            totals.Gap += frame.Gap;
             totals.Driver += frame.Driver;
             totals.Join += frame.Join;
             totals.Physics += frame.Physics;
             totals.Deferred += frame.Deferred;
             totals.Orders += frame.Orders;
             totals.Commands += frame.Commands;
+            if (frame.Native.Draws != 0)
+            {
+                if (!frame.Unfocused && !frame.Native.Interrupted) activeIntervals++;
+                totals.Native.Add(in frame.Native);
+                maxSteps = Math.Max(maxSteps, frame.Steps);
+                maxQueue = Math.Max(maxQueue, Math.Max(frame.Before, queued));
+            }
             totals.Overlay += frame.Overlay;
             totals.View.BeforeDraw += frame.View.BeforeDraw;
             totals.View.Finish += frame.View.Finish;
@@ -262,6 +328,7 @@ internal sealed class SeatFrameStats
         Over50 = 0;
         Array.Clear(frameTimes, 0, frameTimes.Length);
         samples = 0;
+        activeIntervals = maxSteps = maxQueue = 0;
         misses = 0;
         totals = default;
         windowLoops = default;
@@ -289,6 +356,32 @@ internal sealed class SeatFrameStats
             $"preDrawAvgMs={totals.View.BeforeDraw / n:F2} finishAvgMs={totals.View.Finish / n:F2} betweenAvgMs={totals.View.Between / n:F2} startAvgMs={totals.View.Start / n:F2} cameraAvgMs={totals.View.Camera / n:F2} setupAvgMs={totals.View.Setup / n:F2} inputAvgMs={totals.View.Input / n:F2} ") +
             windowLoops.Text(Peak.View.Windows) +
             FormattableString.Invariant($" p95FrameMs={p95:F1} p99FrameMs={p99:F1}");
+    }
+
+    // The two-second threshold is checked on the next render. A stall can
+    // make one window much longer. Retain the elapsed time and median with
+    // that window, even after the original line leaves the log tail.
+    internal string NativeWindow(double fps, double tps, double rtt, int limit, bool smooth)
+    {
+        bool eligible = samples > 0 && activeIntervals == samples && fps > 0 && tps > 0;
+        int n = Math.Max(samples, 1);
+        double scale = 1000.0 / Stopwatch.Frequency / n;
+        ref NativeParts p = ref totals.Native;
+        if (eligible && fps < lowestFps)
+        {
+            lowestFps = fps;
+            double p50 = FrameAtRank((n + 1) / 2), p95 = FrameAtRank(n - n / 20), p99 = FrameAtRank(n - n / 100);
+            slowWindow = FormattableString.Invariant(
+                $" fgLow={fps:F1}/{tps:F1}/{rtt:F1}/{limit}/{(smooth ? 1 : 0)} fgWindow={totals.Gap:F1}/{n}/{p50:F1} fgFrame={p95:F1}/{p99:F1}/{Peak.Gap:F1}/{Over50}") +
+                FormattableString.Invariant(
+                $" fgWork={totals.Driver/n:F2}/{totals.Orders/n:F2}/{p.Check/n:F2}/{p.Read/n:F2}/{p.Present/n:F2}/{p.Hud/n:F2} fgRead={p.Poses*scale:F2}/{p.Models*scale:F2}/{p.World*scale:F2}") +
+                FormattableString.Invariant(
+                $" fgView={totals.Draw/n:F2}/{totals.View.BeforeDraw/n:F2}/{totals.Scene/n:F2}/{totals.View.Between/n:F2}/{totals.View.Input/n:F2}/{totals.Overlay/n:F2}/{totals.Limit/n:F2}/{totals.LogicWait/n:F2}/{totals.View.Camera/n:F2}") +
+                FormattableString.Invariant(
+                $" fgLoad={totals.Commands}/{maxSteps}/{maxQueue}/{p.Changed}/{p.Moving}");
+        }
+        return FormattableString.Invariant(
+            $" nativeActive={(eligible ? 1 : 0)} nativeWindowMs={totals.Gap:F1} nativeCheckAvgMs={p.Check/n:F2} nativeReadAvgMs={p.Read/n:F2} nativePoseAvgMs={p.Poses*scale:F2} nativeModelAvgMs={p.Models*scale:F2} nativeWorldAvgMs={p.World*scale:F2} nativePresentAvgMs={p.Present/n:F2} nativeHudAvgMs={p.Hud/n:F2} nativeMaxChanged={p.Changed} nativeMaxMoving={p.Moving} nativeMaxSteps={maxSteps}") + slowWindow;
     }
 
     internal string Summary() => string.Format(CultureInfo.InvariantCulture,

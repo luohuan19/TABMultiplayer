@@ -14,24 +14,28 @@ from time import monotonic
 
 from authority import START, check_loaded, check_preparation, check_smoothing
 from check_replay import ROW, check_clock, compare
-from roundtrip import BATCH, COMMAND, batches, check_dispatch, read_hud, snapshot
+from roundtrip import BATCH, COMMAND, batches, check_dispatch, snapshot
 
 COMMAND_FIELDS = ['tick', 'player', 'kind', 'seq', 'dispatch_us', 'deferred_us', 'lookup_us',
                   'overlap_us', 'diagnose_us', 'hud_us', 'site_us', 'refund_us']
 VIEW_HEADER = struct.Struct('<4sqqQQi')
 VIEW_LENGTH = struct.Struct('<i')
+HUD_SLOT = struct.Struct('<4sQ')
 LIVE_MODES = ('clean', 'stall', 'drop', 'corrupt', 'disconnect')
 LIVE_FIELDS = ['seat', 'frames', 'keys', 'skipped', 'final', 'count', 'hash', 'bytes', 'max_queue',
                'connections', 'nacks']
 
 
-def check_journal(data, ticks):
-    """Validate the authority's HUD and mayor orders before starting the engine."""
-    events = read_hud(data, ticks)
+def check_journal(data, ticks, *, native=False):
+    """Validate each recorded order against the selected room protocol."""
+    events = []
+    # Match AuthorityWire.LegacySelectionLimit and NativePacket.SelectionLimit.
+    selection_limit = 4096 if native else 128
     previous = sequence = 0
-    for tick, count, group, raw in batches(data, ticks):
+    for tick, count, group, raw in batches(data, ticks, room=native):
         if tick <= previous or len(group) != count:
             raise ValueError('Expected ordered command batches after the opening tick')
+        events.extend(group)
         previous = tick
         last = 0
         offset = BATCH.size
@@ -44,18 +48,32 @@ def check_journal(data, ticks):
             offset += COMMAND.size
             payload = raw[offset:offset+size]
             offset += size
-            if kind == 3:  # batches() already validated the payload and round.
+            if kind in (3, 6, 8):
+                # batches() checks the election, empty RepairAll and bounded
+                # CancelOrder identity. The authority gives a vote its own tick.
+                if native and kind == 3 and count != 1:
+                    raise ValueError('Unexpected order alongside an election')
                 continue
-            # Same selection limit and payload layout as AuthorityWire.ValidHud.
-            if size < 69 or size > 69 + 128*8 or size != 69 + 8*int.from_bytes(payload[:4], 'little'):
+            selected = int.from_bytes(payload[:4], 'little')
+            plain = 69 + selected * 8
+            if selected > selection_limit or size < plain:
                 raise ValueError('Invalid HUD selection size')
-            *coords, flag, modifiers = struct.unpack_from('<2f20x6fBi', payload, size-57)
+            if size != plain:
+                if not native or kind != 1 or size != plain + HUD_SLOT.size:
+                    raise ValueError('Invalid HUD slot size')
+                tag, identity = HUD_SLOT.unpack_from(payload, plain - 4)
+                if not identity or tag not in (b'BNS1', b'GAR1') or (tag == b'GAR1' and selected != 1):
+                    raise ValueError('Invalid HUD slot identity')
+            *coords, flag = struct.unpack_from('<2f20x6fB', payload, plain - 57)
+            modifiers = int.from_bytes(payload[-4:], 'little')
             if flag > 1 or modifiers & ~0x107 or not all(abs(v) <= 1000000 for v in coords):
                 raise ValueError('Invalid HUD position or modifiers')
+    if not events:
+        raise ValueError('No phase-zero orders in recording')
     return events
 
 
-def prepare(source, work):
+def prepare(source, work, *, native=False):
     # An authority world has the start files at the top and the journal
     # in its replay directory. Also accept a single, flattened fixture.
     journal = source
@@ -75,7 +93,7 @@ def prepare(source, work):
     final = (journal / 'probe-replayed.bin').read_bytes()
     snapshot(final)
     data = (journal / 'commands.bin').read_bytes()
-    events = check_journal(data, ticks)
+    events = check_journal(data, ticks, native=native)
     # Keep the final snapshot out of the engine input.
     for name in START:
         shutil.copyfile(source / name, work / name)
@@ -103,6 +121,23 @@ def read_timings(path, ticks):
     if len(rows) != ticks:
         raise ValueError('Incomplete benchmark trace')
     return rows
+
+
+def timed_orders(events, log):
+    """Verify every dispatch and match between-tick rewards before checking HUD timings."""
+    check_dispatch(events, log)
+    # RoomBetweenTicks detaches each decision before the driver's timed
+    # order loop. Its separate receipt must advance the colony's mayor count.
+    expected = [tick for tick, _, kind, _ in events if kind == 3]
+    marker = 'ROOM MAYOR applied before='
+    receipts = re.findall(r'ROOM MAYOR applied before=([0-9]+) count=([0-9]+)\r?$', log, re.MULTILINE)
+    if log.count(marker) != len(receipts) or [int(tick) for tick, _ in receipts] != expected:
+        raise ValueError('Election receipts differ from commands.bin')
+    if receipts:
+        first = int(receipts[0][1])
+        if first < 1 or any(int(count) != first + index for index, (_, count) in enumerate(receipts)):
+            raise ValueError('Unexpected mayor count after decision')
+    return [event for event in events if event[2] != 3]
 
 
 def read_commands(path, events, rows):
@@ -283,8 +318,27 @@ def summary(rows, start=0):
             f'work_tps={n*1000000/sum(work):.3f} actual_tps={n*1000000/elapsed:.3f}')
 
 
+def check_native_seats(log, ticks, seats, rtt_ms):
+    """Require one receipt per frame and per loopback client."""
+    lines = re.findall(r'NATIVE FANOUT[^\r\n]*', log)
+    if seats == 0 and not lines:
+        return
+    match = re.fullmatch(
+        r'NATIVE FANOUT seats=(\d+) rttMs=(\d+) ticks=(\d+) bytes=(\d+) acks=(\d+) '
+        r'p95Us=(\d+) maxUs=(\d+) maxPending=(\d+(?:,\d+)*)', lines[0]) if len(lines) == 1 else None
+    if not match or not 1 <= seats <= 6 or not 0 <= rtt_ms <= 1000:
+        raise ValueError('Missing or unexpected native seat results')
+    count, delay, frames, size, acks, p95, peak = map(int, match.groups()[:7])
+    pending = list(map(int, match[8].split(',')))
+    if ((count, delay, frames) != (seats, rtt_ms, ticks) or acks != seats * ticks or
+            size < 26 * acks or p95 > peak or len(pending) != count or
+            not all(1 <= n <= min(900, ticks) for n in pending)):
+        raise ValueError('Inconsistent native seat results')
+    return lines[0]
+
+
 def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smooth=False, view_stream=False,
-           live_seats=(), ack_ms=0, spectator=False, room_timing=False):
+           live_seats=(), ack_ms=0, spectator=False, room_timing=False, native=False, native_seats=0, rtt_ms=0):
     if smooth and (not paced or baseline):
         raise ValueError('--smooth requires --paced and cannot be used with --baseline')
     if view_stream and (baseline or cold):
@@ -301,6 +355,16 @@ def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smo
         raise ValueError('Incorrect room timing mode')
     if room_timing and (not paced or (replay / 'snaps.bin').stat().st_size != 0):
         raise ValueError('Unexpected periodic snapshots in room timing mode')
+    publications = re.findall(r'NATIVE BENCH PUBLISH ticks=(\d+) p95Us=(\d+) maxUs=(\d+)', log)
+    if len(publications) != int(native) or (native and int(publications[0][0]) != ticks):
+        raise ValueError('Unexpected native publication count')
+    if native:
+        print(f'NATIVE PUBLISH p95_us={publications[0][1]} max_us={publications[0][2]}')
+    if native_seats and not (native and paced):
+        raise ValueError('Native seats require a paced native benchmark')
+    fanout = check_native_seats(log, ticks, native_seats, rtt_ms)
+    if fanout:
+        print(fanout)
     check_loaded(log)
     prep = check_preparation(log, not (baseline or cold))
     pacing = check_smoothing(log, ticks, smooth)
@@ -314,7 +378,7 @@ def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smo
     if sorts + skips != ticks or (baseline and skips):
         raise ValueError('Incorrect checksum sort counts')
     duration, _ = check_clock(log, ticks)
-    check_dispatch(events, log)
+    timed = timed_orders(events, log)
     with (work / 'hashes.bin').open('rb') as ref, (replay / 'hashes.bin').open('rb') as result:
         compare(ref, result, ticks)
     if (replay / 'probe-replayed.bin').read_bytes() != final:
@@ -323,7 +387,7 @@ def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smo
     # The elapsed clock is stopped just after the last timing sample.
     if not -999 <= duration * 1000 - rows[-1][1] <= 5000:
         raise ValueError('Timing trace and engine clock disagree')
-    first = read_commands(replay / 'commands.csv', events, rows)
+    first = read_commands(replay / 'commands.csv', timed, rows)
     view = read_view(replay, ticks) if view_stream else None
     live = read_live(replay, ticks, live_seats, ack_ms) if live_seats else []
     if live_seats and any(replay.glob('view-*.ready*')):
@@ -372,6 +436,12 @@ def main():
     parser.add_argument('--cold', action='store_true', help='Skip order precompilation only')
     parser.add_argument('--paced', action='store_true', help='Target 30 ticks per second')
     parser.add_argument('--smooth', action='store_true', help='Advance heavy ticks by up to 8 ms with --paced')
+    parser.add_argument('--native', action='store_true',
+                        help='Measure production native state frames against the original per-tick hashes')
+    parser.add_argument('--native-seats', type=int, choices=range(1, 7),
+                        help='Publish to 1..6 loopback wire clients with --native --paced')
+    parser.add_argument('--native-rtt-ms', type=int, metavar='MS',
+                        help='Simulated receipt delay in ms for --native-seats (0..1000, default 40)')
     parser.add_argument('--view-stream', action='store_true',
                         help='Capture and measure an offline entity stream on the optimized engine')
     parser.add_argument('--live-view', type=Path, metavar='ViewReplay.dll',
@@ -384,6 +454,13 @@ def main():
     parser.add_argument('--room-timing', action='store_true',
                         help='Match live rooms by omitting periodic diagnostic snapshots, keep all frame checks')
     args = parser.parse_args()
+    if args.native and (args.baseline or args.view_stream or args.spectator or args.live_view):
+        parser.error('--native requires a separate optimized benchmark')
+    if args.native_seats and (not args.native or not args.paced or args.cold):
+        parser.error('--native-seats requires --native --paced without --cold')
+    if args.native_rtt_ms is not None and (not args.native_seats or not 0 <= args.native_rtt_ms <= 1000):
+        parser.error('--native-rtt-ms requires --native-seats and a value between 0 and 1000')
+    rtt_ms = 40 if args.native_rtt_ms is None else args.native_rtt_ms
     if args.room_timing and not args.paced:
         parser.error('--room-timing requires --paced')
     if args.smooth and (not args.paced or args.baseline):
@@ -413,13 +490,18 @@ def main():
         args.output.mkdir(exist_ok=True, parents=True)
         work = Path(mkdtemp(prefix='benchmark-', dir=args.output.resolve()))
         print(f'Private run directory: {work}', flush=True)
-        ticks, events, final = prepare(args.source, work)
+        ticks, events, final = prepare(args.source, work, native=args.native)
+        if args.native_seats and any(player > args.native_seats for _, player, _, _ in events):
+            raise ValueError('--native-seats must include the highest recorded player number')
         if args.spectator and ticks > 1800:
             raise ValueError('Spectator runs are limited to 1800 ticks')
         env = dict(os.environ, TABMP_PROBE_WORKERS=str(args.workers),
                    TABMP_PROBE_COLD=str(int(args.cold)),
                    TABMP_PROBE_SMOOTH=str(int(args.smooth)),
                    TABMP_PROBE_VIEW=str(int(args.view_stream)),
+                   TABMP_PROBE_NATIVE=str(int(args.native)),
+                   TABMP_PROBE_NATIVE_SEATS=str(args.native_seats or 0),
+                   TABMP_PROBE_RTT_MS=str(rtt_ms),
                    TABMP_PROBE_LIVE=str(len(seats)),
                    TABMP_PROBE_SPECTATOR=str(int(args.spectator)),
                    TABMP_PROBE_ROOM_TIMING=str(int(args.room_timing)),
@@ -429,7 +511,8 @@ def main():
             subprocess.run(['bash', runner, args.game, work, str(ticks), '--benchmark'],
                            env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
         verify(work, ticks, events, final, args.workers, args.baseline, args.paced, args.cold, args.smooth,
-               args.view_stream, seats, ack_ms, args.spectator, args.room_timing)
+               args.view_stream, seats, ack_ms, args.spectator, args.room_timing, args.native,
+               args.native_seats or 0, rtt_ms)
     except (OSError, ValueError, csv.Error, subprocess.SubprocessError) as exc:
         parser.exit(1, f'Benchmark failed: {exc}\n')
 

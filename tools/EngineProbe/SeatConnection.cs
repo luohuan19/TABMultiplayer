@@ -9,6 +9,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using TABMP.Net;
+using RectangleF = System.Drawing.RectangleF;
 
 namespace TABMP.MP;
 
@@ -28,7 +29,7 @@ internal sealed class SeatTicket
         return value;
     }
 
-    SeatTicket(string[] lines, string directory)
+    SeatTicket(string[] lines, string directory, byte[] gateway = null)
     {
         if (lines.Length != 7 || lines[0] != "TABMP-SEAT-1" || lines[6] != ""
             || !Guid.TryParseExact(lines[5], "D", out var token) || token == Guid.Empty)
@@ -44,8 +45,12 @@ internal sealed class SeatTicket
         string mode = Environment.GetEnvironmentVariable("TABMP_SEAT_PUBLIC");
         if (mode == "1")
         {
-            using var reader = new BinaryReader(File.OpenRead(Path.Combine(directory, "public.txt")));
-            Gateway = PublicRoom.Parse(reader.ReadBytes(PublicRoom.MaxBytes + 1));
+            if (gateway == null)
+            {
+                using var reader = new BinaryReader(File.OpenRead(Path.Combine(directory, "public.txt")));
+                gateway = reader.ReadBytes(PublicRoom.MaxBytes + 1);
+            }
+            Gateway = PublicRoom.Parse(gateway);
             if (host != Gateway.Address.ToString() || string.IsNullOrEmpty(local) || Port != Gateway.Port)
                 throw new InvalidDataException("Public room endpoint differs from the seat");
             Address = Gateway.Address;
@@ -63,6 +68,20 @@ internal sealed class SeatTicket
 
     internal static SeatTicket Read(string directory)
     {
+#if !NET8_0_OR_GREATER
+        // The desktop launcher hands the game a user-protected record.
+        // Isolated wire tests and direct lab runs retain their file protocol.
+        var entry = NativeRecall.Acquire(directory);
+        if (entry != null)
+        {
+            if ((entry.Gateway != null) != (Environment.GetEnvironmentVariable("TABMP_SEAT_PUBLIC") == "1"))
+                throw new InvalidDataException("上局连接方式已改变。");
+            var seat = new SeatTicket(Encoding.ASCII.GetString(entry.Ticket).Split('\n'), directory, entry.Gateway);
+            if (!seat.Address.Equals(entry.Address) || (entry.Tunnel == null && seat.Port != entry.Port))
+                throw new InvalidDataException("上局连接地址已改变。");
+            return seat;
+        }
+#endif
         using var reader = new BinaryReader(File.OpenRead(Path.Combine(directory, "seat.txt")));
         byte[] bytes = reader.ReadBytes(129);
         if (bytes.Length > 128) throw new InvalidDataException("Oversized seat ticket");
@@ -76,6 +95,32 @@ internal sealed class SeatTicket
 // and writer never touch game state or hold a lock across a game callback.
 internal sealed class SeatConnection : IDisposable
 {
+    const long SocialMessage = -4;
+    readonly NativeSocial.Outbox publish;
+    readonly NativeSocial.Inbox social;
+    bool SocialReady => native && !Closed && verified >= 0 && received < AuthorityWire.Bound(ticket.Ticks) - 1 &&
+        EndedAt == 0;
+
+    bool ScheduleSocial()
+    {
+        try { return !Closed && outgoing.TryAdd((SocialMessage, 0, 0, default, null)); }
+        catch (InvalidOperationException) when (Closed) { return false; }
+    }
+
+    internal bool SetName(string name) => SocialReady && publish.SetName(name);
+    internal bool Pause(bool paused) => SocialReady && !Reconnecting && publish.Pause(paused);
+    internal bool Ping(float x, float y) => SocialReady && !Reconnecting && publish.Ping(x, y);
+    internal bool Ghost(bool on, RectangleF area, bool valid, ulong bad0, ulong bad1) =>
+        SocialReady && !Reconnecting && publish.Ghost(on, area, valid, bad0, bad1);
+
+    internal void ReadSocial(Action<int, string, bool> player, Action<int, float, float> ping,
+                             Action<int, bool, RectangleF, bool, ulong, ulong> ghost = null)
+    {
+        if (!SocialReady) return;
+        if (!Reconnecting) publish.Flush();
+        social.Drain(player, ping, ghost);
+    }
+
     // Only the socket writer and reader timestamp probes. Never include the
     // wait for a render, a game-thread callback or the next server tick.
     internal sealed class RoundTrip
@@ -139,36 +184,83 @@ internal sealed class SeatConnection : IDisposable
     const long VoteReplyMessage = -2;
     VoteStatus voteStatus;
     internal byte[] Candidates;
+    long nativeOfferAt = -1;
+    internal long OfferAt => Interlocked.Read(ref nativeOfferAt);
     int queuedVoteReplies;
     readonly SeatTicket ticket;
     readonly RoundTrip rtt = new RoundTrip();
-    readonly TcpClient socket = new TcpClient(AddressFamily.InterNetwork);
+    TcpClient socket;
     Stream transport;
-    readonly BlockingCollection<(long Tick, ulong Hash, List<NetCommand> Orders)> frames =
-        new BlockingCollection<(long, ulong, List<NetCommand>)>(AuthorityWire.Window);
-    readonly BlockingCollection<(long Tick, ulong Hash, uint Request, CmdKind Kind, byte[] Data)> outgoing =
-        new BlockingCollection<(long, ulong, uint, CmdKind, byte[])>(
-            AuthorityWire.Window + AuthorityWire.PendingLimit + 1 + AuthorityWire.VoteWindow);
+    readonly BlockingCollection<(long Tick, ulong Hash, List<NetCommand> Orders, byte[] Payload, byte[] Offer,
+                                 bool Voted, int WireBytes)> frames;
+    int nativeBytes;
+    readonly BlockingCollection<(long Tick, ulong Hash, uint Request, CmdKind Kind, byte[] Data)> outgoing;
     long received = -1, verified = -1;
     long maxReceiveGap;
     ulong expected;
     uint request;
     int outstanding, closed;
+    // Native orders accepted during a manual pause wait on the game thread.
+    // Only the first PendingLimit have request IDs and enter the reliable
+    // transport. A reconnect replays that transport, never this FIFO.
+    internal const int PauseOrderLimit = 256, PauseByteLimit = 1024 * 1024;
+    const int InputHeader = sizeof(byte) + sizeof(uint) + sizeof(ushort) + sizeof(int);
+    readonly Queue<(CmdKind Kind, byte[] Data)> waiting;
+    readonly Queue<int> sentSizes;
+    int pendingBytes, pauseRemaining;
+    bool playingFeedback;
+    internal int Unsent => waiting?.Count ?? 0;
+    internal int InFlight => outstanding;
+    internal int PendingBytes => pendingBytes;
+    internal bool QueueFull { get; private set; }
+    internal bool PauseBacklog => native && (hold == Hold.Manual || pauseRemaining != 0 || waiting.Count != 0);
+    internal bool Saving => hold == Hold.Saving || hold == Hold.SavingPaused;
+    internal bool Voting => hold == Hold.Voting || Volatile.Read(ref offeredMayorRound) > decidedMayorRound;
     int decidedMayorRound;
     string failure;
     const long FinishMessage = -3;
     long endedAt;
     int finishQueued;
-    volatile bool finalAckSent;
-    internal volatile bool HostPaused;
+    volatile bool finalAckSent, draining;
+    readonly bool native, rejoin;
+    long rejoinTick = -1;
+    internal long RejoinTick => Interlocked.Read(ref rejoinTick);
+    enum Hold { Running, Automatic, Manual, Saving, SavingPaused, Voting }
+    volatile Hold hold;
+    int offeredMayorRound;
+    internal bool HostPaused => IsPaused(hold);
+    static bool IsPaused(Hold mode) => mode == Hold.Automatic || mode == Hold.Manual || mode == Hold.SavingPaused;
+    bool InputReady => !Closed && !Reconnecting && EndedAt == 0 && verified >= 0 &&
+        received != AuthorityWire.Bound(ticket.Ticks) - 1 && request != uint.MaxValue;
+    internal bool CanVote
+    {
+        get
+        {
+            var mode = hold;
+            return InputReady && (mode == Hold.Running || mode == Hold.Voting);
+        }
+    }
+    internal bool CanQueueOrders
+    {
+        get
+        {
+            var mode = hold;
+            return InputReady && (mode == Hold.Running || mode == Hold.Manual) &&
+                   (!native || Volatile.Read(ref offeredMayorRound) <= decidedMayorRound);
+        }
+    }
     internal long EndedAt => Interlocked.Read(ref endedAt);
-    internal bool Reconnecting => (Volatile.Read(ref transport) as ResumeStream)?.Recovering == true;
+    // Also covers a bounded room after reading its last packet. A temporary
+    // empty socket or pause does not imply an end of stream.
+    internal bool Draining => draining;
+    internal bool Reconnecting => (rejoin && Interlocked.Read(ref verified) < 0) ||
+                                  (Volatile.Read(ref transport) as ResumeStream)?.Recovering == true;
     internal int Recoveries => (Volatile.Read(ref transport) as ResumeStream)?.Restored ?? 0;
 
     internal string Failure => Volatile.Read(ref failure);
     internal int Buffered => frames.Count;
     internal int PendingMayorRound { get; private set; }
-    internal int Outstanding => outstanding + (PendingMayorRound != 0 ? 1 : 0);
+    internal int Outstanding => Unsent + outstanding + (PendingMayorRound != 0 ? 1 : 0);
     internal bool FinalAckSent => finalAckSent;
     internal double RttMs => rtt.At(Stopwatch.GetTimestamp());
     internal double TakeReceiveGap() =>
@@ -189,7 +281,8 @@ internal sealed class SeatConnection : IDisposable
         var previous = Volatile.Read(ref voteStatus);
         if ((active & (1 << (ticket.Slot - 1))) == 0 || serial != heartbeatSerial + 1 ||
             (previous != null && (round < previous.Round ||
-                (round == previous.Round && ((active & ~previous.Active) != 0 || (previous.Voted & active & ~voted) != 0)))))
+                (round == previous.Round && ((!native && (active & ~previous.Active) != 0) ||
+                                             (previous.Voted & active & ~voted) != 0)))))
             throw new InvalidDataException("Unexpected voting heartbeat");
         ReplyToPause(serial);
         Volatile.Write(ref voteStatus, new VoteStatus(round, voted, active));
@@ -204,12 +297,28 @@ internal sealed class SeatConnection : IDisposable
             throw new InvalidDataException("Voting reply queue full");
     }
 
-    internal SeatConnection(SeatTicket ticket, ulong seed, byte[] start, bool recover = false)
+    internal SeatConnection(SeatTicket ticket, ulong seed, byte[] start, bool recover = false, bool native = false,
+                            bool rejoin = false, Action<Guid> retain = null)
     {
         this.ticket = ticket ?? throw new ArgumentNullException(nameof(ticket));
         if (start == null || start.Length != 32) throw new InvalidDataException("Invalid starting world digest");
+        if ((rejoin || retain != null) && (!recover || !native))
+            throw new InvalidDataException("此房间模式不支持回席。");
+        this.native = native;
+        this.rejoin = rejoin;
+        int window = native ? AuthorityWire.NativeWindow : AuthorityWire.Window;
+        frames = new BlockingCollection<(long, ulong, List<NetCommand>, byte[], byte[], bool, int)>(window);
+        outgoing = new BlockingCollection<(long, ulong, uint, CmdKind, byte[])>(
+            window + AuthorityWire.PendingLimit + 1 + AuthorityWire.VoteWindow + (native ? 1 : 0));
+        if (native)
+        {
+            waiting = new Queue<(CmdKind, byte[])>();
+            sentSizes = new Queue<int>(AuthorityWire.PendingLimit);
+            publish = new NativeSocial.Outbox(ScheduleSocial);
+            social = new NativeSocial.Inbox(ticket.Slot, ticket.Players);
+        }
         byte[] digest = (byte[])start.Clone();
-        Start(() => Read(seed, digest, recover));
+        Start(() => Read(seed, digest, recover, retain));
     }
 
     void Start(Action work)
@@ -221,28 +330,64 @@ internal sealed class SeatConnection : IDisposable
         }) { IsBackground = true }.Start();
     }
 
-    void Read(ulong seed, byte[] digest, bool recover)
+    Stream OpenTransport(int timeout)
     {
-        var stream = RoomProbe.Connect(socket, ticket.Address, ticket.Port, 10000, ticket.Gateway);
+        // Both the initial dial and a replacement belong to the sole reader.
+        // Close must be able to stop whichever socket is currently in use.
+        Interlocked.Exchange(ref socket, new TcpClient(AddressFamily.InterNetwork))?.Close();
+        if (Closed)
+        {
+            Interlocked.Exchange(ref socket, null)?.Close();
+            throw new ObjectDisposedException(nameof(SeatConnection));
+        }
+        var stream = RoomProbe.ConnectSeat(ref socket, ticket.Address, ticket.Port, timeout,
+            ticket.Gateway, out string route);
+#if !NET8_0_OR_GREATER
+        Log.Info("SEAT ROUTE " + route);
+#endif
+        return stream;
+    }
+
+    void Read(ulong seed, byte[] digest, bool recover, Action<Guid> retain)
+    {
+        var stream = OpenTransport(10000);
         // Both threads must retain the same TLS stream through the final ACK,
         // which is sent after this reader has received the last frame.
         Interlocked.Exchange(ref transport, stream);
         if (Closed) { Interlocked.Exchange(ref transport, null)?.Dispose(); return; }
-        Guid key = AuthorityWire.JoinSeat(stream, ticket.Token, seed, digest, ticket.Ticks, ticket.Slot, ticket.Players);
+        bool waitingInLobby = false;
+        Guid key = AuthorityWire.JoinSeat(stream, ticket.Token, seed, digest, ticket.Ticks, ticket.Slot, ticket.Players,
+            rejoin ? (Action)(() => waitingInLobby = true) : null);
+        // A replacement admitted before the game starts receives the same
+        // ordinary tick zero as everyone else. Only a running world has a
+        // checkpoint header. The authority signs which path it accepted.
+        bool resumeWorld = rejoin && !waitingInLobby;
+        if (!rejoin && retain != null)
+        {
+            // Saving the optional credential must not invalidate admission.
+            try { retain(NativeReturns.Credential(key, ticket.Slot)); }
+            catch (Exception) { }
+        }
         if (recover)
         {
             stream = new ResumeStream(stream, timeout => {
-                var replacement = new TcpClient(AddressFamily.InterNetwork);
+                Stream connected = null;
                 try
                 {
                     var watch = Stopwatch.StartNew();
-                    var connected = RoomProbe.Connect(replacement, ticket.Address, ticket.Port, timeout, ticket.Gateway);
+                    connected = OpenTransport(timeout);
                     RoomProbe.Authenticate(connected, key, ticket.Slot, ticket.Players, ticket.Ticks,
-                        typeof(AuthorityWire).Module.ModuleVersionId, seed, digest, RoomProbe.Remaining(watch, timeout));
+                        typeof(AuthorityWire).Module.ModuleVersionId, seed, digest, RoomProbe.Remaining(watch, timeout),
+                        nativeResume: native);
                     return connected;
                 }
-                catch { replacement.Close(); throw; }
-            });
+                catch
+                {
+                    Interlocked.Exchange(ref socket, null)?.Close();
+                    connected?.Dispose();
+                    throw;
+                }
+            }, native);
             Interlocked.Exchange(ref transport, stream);
             if (Closed) { Interlocked.Exchange(ref transport, null)?.Dispose(); return; }
         }
@@ -250,35 +395,96 @@ internal sealed class SeatConnection : IDisposable
         var reader = new BinaryReader(stream);
         Action<long> echo = tick => rtt.Echo(tick, Stopwatch.GetTimestamp());
         uint sequence = 0;
+        long first = 0;
+        ulong checkpointHash = 0;
+        bool pausedAtStart = false, voted = false;
+        if (resumeWorld)
+        {
+            // The authority cannot capture a checkpoint until a pending
+            // save has completed. The control script allows 120 s. This
+            // stream isn't installed yet, so redialling cannot recover it.
+            stream.ReadTimeout = 135000;
+            first = NativeReturns.ReadHeader(reader, key, AuthorityWire.Bound(ticket.Ticks), out checkpointHash,
+                out sequence, out request, out pausedAtStart, out voted);
+        }
         long last = 0;
         Action<int, int, int, uint> heartbeat = (round, voted, active, serial) =>
         {
+            if (native) hold = Hold.Voting;
             VoteWait(round, voted, active, serial);
             last = 0; // An intentional vote pause is not a frame delivery gap.
         };
-        Action<uint> saving = serial => { ReplyToPause(serial); last = 0; };
-        Action<uint> paused = serial => { ReplyToPause(serial); HostPaused = true; last = 0; };
-        Action<byte[]> offered = pair => Volatile.Write(ref Candidates, pair);
-        for (long tick = 0; tick < AuthorityWire.Bound(ticket.Ticks) && !Closed; tick++)
+        Action<uint> saving = serial =>
         {
-            if (tick <= 2) stream.ReadTimeout = tick == 0 ? 615000 : tick == 1 ? 30000 : recover ? 4000 : 10000;
+            if (native) hold = HostPaused ? Hold.SavingPaused : Hold.Saving;
+            ReplyToPause(serial);
+            last = 0;
+        };
+        Action<uint> paused = serial => { hold = Hold.Automatic; ReplyToPause(serial); last = 0; };
+        Action<uint> manual = serial => { hold = Hold.Manual; ReplyToPause(serial); last = 0; };
+        byte[] pendingOffer = null;
+        Action<byte[]> offered = pair =>
+        {
+            if (native)
+            {
+                // The reader may be several frames ahead of the UI. Keep
+                // gameplay input blocked until the display consumes the
+                // matching decision, even when no vote heartbeat was due.
+                if (!AuthorityWire.ValidMayor(pair, out int round))
+                    throw new InvalidDataException("Invalid native election");
+                Volatile.Write(ref offeredMayorRound, round);
+                pendingOffer = pair;
+            }
+            else Volatile.Write(ref Candidates, pair);
+        };
+        for (long tick = first; tick < AuthorityWire.Bound(ticket.Ticks) && !Closed; tick++)
+        {
+            bool checkpoint = resumeWorld && tick == first;
+            if (tick - first <= 2) stream.ReadTimeout = tick == first ? (resumeWorld ? 10000 : 615000) :
+                                                       tick == 1 ? 30000 : recover ? 4000 : 10000;
             var orders = AuthorityWire.Receive(reader, tick, ticket.Players, ref sequence, out ulong hash, echo,
-                                               room: true, voteWait: heartbeat, offer: offered, saving: saving, paused: paused, allowFinish: true);
+                                               room: true, voteWait: heartbeat, offer: offered, saving: saving,
+                                               paused: paused, allowFinish: !checkpoint,
+                                               social: checkpoint ? null : social, native: native, manualPause: manual);
             if (orders == null)
             {
+                draining = native;
                 Interlocked.Exchange(ref endedAt, tick);
                 TryFinish();
-                return;
+                break;
             }
-            HostPaused = false;
+            byte[] payload = null;
+            int wireBytes = 0;
+            if (tick == first && orders.Count != 0)
+                throw new InvalidDataException("Orders before start verification");
+            if (native)
+            {
+                if (checkpoint && (hash != checkpointHash || (voted && pendingOffer == null)))
+                    throw new InvalidDataException("云端回席首帧不匹配。");
+                payload = NativePacket.Read(reader, tick, hash, orders, pendingOffer, out wireBytes, checkpoint);
+                if (Interlocked.Add(ref nativeBytes, wireBytes) > NativePacket.WindowBytes)
+                    throw new InvalidDataException("原生状态帧接收积压超出限制。");
+                if (checkpoint)
+                {
+                    if (payload.Length == 0) throw new InvalidDataException("云端回席首帧为空。");
+                    Interlocked.Exchange(ref rejoinTick, tick);
+                }
+            }
+            hold = checkpoint && pausedAtStart ? Hold.Automatic : Hold.Running;
             // Measure completed reads, including any local reader scheduling
             // delay. Exclude both handshake barriers from the live stream.
             long now = Stopwatch.GetTimestamp();
             if (tick >= 2 && last != 0 && now - last > Interlocked.Read(ref maxReceiveGap))
                 Interlocked.Exchange(ref maxReceiveGap, now - last);
             last = now;
-            if (tick == 0 && orders.Count != 0) throw new InvalidDataException("Orders before start verification");
-            if (!frames.TryAdd((tick, hash, orders))) throw new InvalidDataException("Seat frame queue full");
+            if (!frames.TryAdd((tick, hash, orders, payload, pendingOffer, checkpoint && voted, wireBytes)))
+                throw new InvalidDataException("Seat frame queue full");
+            pendingOffer = null;
+        }
+        if (native && !Closed)
+        {
+            draining = true;
+            if (stream is ResumeStream link) link.Drain();
         }
     }
 
@@ -295,12 +501,25 @@ internal sealed class SeatConnection : IDisposable
     {
         using var packet = new MemoryStream(1200);
         using var writer = new BinaryWriter(packet);
-        foreach (var message in outgoing.GetConsumingEnumerable())
+        bool sentAck = false;
+        while (!Closed)
         {
+            if (!outgoing.TryTake(out var message, native ? 2000 : Timeout.Infinite))
+            {
+                if (Closed || outgoing.IsCompleted) return;
+                // A blocked display can leave the reader buffering real
+                // updates for longer than the server's socket timeout.
+                // Only report a live backlog after the first ACK crossed
+                // this writer. Never stand in for a missing start/return ACK.
+                if (draining || (sentAck && frames.Count != 0))
+                    stream.WriteByte(AuthorityWire.DisplayAlive);
+                continue;
+            }
             if (Closed) return;
             packet.Position = 0;
             if (message.Tick == FinishMessage)
                 AuthorityWire.FinishReply(writer, (long)message.Hash);
+            else if (message.Tick == SocialMessage) publish.Write(writer);
             else if (message.Tick == VoteReplyMessage)
             {
                 AuthorityWire.VoteReply(writer, message.Request);
@@ -313,8 +532,12 @@ internal sealed class SeatConnection : IDisposable
                 AuthorityWire.Ack(writer, message.Tick, message.Hash, echo);
             }
             else AuthorityWire.Submit(writer, message.Request, message.Kind, message.Data);
-            stream.Write(packet.GetBuffer(), 0, (int)packet.Position);
-            if (message.Tick == FinishMessage || message.Tick == AuthorityWire.Bound(ticket.Ticks) - 1)
+            bool terminal = message.Tick == FinishMessage || message.Tick == AuthorityWire.Bound(ticket.Ticks) - 1;
+            if (terminal && native && stream is ResumeStream link)
+                link.WriteTerminal(packet.GetBuffer(), (int)packet.Position);
+            else stream.Write(packet.GetBuffer(), 0, (int)packet.Position);
+            if (message.Tick >= 0) sentAck = true;
+            if (terminal)
             {
                 finalAckSent = true;
                 return;
@@ -323,14 +546,31 @@ internal sealed class SeatConnection : IDisposable
     }
 
     internal bool TryReceive(out long tick, out ulong hash, out List<NetCommand> orders)
+        => TryReceive(out tick, out hash, out orders, out _);
+
+    internal bool TryReceive(out long tick, out ulong hash, out List<NetCommand> orders, out byte[] payload,
+        int waitMilliseconds = 0)
     {
         tick = -1;
         hash = 0;
         orders = null;
-        if (Closed || received != verified || !frames.TryTake(out var frame)) return false;
+        payload = null;
+        if (Closed || received != verified || !frames.TryTake(out var frame, waitMilliseconds)) return false;
         received = tick = frame.Tick;
         expected = hash = frame.Hash;
         orders = frame.Orders;
+        payload = frame.Payload;
+        if (payload != null) Interlocked.Add(ref nativeBytes, -frame.WireBytes);
+        // A returning voter may have already voted when the server sends
+        // the result and the next pair. Keep both offers bound to their own
+        // frame even if the socket reader is well ahead of the renderer.
+        if (frame.Offer != null)
+        {
+            Volatile.Write(ref Candidates, frame.Offer);
+            Interlocked.Exchange(ref nativeOfferAt, tick);
+            if (frame.Voted && AuthorityWire.ValidMayor(frame.Offer, out int pending))
+                PendingMayorRound = pending;
+        }
         foreach (var order in orders)
         {
             if (order.Kind == (ushort)CmdKind.ChooseMayor)
@@ -343,7 +583,15 @@ internal sealed class SeatConnection : IDisposable
                     if (round >= PendingMayorRound) PendingMayorRound = 0;
                 }
             }
-            else if (order.Player == ticket.Slot && outstanding > 0) outstanding--;
+            else if (order.Player == ticket.Slot && outstanding > 0)
+            {
+                outstanding--;
+                if (native)
+                {
+                    pendingBytes -= sentSizes.Dequeue();
+                    if (pauseRemaining > 0) pauseRemaining--;
+                }
+            }
         }
         return true;
     }
@@ -351,7 +599,7 @@ internal sealed class SeatConnection : IDisposable
     internal bool Ack(long tick, ulong hash)
     {
         if (Closed) return false;
-        if (tick != verified + 1 || tick != received || hash != expected)
+        if (tick != (rejoin && verified < 0 ? Math.Max(0, RejoinTick) : verified + 1) || tick < 0 || tick != received || hash != expected)
         {
             Close($"Invalid seat verification at tick {tick}");
             return false;
@@ -367,21 +615,83 @@ internal sealed class SeatConnection : IDisposable
         catch (InvalidOperationException) when (Closed) { return false; }
         Interlocked.Exchange(ref verified, tick);
         TryFinish();
+        // Never advance the sending window from unverified frames, timers
+        // or vote heartbeats. Keep the ACK ahead of its replacement input.
+        if (native && waiting.Count != 0) FlushOrders();
         return true;
     }
 
-    internal bool Submit(CmdKind kind, byte[] data)
+    void FlushOrders()
+    {
+        if (playingFeedback) return;
+        while (waiting.Count != 0 && outstanding < AuthorityWire.PendingLimit && CanQueueOrders)
+        {
+            var next = waiting.Peek();
+            try
+            {
+                if (!outgoing.TryAdd((-1, 0, request + 1, next.Kind, next.Data))) return;
+            }
+            catch (InvalidOperationException) when (Closed) { return; }
+            waiting.Dequeue();
+            request++;
+            outstanding++;
+            sentSizes.Enqueue(InputHeader + next.Data.Length);
+        }
+    }
+
+    bool QueueNative(CmdKind kind, byte[] data, Func<bool> feedback)
+    {
+        if (playingFeedback || !AuthorityWire.ValidRoomOrder(kind, data, true)) return false;
+        bool hud = kind == CmdKind.HudExecute || kind == CmdKind.HudRightClick;
+        if (feedback != null && !hud) return false;
+        int bytes = InputHeader + data.Length;
+        // Keep ordinary live play at its prior limit. While draining a
+        // pause, new clicks join the tail and never overtake earlier ones.
+        bool paused = hold == Hold.Manual;
+        int limit = paused || PauseBacklog ? PauseOrderLimit : AuthorityWire.PendingLimit;
+        if (waiting.Count + outstanding >= limit || bytes > PauseByteLimit - pendingBytes ||
+            uint.MaxValue - request <= waiting.Count)
+        {
+            QueueFull = true;
+            return false;
+        }
+        byte[] copy = (byte[])data.Clone();
+        waiting.Enqueue((kind, copy));
+        pendingBytes += bytes;
+        // The final paused orders may all be in flight. Keep the enlarged
+        // FIFO until those orders have appeared in authoritative frames.
+        if (paused) pauseRemaining = waiting.Count + outstanding;
+        // Only the game thread can reach this callback. Reserve a place
+        // first, then mark instant feedback in this request's private bytes.
+        // ValidHud checks that the last word is the little-endian Extra
+        // field (bit 8 = played). Never alter the HUD's duplicate key.
+        if (feedback != null)
+        {
+            playingFeedback = true;
+            try { if (feedback()) copy[copy.Length - sizeof(int) + 1] |= 1; }
+            finally { playingFeedback = false; FlushOrders(); }
+        }
+        else FlushOrders();
+        return true;
+    }
+
+    internal bool Submit(CmdKind kind, byte[] data) => Submit(kind, data, null);
+
+    internal bool Submit(CmdKind kind, byte[] data, Func<bool> feedback)
     {
         // Keep ACK 0 ahead of every input in the same FIFO. Limit all
         // unconfirmed requests, including those already sent over TCP.
-        if (Closed || HostPaused || Reconnecting || EndedAt != 0 || verified < 0 || received == AuthorityWire.Bound(ticket.Ticks) - 1) return false;
+        QueueFull = false;
+        if (!(kind == CmdKind.ChooseMayor ? CanVote : CanQueueOrders)) return false;
+        if (native && kind != CmdKind.ChooseMayor) return QueueNative(kind, data, feedback);
+        if (feedback != null) return false;
         int round = 0;
         if (kind == CmdKind.ChooseMayor)
         {
             if (PendingMayorRound != 0 || !AuthorityWire.ValidMayor(data, out round) || round <= decidedMayorRound)
                 return false;
         }
-        else if (outstanding >= AuthorityWire.PendingLimit || !AuthorityWire.ValidRoomOrder(kind, data)) return false;
+        else if (outstanding >= AuthorityWire.PendingLimit || !AuthorityWire.ValidRoomOrder(kind, data, native)) return false;
         try
         {
             if (!outgoing.TryAdd((-1, 0, request + 1, kind, (byte[])data.Clone()))) return false;
@@ -398,7 +708,7 @@ internal sealed class SeatConnection : IDisposable
         if (Interlocked.Exchange(ref closed, 1) != 0) return;
         Volatile.Write(ref failure, reason);
         outgoing.CompleteAdding();
-        socket.Close();
+        Interlocked.Exchange(ref socket, null)?.Close();
         Interlocked.Exchange(ref transport, null)?.Dispose();
     }
 

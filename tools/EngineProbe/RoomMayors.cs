@@ -50,7 +50,7 @@ public static partial class Mayors
 
     static object OfferedMayor(object local, int index)
     {
-        if (!ReplayClock.Seat || !Session.LockstepRunning) return local;
+        if (!ReplayClock.Seat || ReplayClock.Display || !Session.LockstepRunning) return local;
         byte[] pair = Session.Instance.SeatOffer;
         if (!AuthorityWire.ValidMayor(pair, out int round) || round != _round)
             throw new InvalidDataException("Missing cloud mayor candidates");
@@ -113,7 +113,7 @@ public sealed partial class Session
     internal byte[] SeatOffer => Volatile.Read(ref seat.Candidates);
     internal void SubmitMayorVote(int round, byte[] data, string name)
     {
-        if (!AcceptSeatOrders) return;
+        if (!SeatRunning || !(ReplayClock.NativeSeat ? seat.CanVote : !seat.HostPaused)) return;
         if (seat.PendingMayorRound == round)
         {
             ShowNotice("本轮已投票，等待其他玩家。", 3000);
@@ -130,16 +130,68 @@ public sealed partial class Session
 
     // Wait between two verified ticks. No simulated time elapses while
     // choosing, and queued HUD orders retain their normal processing order.
-    static NetCommand WaitMayor(AuthorityWire.Peer[] peers, long tick)
+    NetCommand WaitMayor(AuthorityWire.Peer[] peers, long tick)
+    {
+        if (string.IsNullOrEmpty(CloudDirectory)) return CollectMayor(peers, tick);
+        string flag = Path.Combine(CloudDirectory, "voting");
+        Mark(flag, "1");
+        try { return CollectMayor(peers, tick); }
+        finally
+        {
+            File.Delete(flag);
+            ClearEmptyBallot();
+        }
+    }
+
+    static void ClearEmptyBallot()
+    {
+        File.Delete(Path.Combine(CloudDirectory, "voting.empty"));
+        File.Delete(Path.Combine(CloudDirectory, "abandon.request"));
+    }
+
+    // A partially decided election is not a valid native save boundary.
+    // Keep the original vote open, without simulating or choosing on
+    // anyone's behalf. A discard is valid only for this offline interval.
+    void EmptyBallot(ref string interval)
+    {
+        string request = Path.Combine(CloudDirectory, "abandon.request");
+        if (interval == null)
+        {
+            ClearEmptyBallot();
+            interval = Guid.NewGuid().ToString("N");
+            Mark(Path.Combine(CloudDirectory, "voting.empty"), interval);
+        }
+        if (!File.Exists(request)) return;
+        bool current = File.ReadAllText(request, MarkerEncoding) == interval;
+        File.Delete(request);
+        if (current && nativeReturns.TryCloseEmpty())
+        {
+            Mark(Path.Combine(CloudDirectory, "abandoned"), "1");
+            throw new VoteAbandoned();
+        }
+    }
+
+    NetCommand CollectMayor(AuthorityWire.Peer[] peers, long tick)
     {
         var ballot = Mayors.OpenBallot();
         var elapsed = Stopwatch.StartNew();
         int lastActive = 0, lastVotes = -1;
-        long nextUpdate = 0;
+        long nextUpdate = 0, emptySince = -1, nextCheck = 0;
+        string interval = null;
         Log.Info($"AUTH MAYOR open round={ballot.Round} before={tick}");
         while (true)
         {
+            if (elapsed.ElapsedMilliseconds >= nextCheck)
+            {
+                RejectVoteSave();
+                nextCheck = elapsed.ElapsedMilliseconds + 200;
+            }
+            if (nativeReturns?.Pending == true)
+                ApplyReturns(false, Mayors.RoomChoice(0), ballot.Voted);
+            nativeSocial?.Pump();
+            ReadSeatPause(peers, discard: true);
             int active = 0;
+            bool canDecide = nativeReturns == null;
             for (int i = 0; i < peers.Length; i++)
             {
                 var peer = peers[i];
@@ -151,13 +203,36 @@ public sealed partial class Session
                     continue;
                 }
                 active |= 1 << i;
+                // Keep the seat and its vote through recovery. A retained
+                // vote alone must not resume an empty world before any
+                // connected display has acknowledged its first frame.
+                if (peer.VerifiedTick >= 0 && !peer.Reconnecting) canDecide = true;
             }
-            if (active == 0) throw new IOException("All voters disconnected");
-            var winner = ballot.Decide(active, () => new Random().Next(2));
+            if (active == 0)
+            {
+                if (emptySince < 0) emptySince = elapsed.ElapsedMilliseconds;
+                if (nativeReturns != null && !string.IsNullOrEmpty(CloudDirectory))
+                {
+                    if (peers.All(peer => peer.Failure != null)) EmptyBallot(ref interval);
+                }
+                else if (nativeReturns == null || elapsed.ElapsedMilliseconds - emptySince >= EmptyGraceMs)
+                    throw new IOException("All voters disconnected");
+                Thread.Sleep(50);
+                continue;
+            }
+            if (interval != null)
+            {
+                ClearEmptyBallot();
+                interval = null;
+            }
+            emptySince = -1;
+            var winner = canDecide ? ballot.Decide(active, () => new Random().Next(2)) : null;
             if (winner != null)
             {
                 Log.Info($"AUTH MAYOR result round={ballot.Round} votes={ballot.FirstCount}/{ballot.SecondCount} " +
                     $"tie={ballot.FirstCount == ballot.SecondCount} index={winner.Data[0]} waitedMs={elapsed.ElapsedMilliseconds}");
+                if (ReplayClock.Native)
+                    NativeEvents.ElectionResult(ballot.FirstCount, ballot.SecondCount);
                 return winner;
             }
             if (active != lastActive || ballot.Voted != lastVotes || elapsed.ElapsedMilliseconds >= nextUpdate)

@@ -47,6 +47,27 @@ def apply(lab):
     replace(snapshot, 'return memoryStream.ToArray();',
             'return memoryStream.Length == memoryStream.Capacity ? memoryStream.GetBuffer() : memoryStream.ToArray();')
 
+    # DelayActivation has four toolbar buttons with one raw command ID
+    # and no NSlot. Use the game's Delay value as the slot only in a
+    # native room. Both capture and lookup use CommandId. Do not write
+    # the mixed ID back into the game or change other kinds of recording.
+    replace(hud, 'if (!_slotProps.TryGetValue(type, out var value))', '''PropertyInfo value;
+		if (ReplayClock.Native && type == MineDelay.Command)
+			value = MineDelay.Setting;
+		else if (!_slotProps.TryGetValue(type, out value))''')
+    end_id = 'return num;\n\t}\n\n\t/// <summary>True for commands that place'
+    replace(hud, end_id, '''return num;
+	}
+
+	private static class MineDelay
+	{
+		internal static readonly Type Command = G.T("ZX.Commands.DelayActivation");
+		internal static readonly PropertyInfo Setting = Command.GetProperty("Delay", BindingFlags.Instance | BindingFlags.Public)
+			?? throw new MissingMemberException(Command.FullName, "Delay");
+	}
+
+	/// <summary>True for commands that place''')
+
     # Only cache metadata for the initialized HUD types. Every command still
     # creates its own selection set and resolves components on live entities.
     replace(hud, 'private static MethodInfo _commandable;', '''private static MethodInfo _commandable;

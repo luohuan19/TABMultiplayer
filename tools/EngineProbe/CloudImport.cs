@@ -83,13 +83,18 @@ internal static class CloudImport
     {
         if (Phase == "prepare") return Session.RecSave;
         if (Phase != "convert") throw new InvalidDataException("Unknown cloud import phase");
+        return ReadSlot(recording, false);
+    }
+
+    internal static string ReadSlot(string recording, bool allowRecording)
+    {
         string file = Path.Combine(Directory.GetParent(recording).FullName, "slot.txt");
         long length = new FileInfo(file).Length;
         if (length <= 0 || length > 247) throw new InvalidDataException("Invalid import slot length");
         string slot = new UTF8Encoding(false, true).GetString(File.ReadAllBytes(file));
         if (slot.Length == 0 || slot.Trim() != slot || slot.EndsWith(".", StringComparison.Ordinal) ||
             slot.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || Path.GetFileName(slot) != slot ||
-            slot[0] == '\uFEFF' || slot == Session.RecSave)
+            slot[0] == '\uFEFF' || (!allowRecording && slot == Session.RecSave))
             throw new InvalidDataException("Invalid import slot");
         return slot;
     }

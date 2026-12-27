@@ -31,6 +31,10 @@ def apply(lab):
     capture = replace(capture, 'bw.Write(memoryStream2.ToArray());',
                       'bw.Write(memoryStream2.GetBuffer(), 0, checked((int)memoryStream2.Length));')
 
+    # Limit early rejection to top-level fields of the room's private copy.
+    capture = replace(capture, 'array = DeepState.Bytes(fieldInfo.GetValue(obj));',
+                      'array = CloudSnapshot.Field(fieldInfo.GetValue(obj));')
+
     # Both readers and writers only enumerate these arrays. Keep the original
     # field selection and ordering, caching only metadata, never entity state.
     fields = replace(deep.read_text(encoding='utf-8'), 'private static FieldInfo[] BehaviourFields(Type t)',

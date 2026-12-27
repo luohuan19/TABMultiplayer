@@ -78,6 +78,27 @@ class IsolatedBuild(TestCase):
             methods = {line.split('\t')[1] for line in lines if line.startswith('M\t')}
             self.assertEqual(set(targets) - methods, set(), name)
 
+    def test_display_preparation_is_scoped_and_has_real_entry_points(self):
+        # Include uses reflection over declared methods and ignores unknown
+        # names. Catch silent omissions when a reader gets renamed or moved.
+        probe = Path(__file__).resolve().parent
+        prep = (probe / 'OrderTrace.cs').read_text().split('internal static class OrderWarmup', 1)[1]
+        desktop = prep.split('if (ReplayClock.SmoothSeat)', 1)[1].split('\n        }', 1)[0]
+        native = desktop.split('if (ReplayClock.NativeSeat)', 1)[1]
+        self.assertIn('RuntimeHelpers.PrepareMethod(method.MethodHandle)', prep)
+        for forbidden in ('.Invoke(', 'CreateInstance(', 'AddToScene(', 'RunTick(', 'SetValue('):
+            self.assertNotIn(forbidden, native)
+        targets = set()
+        for owner, names in re.findall(r'Include\(typeof\((Native\w+)\),\s*([^;]+)\);', native):
+            source = (probe / (owner + '.cs')).read_text(encoding='utf-8')
+            for method in re.findall(r'"(\w+)"', names):
+                declaration = r'(?m)^    (?:[\w\[\]]+ )+' + method + r'\('
+                self.assertRegex(source, declaration, owner + '.' + method)
+                targets.add((owner, method))
+        self.assertTrue({('NativeWorld', 'Read'), ('NativeWorld', 'Spawn'),
+                         ('NativeEvents', 'Parse'), ('NativeEvents', 'Play'),
+                         ('NativeEffects', 'Play')} <= targets)
+
     def test_copy_only(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -95,6 +116,21 @@ class IsolatedBuild(TestCase):
             self.assertNotEqual(copy, prepare(root))
             self.assertEqual(before, (root / 'mod/TABMP.LS2/TABMP/Boot.cs').read_bytes())
             mod = copy / 'mod/TABMP.LS2'
+            hud = Path('TABMP.MP/ColonyHud.cs')
+            original = (source / 'mod/TABMP.LS2' / hud).read_text()
+            self.assertEqual((root / 'mod/TABMP.LS2' / hud).read_text(), original)
+            prepared = (mod / hud).read_text()
+            begin = prepared.index('if (item3 == "ZX.Entities.Human::method_41" &&')
+            end = prepared.index('MethodInfo methodInfo4 = G.M(item3);', begin)
+            # No other patch or error logging should change, including desertion.
+            self.assertEqual(prepared[:begin] + prepared[end:], original)
+            guard = ' '.join(prepared[begin:end].split())
+            self.assertIn('GetEnvironmentVariable("TABMP_ENGINE_PROBE") switch', guard)
+            self.assertIn('"desktop-authority" or "headless-seat" or "headless-authority" or "desktop-frozen" => true', guard)
+            self.assertIn('"headless-record" => System.Environment.GetEnvironmentVariable("TABMP_CLOUD_IMPORT") '
+                          'is "new" or "convert" or "prepare"', guard)
+            self.assertIn('"headless-benchmark" => System.Environment.GetEnvironmentVariable("TABMP_PROBE_NATIVE") == "1"', guard)
+            self.assertTrue(guard.endswith('_ => false })) continue;'))
             self.assertTrue((mod / 'NullPlatform.cs').exists())
             self.assertTrue((mod / 'ProbeRecording.cs').exists())
             self.assertTrue((mod / 'Continuation.cs').exists())
@@ -176,8 +212,15 @@ class IsolatedBuild(TestCase):
                 self.assertNotIn(hook, (root / 'mod/TABMP.LS2' / session).read_text())
             self.assertIn('!ReplayClock.Benchmark', (mod / 'TABMP.Sim/Profiler.cs').read_text())
             self.assertIn('AuthorityBenchmark.NeedsSort', (mod / 'TABMP.Sim/Checksum.cs').read_text())
-            for file in ('TABMP.Sim/Driver.cs', 'TABMP.Sim/Checksum.cs'):
-                self.assertEqual((mod / file).read_text().count('ReplayClock.IsUnit(dXEntity)'), 2)
+            for file, workers in [
+                    ('TABMP.Sim/Driver.cs', ('_classify', '_shortClassify')),
+                    ('TABMP.Sim/Checksum.cs', ('_fillChunk', '_shortFillChunk'))]:
+                code = (mod / file).read_text()
+                # The serial path plus every worker must preserve the engine type check.
+                self.assertEqual(code.count('ReplayClock.IsUnit(dXEntity)'), 1 + len(workers))
+                for worker in workers:
+                    body = code.split(worker + ' = delegate(int ci)', 1)[1].split('\n\t}', 1)[0]
+                    self.assertIn('ReplayClock.IsUnit(dXEntity)', body, worker)
                 self.assertNotIn('ReplayClock.IsUnit', (root / 'mod/TABMP.LS2' / file).read_text())
             driver = Path('TABMP.Sim/Driver.cs')
             self.assertIn('AuthorityPhysicsDue(long i) => TickTime(i) - DXPhysicWorld.LastGameTimeUpdatePhysics',
@@ -240,4 +283,10 @@ class IsolatedBuild(TestCase):
         for file in ('TABMP.MP/Queue.cs', 'TABMP/Patches.cs'):
             self.assertNotIn('ReplayClock.Seat', (original / file).read_text())
         execute = 'public static void Execute(byte[] data)'
-        self.assertEqual(queue.split(execute, 1)[1], (original / 'TABMP.MP/Queue.cs').read_text().split(execute, 1)[1])
+        observed = re.sub(r'(?m)^\t+NativeDispatch\.Reject\(NativeDispatch\.Reason\.\w+\);\n',
+                          '', queue.split(execute, 1)[1])
+        native = '\t\t\tif (ReplayClock.Native) { ExecuteBound(obj, num2, text); return; }\n'
+        self.assertEqual(observed.count(native), 1)
+        self.assertLess(observed.index(native), observed.index('if (num2 < 0)'))
+        observed = observed.replace(native, '')
+        self.assertEqual(observed, (original / 'TABMP.MP/Queue.cs').read_text().split(execute, 1)[1])
