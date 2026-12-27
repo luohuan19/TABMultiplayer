@@ -1,8 +1,9 @@
 """TLS distribution for one TABMP room with a bandwidth-limited simulation host.
 
-The engine host initiates a mutually authenticated link across the private
-network. The second node accepts players only while this link is live.
-Invitations, saves, SSH and room management stay on the original host.
+The hosts rendezvous on the private network and may move the mutually
+authenticated link to their public addresses. The second node accepts
+players only while this link is live. Optional invitation channels carry
+opaque TLS to the original host, which retains admission and save ownership.
 """
 
 import argparse
@@ -29,9 +30,14 @@ MAX_STREAMS = 18
 MAX_QUEUE = 2 * 1024 * 1024
 HELLO = b'TABMP-EDGE-1\n'
 REVERSE = b'TABMP-EDGE-2\n'
+WITH_ENTRY = b'TABMP-EDGE-3\n'
+ENTRY = b'TABMP-ENTRY-1\n'
+ENTRY_LIMIT = 6
+ENTRY_WINDOW = 8  # At most 8 x MAX_RAW bytes in flight per download.
+ENTRY_IDLE = 200  # RoomInvite allows 180 seconds for the complete exchange.
 ACCEPT = b'\xa5'
 HEADER = struct.Struct('!BIH')  # message, channel, payload bytes
-OPEN, READY, INPUT, RAW, SHARED, CLOSE, PULSE = range(1, 8)
+OPEN, READY, INPUT, RAW, SHARED, CLOSE, PULSE, DELIVERED = range(1, 9)
 EXCEPTIONS = (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, ValueError)
 PRIVATE = ipaddress.IPv4Network('100.64.0.0/10')
 IDLE = 630
@@ -149,6 +155,16 @@ def _prefer_bbr(directory):
     return False
 
 
+def entry_enabled(directory):
+    try:
+        return _read(directory, 'entry-enabled').read_bytes().strip() == b'1'
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        note('ignoring invalid entry preference')
+        return False
+
+
 class Downstream:
     """Measure the two sending hops separately, without recording player details."""
 
@@ -231,9 +247,11 @@ async def _cancel(jobs):
 class Channel:
     """Bounded independent writer. A slow seat never blocks the link reader."""
 
-    def __init__(self):
+    def __init__(self, origin=None):
         self.queue = asyncio.Queue(384)
         self.queued = 0
+        self.origin = origin
+        self.credits = asyncio.BoundedSemaphore(ENTRY_WINDOW) if origin is not None else None
         self.downstream = None
         self.opened = False
         self.closed = False
@@ -251,7 +269,7 @@ class Channel:
         if not payload:
             self.closed = True
 
-    async def flush(self, writer):
+    async def flush(self, writer, delivered=None):
         while True:
             payload = await self.queue.get()
             if not payload:
@@ -259,6 +277,8 @@ class Channel:
             self.queued -= len(payload)
             writer.write(payload)
             await _bounded(writer.drain(), DRAIN_LIMIT)
+            if delivered is not None:
+                delivered()
 
 
 class Link:
@@ -269,9 +289,10 @@ class Link:
     are always separate. Never wait for another seat to receive a full frame.
     """
 
-    def __init__(self, reader, writer, *, target=None, bbr=False):
+    def __init__(self, reader, writer, *, target=None, bbr=False, entry=None):
         self.reader, self.writer, self.target = reader, writer, target
         self.engine = target is not None
+        self.entry = entry
         self.codec = Encoder() if self.engine else Decoder()
         self.channels = {}
         self.highest = 0
@@ -331,17 +352,50 @@ class Link:
                 self.send(INPUT, key, block)
             await _bounded(self.writer.drain(), DRAIN_LIMIT)
 
+    async def forward_entry(self, key, channel, reader):
+        # The original host terminates the client's TLS. Never share, inspect
+        # or cache these bytes. The player sends one small request per TLS
+        # connection. In the reverse direction a ZIP can be hundreds of MiB.
+        allowance = 65536
+        while True:
+            if self.engine:
+                await _bounded(channel.credits.acquire(), 15)
+            # A guest does not need to write anything during a large download.
+            # Only the response direction expects regular progress.
+            block = await _bounded(reader.read(MAX_RAW), 20 if self.engine else ENTRY_IDLE)
+            if not block:
+                return
+            if not self.engine:
+                allowance -= len(block)
+                if allowance < 0:
+                    return
+            self.send(RAW if self.engine else INPUT, key, block)
+            await _bounded(self.writer.drain(), DRAIN_LIMIT)
+
     async def run_channel(self, key, channel, reader=None, writer=None):
         jobs = []
+        local = remote = None
+        entry = channel.origin is not None
         try:
             if self.engine:
-                reader, writer = await _bounded(
-                    asyncio.open_connection('127.0.0.1', self.target, family=socket.AF_INET), 3, opening=True)
-                _configure(writer)
+                if entry:
+                    # Only an in-process invitation handler. No routable
+                    # destination and no second connection to the game port.
+                    local, remote = socket.socketpair()
+                    local.setblocking(False)
+                    remote.setblocking(False)
+                    reader, writer = await _bounded(
+                        asyncio.open_connection(sock=local), 3, opening=True)
+                    local = None  # owned by writer
+                    jobs.append(asyncio.create_task(self.entry(remote, channel.origin)))
+                else:
+                    reader, writer = await _bounded(
+                        asyncio.open_connection('127.0.0.1', self.target, family=socket.AF_INET), 3, opening=True)
+                    _configure(writer)
                 channel.opened = True
                 self.send(READY, key)
             else:
-                self.send(OPEN, key)
+                self.send(OPEN, key, socket.inet_aton(channel.origin) if entry else b'')
                 # No client data reaches the engine before this handshake.
                 marker = await _bounded(channel.queue.get(), 4)
                 if marker != ACCEPT:
@@ -349,10 +403,15 @@ class Link:
                 channel.queued -= 1
                 writer.write(marker)
                 await _bounded(writer.drain(), DRAIN_LIMIT)
-            self.connections += 1
-            jobs = [asyncio.create_task(channel.flush(writer)),
-                    asyncio.create_task(self.forward(key, reader))]
-            await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+            if not entry:
+                self.connections += 1
+            delivered = (lambda: self.send(DELIVERED, key)) if entry and not self.engine else None
+            upstream = self.forward_entry(key, channel, reader) if entry else self.forward(key, reader)
+            # Let the stream drain even when the local TLS responder has
+            # already finished writing the complete reply into the socket.
+            pumps = [asyncio.create_task(channel.flush(writer, delivered)), asyncio.create_task(upstream)]
+            jobs.extend(pumps)
+            await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
         except EXCEPTIONS:
             pass
         finally:
@@ -365,6 +424,22 @@ class Link:
             await _cancel(jobs)
             if self.engine:
                 await _close(writer)
+            if local is not None:
+                local.close()
+            if remote is not None:
+                remote.close()
+
+    async def accept_entry(self, reader, writer):
+        if (self.stopping or len(self.channels) >= MAX_STREAMS or self.highest == 0xffffffff or
+                sum(ch.origin is not None for ch in self.channels.values()) >= ENTRY_LIMIT):
+            return
+        # The peer comes from accept(), not from a player-supplied header.
+        # The paired link authenticates the sender of OPEN at the engine.
+        self.highest += 1
+        key = self.highest
+        channel = self.channels[key] = Channel(writer.get_extra_info('peername')[0])
+        channel.task = asyncio.current_task()
+        await self.run_channel(key, channel, reader, writer)
 
     async def accept_player(self, reader, writer, token, *, via='local'):
         supplied = await _bounded(reader.readexactly(32), 5)
@@ -386,19 +461,27 @@ class Link:
                 continue
             if not key or size > MAX_ENCODED:
                 raise ValueError('Invalid edge header')
-            if self.engine and kind == OPEN and not size:
+            if self.engine and kind == OPEN and (not size or size == 4 and self.entry is not None):
                 if key != self.highest + 1:
                     raise ValueError('Invalid edge channel number')
                 self.highest = key
-                if len(self.channels) >= MAX_STREAMS:
+                origin = socket.inet_ntoa(await _bounded(self.reader.readexactly(4), LINK_DEAD)) if size else None
+                if len(self.channels) >= MAX_STREAMS or (size and sum(
+                        ch.origin is not None for ch in self.channels.values()) >= ENTRY_LIMIT):
                     self.send(CLOSE, key)
                 else:
-                    channel = self.channels[key] = Channel()
+                    channel = self.channels[key] = Channel(origin)
                     channel.task = asyncio.create_task(self.run_channel(key, channel))
                 continue
             if key > self.highest:
                 raise ValueError('Unopened edge channel')
             channel = self.channels.get(key)
+            if self.engine and kind == DELIVERED and not size and self.entry is not None:
+                if channel is not None:
+                    if channel.origin is None or not channel.opened:
+                        raise ValueError('Unexpected entry receipt')
+                    channel.credits.release()
+                continue
             if kind == CLOSE and not size:
                 if channel is not None:
                     channel.offer(b'')
@@ -417,6 +500,8 @@ class Link:
             # Decode even if the destination has disconnected. A later
             # record for another channel can still reference these bytes.
             if kind == SHARED:
+                if channel is not None and channel.origin is not None:
+                    raise ValueError('Unexpected shared invitation data')
                 block = self.codec.decode(block)
             if channel is not None:
                 if not channel.opened:
@@ -451,12 +536,34 @@ async def _server_stream(client, context, timeout=5):
     return reader, asyncio.StreamWriter(transport, protocol, reader, loop)
 
 
+async def _is_entry(client):
+    """Leave normal game TLS completely untouched, even with a split hello."""
+    loop = asyncio.get_running_loop()
+    fd = client.fileno()
+    readable = asyncio.Event()
+    loop.add_reader(fd, readable.set)
+    try:
+        await readable.wait()
+    finally:
+        loop.remove_reader(fd)
+    if client.recv(1, socket.MSG_PEEK) != ENTRY[:1]:
+        return False
+    pending = ENTRY
+    while pending:
+        part = await loop.sock_recv(client, len(pending))
+        if not part or not pending.startswith(part):
+            raise ValueError('Unrecognized entry marker')
+        pending = pending[len(part):]
+    return True
+
+
 class Listener:
     """Bound handshakes as well as established channels on an explicit IPv4."""
 
-    def __init__(self, address, port, context, handler, limit, peer=None):
+    def __init__(self, address, port, context, handler, limit, peer=None, entry=None):
         self.active = set()
         self.context, self.handler, self.peer = context, handler, peer
+        self.entry = entry
         self.slots = asyncio.Semaphore(limit)
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -471,8 +578,13 @@ class Listener:
     async def serve(self, client):
         writer = None
         try:
-            reader, writer = await _server_stream(client, self.context)
-            await self.handler(reader, writer)
+            if self.entry is not None and await _bounded(_is_entry(client), 5):
+                reader, writer = await _bounded(asyncio.open_connection(sock=client), 3, opening=True)
+                _configure(writer)
+                await self.entry(reader, writer)
+            else:
+                reader, writer = await _server_stream(client, self.context)
+                await self.handler(reader, writer)
         except EXCEPTIONS:
             pass
         finally:
@@ -523,8 +635,8 @@ class Gateway:
         if self.current is not None:
             return
         token = data[len(expected):]
-        if data.startswith(expected):
-            await self.room(reader, writer, token, 'netbird')
+        if data.startswith((expected, WITH_ENTRY + cfg.describe())):
+            await self.room(reader, writer, token, 'netbird', entry=data.startswith(WITH_ENTRY))
         elif self.identity.engine_public and data.startswith(REVERSE + cfg.describe()):
             # Only a mutually authenticated engine can request this. The
             # address is fixed by the administrator on both ends. The four
@@ -546,18 +658,20 @@ class Gateway:
             await _bounded(control.drain(), 1)
             reader, writer = await _server_stream(client, self.identity.context, 3)
             self.identity.check(writer, engine)
-            expected = HELLO + cfg.describe() + token
-            if not secrets.compare_digest(await _bounded(reader.readexactly(len(expected)), 3), expected):
+            expected = cfg.describe() + token
+            greeting = await _bounded(reader.readexactly(len(HELLO) + len(expected)), 3)
+            if (not greeting.startswith((HELLO, WITH_ENTRY)) or
+                    not secrets.compare_digest(greeting[len(HELLO):], expected)):
                 return
             control.close()
-            await self.room(reader, writer, token, 'public')
+            await self.room(reader, writer, token, 'public', entry=greeting.startswith(WITH_ENTRY))
         finally:
             if writer is None:
                 client.close()
             else:
                 await _close(writer)
 
-    async def room(self, reader, writer, token, route):
+    async def room(self, reader, writer, token, route, *, entry=False):
         if self.current is not None:
             return
         cfg = self.identity.profile
@@ -572,7 +686,9 @@ class Gateway:
 
         try:
             for ip in (cfg.edge, self.bind):
-                listeners.append(Listener(ip, cfg.game_port, self.identity.players, seat, MAX_STREAMS))
+                admission = mux.accept_entry if entry and ip == self.bind else None
+                listeners.append(Listener(ip, cfg.game_port, self.identity.players, seat, MAX_STREAMS,
+                                          entry=admission))
             jobs = [asyncio.create_task(listener.accept()) for listener in listeners]
             writer.write(ACCEPT)
             await _bounded(writer.drain(), 3)
@@ -599,8 +715,9 @@ class Gateway:
 class Engine:
     """Keep the original host reachable even if the distribution node is down."""
 
-    def __init__(self, identity, target):
+    def __init__(self, identity, target, *, entry=None):
         self.identity, self.target = identity, target
+        self.entry = entry
         self.token = secrets.token_bytes(32)
         self.job = None
         self.online = asyncio.Event()
@@ -652,12 +769,13 @@ class Engine:
                 # retained. Its lifetime is independent of the rendezvous.
                 control.close()
                 self.identity.check(writer, cfg.public)
-            writer.write(HELLO + cfg.describe() + self.token)
+            hello = WITH_ENTRY if self.entry is not None else HELLO
+            writer.write(hello + cfg.describe() + self.token)
             await _bounded(writer.drain(), 3)
             if await _bounded(reader.readexactly(1), 4) != ACCEPT:
                 raise ValueError('Distribution node did not confirm')
             note('data path=' + ('public' if listener is not None else 'netbird'))
-            return Link(reader, writer, target=self.target, bbr=self.identity.bbr)
+            return Link(reader, writer, target=self.target, bbr=self.identity.bbr, entry=self.entry)
         except BaseException:
             await _close(writer)
             raise

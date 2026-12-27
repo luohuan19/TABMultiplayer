@@ -37,7 +37,95 @@ static partial class Program
         Require(timeout is TimeoutException && timeout.Message.Contains("超时"));
     }
 
-    static void InviteChecks(X509Certificate2 certificate, string pin, PublicRoom gateway)
+    static void ReadEntryHeader(TcpClient client)
+    {
+        byte[] header = Encoding.ASCII.GetBytes("TABMP-ENTRY-1\n");
+        byte[] actual = new byte[header.Length];
+        client.GetStream().ReadExactly(actual);
+        Require(actual.AsSpan().SequenceEqual(header));
+    }
+
+    static void EntryFallback(X509Certificate2 certificate, X509Certificate2 other, string pin)
+    {
+        byte[] profile = Encoding.ASCII.GetBytes($"TABMP-SERVER-1\n8.8.8.8\n25565\n{pin}\n");
+        var endpoint = PublicRoom.ParseServer(profile);
+        IPAddress Parse(string line) => RoomInvite.ParseEntry(profile, Encoding.UTF8.GetBytes(line));
+        Require(RoomInvite.ParseEntry(profile, null) == null && RoomInvite.ParseEntry(null, "1.1.1.1\n"u8.ToArray()) == null);
+        foreach (string line in new[] { "", "\n", "1.1.1.1", "1.1.1.1\r\n", "1.1.1.1\n\n", "1.1.1.1:1\n",
+            "8.8.8.8\n", "001.1.1.1\n", "127.0.0.1\n", "0.0.0.0\n", "10.0.0.1\n", "100.64.0.1\n",
+            "224.0.0.1\n", "host.org\n", " 1.1.1.1\n", "1.1.1.1 \n", "1.1.1.1\n2.2.2.2\n",
+            "\ufeff1.1.1.1\n", "::ffff:1.1.1.1\n", "1.1.1.１\n" })
+            Require(Parse(line) == null);
+        Require(Parse("123.123.123.123\n").Equals(IPAddress.Parse("123.123.123.123")));
+        var entry = Parse("1.1.1.1\n");
+        Require(entry.Equals(IPAddress.Parse("1.1.1.1")));
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        foreach (string mode in new[] { "same", "timeout", "refused", "declined", "closed", "wrong pin" })
+        {
+            var handler = Task.Run(() =>
+            {
+                if (mode == "declined" || mode == "closed" || mode == "wrong pin")
+                {
+                    using var first = listener.AcceptTcpClient();
+                    Configure(first);
+                    ReadEntryHeader(first);
+                    if (mode == "declined")
+                    {
+                        first.GetStream().WriteByte(0);
+                        Require(first.GetStream().ReadByte() == -1);
+                    }
+                    if (mode == "wrong pin")
+                    {
+                        first.GetStream().WriteByte(0xA5);
+                        using var wrong = new SslStream(first.GetStream());
+                        try
+                        {
+                            wrong.AuthenticateAsServer(other, false, SslProtocols.Tls12, false);
+                            Require(wrong.ReadByte() == -1);
+                        }
+                        catch (AuthenticationException) { }
+                        catch (IOException) { }
+                    }
+                }
+                using var direct = listener.AcceptTcpClient();
+                Configure(direct);
+                using var tls = new SslStream(direct.GetStream());
+                tls.AuthenticateAsServer(certificate, false, SslProtocols.Tls12, false);
+                using var reader = new BinaryReader(tls, Encoding.UTF8, true);
+                Require(Encoding.ASCII.GetString(reader.ReadBytes(32)) == "TABMP-INVITE-1".PadRight(32, '\0'));
+                Require(reader.ReadByte() == 1 && Encoding.ASCII.GetString(reader.ReadBytes(8)) == "12345678");
+                Require(reader.ReadBytes(16).Length == 16 && reader.ReadUInt16() == 1 && reader.ReadByte() == 'x');
+                tls.Write(new byte[6]);
+            });
+            TcpClient firstSocket = null;
+            int directAttempts = 0;
+            Task Dial(TcpClient socket, IPAddress address, int port)
+            {
+                Require(firstSocket == null && address.Equals(entry) && port == endpoint.Port);
+                firstSocket = socket;
+                if (mode == "timeout") return new TaskCompletionSource<bool>().Task;
+                if (mode == "refused") throw new SocketException((int)SocketError.ConnectionRefused);
+                return socket.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
+            }
+            Stream Backup(TcpClient socket, PublicRoom primary, int timeout, Action<string> stage)
+            {
+                Require(++directAttempts == 1 && primary.SameEndpoint(endpoint));
+                Require((firstSocket == null) == (mode == "same"));
+                Require(firstSocket?.Client == null || firstSocket.Client.SafeHandle.IsClosed);
+                if (mode == "timeout") Require(timeout > 7500 && timeout < 14500);
+                socket.Connect((IPEndPoint)listener.LocalEndpoint);
+                return primary.Protect(socket.GetStream(), timeout, stage);
+            }
+            using var invite = new RoomInvite("12345678", "x", Guid.NewGuid(), endpoint, Backup,
+                mode == "same" ? endpoint.Address : entry, Dial);
+            invite.Check();
+            Require(!invite.ViaEntry && directAttempts == 1 && handler.Wait(5000) && !listener.Pending());
+        }
+    }
+
+    static void InviteChecks(X509Certificate2 certificate, string pin, PublicRoom gateway, bool via = false)
     {
         string spec = $"TABMP-SERVER-1\n{gateway.Address}\n{gateway.Port}\n{pin}\n";
         PublicRoom Parse(string data) => PublicRoom.ParseServer(Encoding.ASCII.GetBytes(data));
@@ -74,19 +162,31 @@ static partial class Program
         listener.Start();
         Stream Connect(TcpClient socket, PublicRoom target, int timeout, Action<string> stage)
         {
-            Require(target.Edge == null && target.SameEndpoint(gateway));
+            Require(!via && target.Edge == null && target.SameEndpoint(gateway));
             socket.Connect((IPEndPoint)listener.LocalEndpoint);
             return target.Protect(socket.GetStream(), timeout, stage);
         }
-        RoomInvite Invite() => new RoomInvite(room, password, client, endpoint, Connect);
+        var entry = IPAddress.Parse("1.1.1.1");
+        Task Dial(TcpClient socket, IPAddress address, int port)
+        {
+            Require(via && address.Equals(entry) && port == endpoint.Port);
+            return socket.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
+        }
+        RoomInvite Invite() => via ? new RoomInvite(room, password, client, endpoint, Connect, entry, Dial) :
+                                     new RoomInvite(room, password, client, endpoint, Connect);
         byte[] content = new byte[65539];
         content[65538] = 17;
         var server = Task.Run(() =>
         {
-            void Reply(byte op, byte status = 0, byte slot = 0)
+            void Reply(byte op, byte status = 0, byte slot = 0, bool drop = false)
             {
                 using var socket = listener.AcceptTcpClient();
                 Configure(socket);
+                if (via)
+                {
+                    ReadEntryHeader(socket);
+                    socket.GetStream().WriteByte(0xA5);
+                }
                 using var stream = new SslStream(socket.GetStream());
                 stream.AuthenticateAsServer(certificate, false, SslProtocols.Tls12, false);
                 using var reader = new BinaryReader(stream, Encoding.UTF8, true);
@@ -94,6 +194,7 @@ static partial class Program
                 Require(reader.ReadByte() == op && Encoding.ASCII.GetString(reader.ReadBytes(8)) == room);
                 Require(new Guid(reader.ReadBytes(16)) == client);
                 Require(Encoding.UTF8.GetString(reader.ReadBytes(reader.ReadUInt16())) == password);
+                if (drop) return;
                 using var writer = new BinaryWriter(stream, Encoding.UTF8, true);
                 writer.Write(status);
                 writer.Write(slot);
@@ -107,8 +208,13 @@ static partial class Program
             Reply(2, 0, 2); // Failed local preflight must release this seat.
             Reply(3);
             Reply(2, 0, 2);
+            if (via) Reply(1, drop: true);
         });
-        using (var check = Invite()) check.Check();
+        using (var check = Invite())
+        {
+            check.Check();
+            Require(check.ViaEntry == via);
+        }
         for (int i = 0; i < 6; i++)
         {
             using var denied = Invite();
@@ -130,7 +236,16 @@ static partial class Program
         using (success.Claim(_ => { }))
         {
             success.Verify(2, gateway);
+            Require(success.ViaEntry == via);
             success.Complete();
+        }
+        if (via)
+        {
+            // The authenticated peer read the password then disconnected.
+            // No second request may be sent on the direct route.
+            using var lost = Invite();
+            try { lost.Check(); throw new Exception("Missing invite reply"); }
+            catch (IOException) { Require(lost.ViaEntry); }
         }
         Require(server.Wait(5000) && !listener.Pending());
     }
@@ -157,6 +272,9 @@ static partial class Program
         InviteChecks(certificate, pin, gateway);
         var distributed = EdgeChecks(certificate, pin, text, pass);
         InviteChecks(certificate, pin, distributed);
+        InviteChecks(certificate, pin, distributed, via: true);
+        using var other = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-10), DateTimeOffset.UtcNow.AddHours(2));
+        EntryFallback(certificate, other, pin);
         foreach (string bad in new[] {
             "0.0.0.0", "10.0.0.1", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.1.1",
             "172.31.255.255", "192.0.0.1", "192.0.2.1", "192.88.99.2", "192.168.1.2", "198.18.1.1",

@@ -1,10 +1,12 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using TABMP.MP;
 
 // The public launcher only obtains seats for guests. Seat 1 and the SSH
@@ -13,27 +15,56 @@ internal sealed class RoomInvite : IDisposable
 {
     enum Operation : byte { Check = 1, Claim = 2, Release = 3 }
     const int MiB = 1024 * 1024;
-    static readonly PublicRoom DefaultServer = LoadServer();
+    static readonly byte[] EntryHeader = Encoding.ASCII.GetBytes("TABMP-ENTRY-1\n");
+    static readonly PublicRoom DefaultServer;
+    static readonly IPAddress DefaultEntry;
     internal static bool Configured => DefaultServer != null;
+    internal bool ViaEntry { get; private set; }
+    internal string EntryName => ViaEntry ? "公网分发" : entry != null ? "公网直连（已回退）" : "公网直连";
     internal delegate Stream OpenConnection(TcpClient socket, PublicRoom endpoint, int timeout, Action<string> stage);
     readonly OpenConnection connect;
+    readonly Func<TcpClient, IPAddress, int, Task> dialEntry;
+    readonly IPAddress entry;
     readonly PublicRoom server;
     readonly string room, password;
     readonly Guid client;
     bool reserved;
     int slot;
 
-    static PublicRoom LoadServer()
+    static RoomInvite()
     {
         try
         {
-            using var file = File.OpenRead(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RoomServer.txt"));
-            if (file.Length > PublicRoom.MaxBytes) return null;
+            string folder = AppDomain.CurrentDomain.BaseDirectory;
+            using var file = File.OpenRead(Path.Combine(folder, "RoomServer.txt"));
+            if (file.Length > PublicRoom.MaxBytes) return;
             using var reader = new BinaryReader(file);
-            return PublicRoom.ParseServer(reader.ReadBytes((int)file.Length));
+            byte[] profile = reader.ReadBytes((int)file.Length);
+            DefaultServer = PublicRoom.ParseServer(profile);
+            // A missing or unreadable forwarding preference leaves direct access intact.
+            string path = Path.Combine(folder, "RoomEntry.txt");
+            if (!File.Exists(path)) return;
+            using var hint = new BinaryReader(File.OpenRead(path));
+            DefaultEntry = ParseEntry(profile, hint.ReadBytes(17));
         }
         catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
-                                      error is InvalidDataException) { return null; }
+                                      error is InvalidDataException) { }
+    }
+
+    internal static IPAddress ParseEntry(byte[] profile, byte[] hint)
+    {
+        if (hint == null || hint.Length < 8 || hint.Length > 16 || hint[hint.Length - 1] != 10) return null;
+        try
+        {
+            // Reuse the server's canonical public IPv4 checks. The hint can
+            // select only a TCP destination, never the port or TLS identity.
+            var primary = PublicRoom.ParseServer(profile);
+            string[] lines = Encoding.ASCII.GetString(profile).Split('\n');
+            lines[1] = Encoding.ASCII.GetString(hint, 0, hint.Length - 1);
+            var address = PublicRoom.ParseServer(Encoding.ASCII.GetBytes(string.Join("\n", lines))).Address;
+            return address.Equals(primary.Address) ? null : address;
+        }
+        catch (InvalidDataException) { return null; }
     }
 
     internal static void Validate(string room, string password)
@@ -57,15 +88,21 @@ internal sealed class RoomInvite : IDisposable
     }
 
     internal RoomInvite(string room, string password, Guid client)
-        : this(room, password, client, DefaultServer, (socket, endpoint, timeout, stage) =>
-            RoomProbe.Connect(socket, endpoint.Address, endpoint.Port, timeout, endpoint, stage)) { }
+        : this(room, password, client, DefaultServer, null, DefaultEntry) { }
 
     internal RoomInvite(string room, string password, Guid client, PublicRoom server, OpenConnection connect)
+        : this(room, password, client, server, connect, null) { }
+
+    internal RoomInvite(string room, string password, Guid client, PublicRoom server, OpenConnection connect,
+                        IPAddress entry, Func<TcpClient, IPAddress, int, Task> dialEntry = null)
     {
         Validate(room, password);
         if (client == Guid.Empty) throw new InvalidDataException("无效的客户端编号。");
         this.server = server ?? throw new InvalidDataException("找不到有效的 RoomServer.txt，请使用包含服务器配置的安装包。");
-        this.connect = connect;
+        this.connect = connect ?? ((socket, endpoint, timeout, stage) =>
+            RoomProbe.Connect(socket, endpoint.Address, endpoint.Port, timeout, endpoint, stage));
+        this.entry = server.Address.Equals(entry) ? null : entry;
+        this.dialEntry = dialEntry;
         this.room = room;
         this.password = password;
         this.client = client;
@@ -93,15 +130,51 @@ internal sealed class RoomInvite : IDisposable
             throw new InvalidDataException("席位与房间服务器不符，已停止加入。");
     }
 
+    // Pick a route only while establishing the pinned TLS stream. Once it
+    // returns, the operation, room number and password are sent exactly once.
+    Stream Open(ref TcpClient socket, Stopwatch watch, int timeout, Action<string> stage)
+    {
+        ViaEntry = false;
+        if (entry != null)
+        {
+            socket = new TcpClient(AddressFamily.InterNetwork);
+            try
+            {
+                int limit = Math.Min(4000, timeout / 2);
+                stage("分发入口 TCP 连接");
+                var dial = dialEntry == null ? socket.ConnectAsync(entry, server.Port) :
+                                               dialEntry(socket, entry, server.Port);
+                RoomProbe.WaitFor(dial, Math.Min(900, RoomProbe.Remaining(watch, limit)), "分发入口连接超时。");
+                socket.NoDelay = true;
+                var stream = socket.GetStream();
+                stage("等候分发入口确认");
+                stream.WriteTimeout = RoomProbe.Remaining(watch, limit);
+                stream.Write(EntryHeader, 0, EntryHeader.Length);
+                if (RoomProbe.Read(stream, 1, watch, limit)[0] != 0xA5)
+                    throw new IOException("分发入口未就绪。");
+                var tls = server.Protect(stream, RoomProbe.Remaining(watch, limit), stage);
+                ViaEntry = true;
+                return tls;
+            }
+            catch (Exception error) when (error is SocketException || error is AuthenticationException ||
+                                          error is TimeoutException || error is IOException)
+            {
+                socket.Close();
+            }
+        }
+        socket = new TcpClient(AddressFamily.InterNetwork);
+        return connect(socket, server, RoomProbe.Remaining(watch, timeout), stage);
+    }
+
     void Exchange(Operation operation, Stream output, Action<string> progress)
     {
         var watch = Stopwatch.StartNew();
         string stage = "TCP 连接";
         int timeout = operation == Operation.Release ? 3000 : 15000;
+        TcpClient socket = null;
         try
         {
-            using var socket = new TcpClient(AddressFamily.InterNetwork);
-            using var stream = connect(socket, server, timeout, s => stage = s);
+            using var stream = Open(ref socket, watch, timeout, s => stage = s);
             stage = "发送房间请求";
             byte[] secret = RoomPassword.Encode(password);
             try
@@ -154,7 +227,7 @@ internal sealed class RoomInvite : IDisposable
                 output.Write(buffer, 0, count);
                 received += count;
                 int current = (int)(100L * received / length);
-                if (current != percent) progress($"已分配席位 {slot}，正在下载本局数据 {current}%…");
+                if (current != percent) progress($"已分配席位 {slot}，正在通过{EntryName}下载本局数据 {current}%…");
                 percent = current;
             }
         }
@@ -163,6 +236,7 @@ internal sealed class RoomInvite : IDisposable
         {
             throw RoomProbe.ConnectionError("房间号加入", stage, watch.ElapsedMilliseconds, error);
         }
+        finally { socket?.Close(); }
     }
 
     internal void Complete() => reserved = false;

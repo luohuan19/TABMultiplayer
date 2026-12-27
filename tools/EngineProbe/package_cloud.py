@@ -117,8 +117,18 @@ def read_profile(path):
     return data
 
 
-def stage(output, room_zip=None, server_config=None):
+def stage(output, room_zip=None, server_config=None, entry_public=None):
     profile = read_profile(server_config) if server_config else None
+    entry = None
+    if entry_public is not None:
+        if not profile:
+            raise ValueError('A public entry requires the original RoomServer.txt')
+        addr = ipaddress.IPv4Address(entry_public)
+        if (str(addr) != entry_public or not addr.is_global or addr.is_multicast or addr.is_reserved
+                or entry_public.startswith(('192.0.0.', '192.88.99.'))
+                or entry_public.encode() == profile.splitlines()[1]):
+            raise ValueError('Expected a distinct public IPv4 address for the distribution node')
+        entry = (entry_public + '\n').encode('ascii')
     if not all((output / name).is_file() for name in PROGRAM):
         raise ValueError('Build the normal Mod and launcher before adding CloudRoom')
     destination = output / 'CloudRoom'
@@ -148,6 +158,8 @@ def stage(output, room_zip=None, server_config=None):
                 file.chmod(0o755)
         if profile:
             (staging / 'RoomServer.txt').write_bytes(profile)
+        if entry:
+            (staging / 'RoomEntry.txt').write_bytes(entry)
         staging.rename(destination)
     return room_zip
 
@@ -158,9 +170,11 @@ def main():
     parser.add_argument('--room-zip', type=Path, help='Reuse the trusted ZIP from a matching server build')
     parser.add_argument('--server-config', type=Path, default=os.environ.get('TABMP_ROOM_SERVER_CONFIG') or None,
                         help='Include a trusted RoomServer.txt in the client only')
+    parser.add_argument('--entry-public', default=os.environ.get('TABMP_ROOM_ENTRY_PUBLIC') or None,
+                        help='Prefer this paired public IPv4 for room invitations, retaining the original TLS pin')
     args = parser.parse_args()
     try:
-        room = stage(args.output, args.room_zip, args.server_config)
+        room = stage(args.output, args.room_zip, args.server_config, args.entry_public)
         print(f'CloudRoom staged from {room}')
         if not args.server_config:
             print('Room number invitations are disabled. Set TABMP_ROOM_SERVER_CONFIG to a trusted '

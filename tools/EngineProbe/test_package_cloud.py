@@ -88,6 +88,22 @@ class CloudPackageTest(TestCase):
                 package.stage(self.output, self.archive)
                 self.assertPayload(files)
 
+    def test_optional_entry_has_no_credentials_and_does_not_replace_primary(self):
+        profile = self.root / 'RoomServer.txt'
+        data = b'TABMP-SERVER-1\n8.8.8.8\n25565\n' + b'AB' * 32 + b'\n'
+        profile.write_bytes(data)
+        package.write_room(self.archive, self.files)
+        with self.assertRaises(ValueError):
+            package.stage(self.output, self.archive, entry_public='1.1.1.1')
+        for bad in ('', '1.1.1.1\n', '8.8.8.8', '1.1.1.1:25565', '127.0.0.1',
+                    '10.0.0.1', '224.0.0.1', '100.64.0.2', '::1', '192.0.0.9'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                package.stage(self.output, self.archive, profile, bad)
+            self.assertFalse(self.destination.exists())
+        package.stage(self.output, self.archive, profile, '1.1.1.1')
+        self.assertPayload(self.files | {'RoomEntry.txt': b'1.1.1.1\n', 'RoomServer.txt': data})
+        self.assertEqual(package.read_room(self.archive), self.files)
+
     def test_windows_powershell_profile_is_canonicalized_before_staging(self):
         profile = self.root / 'RoomServer.txt'
         data = 'TABMP-SERVER-1\n8.8.8.8\n25565\n' + 'AB' * 32 + '\n'

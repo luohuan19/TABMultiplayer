@@ -58,6 +58,8 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 
 **「只检查连接」不占位，也不会启动游戏。** 房间号模式只检查房间号、密码和空位，实际加入时才下载本局数据并核对游戏版本。ZIP 模式可直接核对席位和 Mod 版本。若没有「房间号加入」选项，请确认使用包含本服务器 `CloudRoom/RoomServer.txt` 的配套整合包。开房后无法改换邀请方式。
 
+已配置分发入口时，房间号检查和下载优先使用分发机的公网端口。检查通过后，窗口会显示入场线路。游戏线路在加入时单独选择。入场时仍由游戏主机验证密码和分配席位。
+
 **所有人须在服务器开始等人后 10 分钟内完成载入和入场。** 房间号入口开放约 9 分 30 秒，游戏预检在剩余不足 30 秒时停止。取票、下载和载入都占用时间，与游戏是否限时无关。检查通过后请尽早加入。若下载中断，优先在原窗口重试。领取后尚未入场的席位会临时保留，传输结束后约 3 分钟到期，启动失败时程序会尝试提前释放。正式入场的席位无法再次领取。
 
 ### 房主管理和续玩
@@ -136,7 +138,7 @@ bash ~/tabmp-check/tools/cloud-host-v400.sh recover 这里换成本局存档ID
    ./build.sh --with-cloud-room
    ```
 
-4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。配置只进入客户端的 `CloudRoom/RoomServer.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v400.zip`。若已有同一次构建的 v4.0 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
+4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。原服务器配置只进入客户端的 `CloudRoom/RoomServer.txt`。若按[分发节点说明](../../docs/cloud-v4-edge.zh-CN.md#让队友通过分发机领取席位)设置了 `TABMP_ROOM_ENTRY_PUBLIC`，客户端还会包含 `CloudRoom/RoomEntry.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v400.zip`。若已有同一次构建的 v4.0 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
 5. 在服务器私有的 `try-room-v400.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
 
 保留 v3.9 的脚本、房间包和独立客户端目录，便于回退。每台验证机一次只开一间房，切换版本需先结束当前房间，所有人使用配套的客户端。服务器的 `~/tabmp-check/cloud/<存档ID>/saves/` 保留每个已归档版本，目前没有自动清理。托管房间检测到容器可用磁盘不足 1.5 GiB 时会请求保存并结束。请定期检查空间，提前备份。

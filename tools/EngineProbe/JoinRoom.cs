@@ -364,7 +364,7 @@ internal static class JoinRoom
         {
             progress("正在核对房间号、密码和空闲席位…");
             invite.Check();
-            progress("房间号和密码检查通过，本次检查未占用席位。加入时会自动选择游戏线路并核对版本。");
+            progress($"房间号和密码检查通过，入场线路为{invite.EntryName}。本次未占用席位，加入时会另行检查游戏线路和版本。");
             return 0;
         }
         string zip = request.Zip;

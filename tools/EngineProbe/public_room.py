@@ -302,7 +302,7 @@ async def close_stream(writer):
         writer.transport.abort()
 
 
-async def session(client, context, token, target, invites=None):
+async def session(client, context, token, target, invites=None, *, origin=None):
     loop = asyncio.get_running_loop()
     writers = []
     pumps = []
@@ -315,7 +315,8 @@ async def session(client, context, token, target, invites=None):
         return pair
 
     try:
-        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if origin is None:
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         incoming = asyncio.StreamReader()
         protocol = asyncio.StreamReaderProtocol(incoming)
         transport, _ = await loop.connect_accepted_socket(
@@ -325,9 +326,11 @@ async def session(client, context, token, target, invites=None):
         # Consume exactly the outer token. A coalesced room hello remains buffered.
         supplied = await _bounded(incoming.readexactly(TOKEN_BYTES), HANDSHAKE_SECONDS)
         if invites is not None and supplied == INVITE:
-            await invites.respond(incoming, outgoing, outgoing.get_extra_info('peername')[0])
+            await invites.respond(incoming, outgoing, origin or outgoing.get_extra_info('peername')[0])
             await _bounded(outgoing.drain(), 5)
             return
+        if origin is not None:
+            return  # This endpoint cannot be used to open a game stream.
         if not secrets.compare_digest(token, supplied):
             return
         reader, writer = await _bounded(connect_bridge(), HANDSHAKE_SECONDS)
@@ -367,6 +370,15 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
     slots = asyncio.Semaphore(MAX_CONNECTIONS)
     invites = edge = None
 
+    async def entry(client, address):
+        # One TLS session directly between the launcher and this host. The
+        # authenticated distribution service supplies the socket peer address
+        # separately, so direct and forwarded requests share the same limits.
+        if invites is None or loop.time() >= invites.deadline:
+            client.close()
+            return
+        await session(client, context, None, None, invites, origin=address)
+
     def retired(task):
         active.discard(task)
         slots.release()
@@ -388,9 +400,10 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
             listener.bind((bind, port))
             port = listener.getsockname()[1]
             if edge_identity is not None:
-                from edge_link import Engine, Identity
+                from edge_link import Engine, Identity, entry_enabled
                 try:
-                    edge = Engine(Identity(edge_identity, False), target)
+                    handler = entry if entry_enabled(edge_identity) else None
+                    edge = Engine(Identity(edge_identity, False), target, entry=handler)
                     await edge.start(listener=listener, public=public)
                 except (ValueError, OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
                     # The independent original entrance is still usable. Do
