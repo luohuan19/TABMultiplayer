@@ -257,12 +257,13 @@ async def _cancel(jobs):
 class Channel:
     """Bounded independent writer. A slow seat never blocks the link reader."""
 
-    def __init__(self, origin=None):
+    def __init__(self, origin=None, *, input_key=None):
         self.queue = asyncio.Queue(384)
         self.queued = 0
         self._tail = None
         self.merged = 0
         self.origin = origin
+        self.input_key = input_key
         self.credits = asyncio.BoundedSemaphore(ENTRY_WINDOW) if origin is not None else None
         self.downstream = None
         self.opened = False
@@ -273,9 +274,11 @@ class Channel:
         if self.closed:
             return
         if self.queue.full() or self.queued + len(payload) > MAX_QUEUE:
-            if self.downstream is not None:
+            if self.downstream is not None or self.input_key is not None:
+                hop = (self.downstream.hop if self.downstream is not None
+                       else f'edge-to-engine channel={self.input_key}')
                 reason = 'bytes' if self.queued + len(payload) > MAX_QUEUE else 'records'
-                note(f'{self.downstream.hop} queue-drop={reason} queued={self.queued} '
+                note(f'{hop} queue-drop={reason} queued={self.queued} '
                      f'blocks={self.queue.qsize()} next={len(payload)} byteLimit={MAX_QUEUE} '
                      f'blockLimit={self.queue.maxsize} merged={self.merged}')
             self.closed = True
@@ -508,7 +511,7 @@ class Link:
         await self.run_channel(key, channel, reader, writer)
 
     async def receive(self):
-        shared_bytes = shared_records = 0
+        batch_bytes = batch_records = 0
         while True:
             header = await _bounded(self.reader.readexactly(HEADER.size), LINK_DEAD)
             kind, key, size = HEADER.unpack(header)
@@ -524,7 +527,7 @@ class Link:
                 if len(self.channels) >= MAX_STREAMS or (size and self.entry_full()):
                     self.send(CLOSE, key)
                 else:
-                    channel = self.channels[key] = Channel(origin)
+                    channel = self.channels[key] = Channel(origin, input_key=None if origin else key)
                     channel.task = asyncio.create_task(self.run_channel(key, channel))
                 continue
             if key > self.highest:
@@ -561,15 +564,14 @@ class Link:
                 if not channel.opened:
                     raise ValueError('Unconfirmed edge channel')
                 channel.offer(block)
-            if kind == SHARED:
-                # readexactly() can run synchronously through a whole batch
-                # of references. Let writable players consume replay data
-                # before the decoded bytes exhaust their bounded queues.
-                shared_bytes += len(block)
-                shared_records += 1
-                if shared_bytes >= 256 * 1024 or shared_records >= 64:
-                    shared_bytes = shared_records = 0
-                    await asyncio.sleep(0)
+            # Buffered reads can complete synchronously. A burst of small ACKs
+            # can exhaust the record limit just as replay data can exhaust
+            # the byte limit. Give writers on either side a turn to drain.
+            batch_bytes += len(block)
+            batch_records += 1
+            if batch_bytes >= 256 * 1024 or batch_records >= 64:
+                batch_bytes = batch_records = 0
+                await asyncio.sleep(0)
 
     async def run(self, *, listeners_own_clients=False):
         jobs = [asyncio.create_task(self.receive()), asyncio.create_task(self.pulse())]

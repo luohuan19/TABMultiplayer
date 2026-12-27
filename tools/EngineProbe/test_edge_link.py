@@ -342,6 +342,42 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await player.writer.take(len(frame) * count), frame * count)
         await self.exchange(player)
 
+    async def test_one_read_of_receipts_can_exceed_engine_record_limit(self):
+        await self.pair()
+        player = await self.admitted(self.client())
+        # A single TLS read can contain more than 384 short ACK records.
+        # The loopback writer is writable throughout, including the last ACK.
+        receipts = [struct.pack('<BQQ', 2, i, i + 1) for i in range(512)]
+        batch = b''.join(record(edge.INPUT, player.key, data) for data in receipts)
+        self.assertLess(len(batch), 16384)
+        self.engine.reader.feed_data(batch + record(edge.CLOSE, player.key))
+        await until(lambda: player.sink.closed)
+        self.assertEqual(player.sink.writes, receipts)
+
+    async def test_raw_replies_yield_to_a_writable_player(self):
+        await self.pair()
+        player = await self.admitted(self.client())
+        blocks = [bytes([i]) * 100 for i in range(120)]
+        batch = b''.join(record(edge.RAW, player.key, data) for data in blocks)
+        with patch.object(edge, 'MAX_QUEUE', 8192):
+            self.gateway.reader.feed_data(batch)
+            self.assertEqual(await player.writer.take(12000), b''.join(blocks))
+        await self.exchange(player)
+
+    async def test_blocked_engine_writer_logs_only_counts_and_retires_one_seat(self):
+        await self.pair()
+        slow, healthy = [await self.admitted(self.client()) for _ in range(2)]
+        slow.sink.writable.clear()
+        self.engine.reader.feed_data(record(edge.INPUT, slow.key, b'first'))
+        await until(lambda: slow.sink.writes)
+        with patch.object(edge, 'MAX_QUEUE', 32), patch.object(edge, 'note') as report:
+            self.engine.reader.feed_data(record(edge.INPUT, slow.key, b'private' * 3) * 2)
+            await until(lambda: slow.sink.closed)
+            report.assert_called_once_with(
+                f'edge-to-engine channel={slow.key} queue-drop=bytes queued=21 blocks=1 '
+                'next=21 byteLimit=32 blockLimit=384 merged=0')
+        await self.exchange(healthy)
+
     async def test_inflight_records_after_close_still_seed_other_seats(self):
         await self.pair()
         left, kept = [await self.admitted(self.client()) for _ in range(2)]
