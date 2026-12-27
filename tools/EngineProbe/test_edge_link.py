@@ -352,6 +352,40 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(final.writer.writes)
         await self.exchange(second)
 
+    async def test_coalesced_check_closes_and_claim_opens(self):
+        # Two checks retired. The other three CLOSEs arrive in the same
+        # read as five claims, before their channel tasks can unwind.
+        reader = asyncio.StreamReader()
+        link = edge.Link(reader, Writer(), target=TARGET, entry=Mock())
+        link.highest = 5
+        for key in range(3, 6):
+            link.channels[key] = edge.Channel('127.0.0.1')
+            link.channels[key].opened = True
+        closes = b''.join(record(edge.CLOSE, key) for key in range(3, 6))
+        # One extra request still fits, but the seventh must be refused.
+        opens = b''.join(record(edge.OPEN, key, socket.inet_aton('127.0.0.1')) for key in range(6, 13))
+        reader.feed_data(closes + opens)
+        reader.feed_eof()
+        with patch.object(link, 'run_channel', return_value=None) as start:
+            with self.assertRaises(asyncio.IncompleteReadError):
+                await link.receive()
+            await asyncio.gather(*(ch.task for ch in link.channels.values() if ch.task))
+        self.assertEqual([c.args[0] for c in start.call_args_list], list(range(6, 12)))
+        self.assertEqual(link.writer.writes, [record(edge.CLOSE, 12)])
+
+    async def test_gateway_reuses_closed_checks_without_raising_entry_limit(self):
+        link = edge.Link(asyncio.StreamReader(), Writer())
+        player = Mock()
+        player.get_extra_info.return_value = ('127.0.0.1', 1234)
+        with patch.object(link, 'run_channel', return_value=None):
+            for _ in range(5):
+                await link.accept_entry(None, player)
+            for ch in link.channels.values():
+                ch.offer(b'')  # Final data can still be draining.
+            for _ in range(7):
+                await link.accept_entry(None, player)
+        self.assertEqual(link.highest, 11)
+
     async def test_downlink_failure_aborts_before_another_reference(self):
         writer = Writer()
         engine = edge.Link(asyncio.StreamReader(), writer, target=TARGET)

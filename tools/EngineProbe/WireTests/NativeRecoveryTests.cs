@@ -137,6 +137,51 @@ static partial class Program
             }
         }
 
+        // A ready seat has no traffic between ACK 0 and the first delta
+        // while another desktop is still applying the opening world.
+        static void OpeningTimeouts()
+        {
+            const int opening = StartAckMs + 5000;
+            void Check(int live, int expected, bool returning = false, bool delay = false)
+            {
+                Pair((host, client) =>
+                {
+                    host.ReceiveTimeout = live;
+                    using var peer = new Peer(host, 1, 0, room: true, players: 2,
+                                              recoveryKey: Guid.NewGuid(), native: true);
+                    var reader = new BinaryReader(client.GetStream());
+                    var writer = new BinaryWriter(client.GetStream());
+                    for (int tick = 0; tick < 2; tick++)
+                    {
+                        var frame = NativePacket.Append(Complete(tick, 42, new List<NetCommand>()),
+                                                        tick, 42, new byte[] { 77 });
+                        if (returning && tick == 0)
+                        {
+                            // Even a checkpoint at zero skips the lobby barrier.
+                            peer.StartAt(0, 42, 0, new byte[] { 99 }, frame);
+                            Require(reader.ReadByte() == 99);
+                        }
+                        else
+                        {
+                            if (tick == 0) peer.Start();
+                            peer.Publish(tick, 42, frame);
+                        }
+                        Require(reader.ReadBytes(frame.Length).SequenceEqual(frame));
+                        Ack(writer, tick, 42);
+                        Wait(() => peer.VerifiedTick == tick);
+                        Require(host.ReceiveTimeout == (tick == 0 ? expected : live));
+                        if (tick == 0 && delay) Thread.Sleep(12000);
+                        Require(!peer.Reconnecting && peer.Recoveries == 0 && peer.Failure == null);
+                    }
+                });
+            }
+            Check(10000, opening);
+            Check(7000, opening, delay: Environment.GetEnvironmentVariable("TABMP_TEST_RETURN_TIMEOUT") == "1");
+            Check(10000, 10000, returning: true);
+            Check(30000, 30000);
+            Check(0, 0); // no read deadline
+        }
+
         static void OpeningDrop(bool cancel, bool expire)
         {
             using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -163,7 +208,7 @@ static partial class Program
                 Wait(() => initial.Buffered == 1);
                 old.ExpireStart();
                 initial.Dispose();
-                Require(old.Failure != null && old.VerifiedTick == -1);
+                Require(old.Failure == "Start acknowledgement timeout" && old.VerifiedTick == -1);
                 var runner = new Session();
                 void Check()
                 {
@@ -420,6 +465,7 @@ static partial class Program
         {
             EmptyMarker();
             MissingSeat();
+            OpeningTimeouts();
             OpeningDrop(false, false);
             OpeningDrop(true, false);
             OpeningDrop(false, true);

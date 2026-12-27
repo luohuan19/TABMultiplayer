@@ -11,8 +11,9 @@ import ssl
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 import zipfile
 
 import public_room as room
@@ -148,6 +149,46 @@ class InvitationTests(unittest.TestCase):
 
         packages(self.seats, 1234)
         asyncio.run(exercise())
+
+    def test_only_complete_claim_extends_tls_shutdown(self):
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            desk = room.Invitations(self.seats, 2, PASSWORD, loop.time())
+            desk.publish()
+            limits = []
+
+            async def closing(writer, timeout=1):
+                limits.append(timeout)
+
+            async def read(fn, *args):
+                return fn(*args)
+
+            async def request(op, password=PASSWORD, broken=False, truncated=False):
+                incoming = asyncio.StreamReader()
+                header = room.REQUEST.pack(op, desk.code, b'a' * 16, len(password))
+                incoming.feed_data(room.INVITE + header + password)
+                outgoing = Mock()
+                outgoing.drain = AsyncMock(side_effect=BrokenPipeError if broken else None)
+                api = SimpleNamespace(**vars(asyncio))
+                api.get_running_loop = lambda: SimpleNamespace(
+                    time=loop.time, connect_accepted_socket=AsyncMock(return_value=(None, None)))
+                api.StreamReader = lambda: incoming
+                api.StreamWriter = lambda *_: outgoing
+                api.to_thread = AsyncMock(return_value=b'') if truncated else read
+                with patch.object(room, 'asyncio', api), patch.object(room, 'close_stream', closing):
+                    await room.session(None, None, None, None, desk, origin='127.0.0.1')
+
+            await request(room.CHECK)
+            await request(room.CLAIM, password=b'wrong')
+            await request(room.CLAIM, broken=True)
+            await request(room.CLAIM, truncated=True)
+            await request(room.CLAIM)
+            await request(room.RELEASE)
+            self.assertEqual(limits, [1, 1, 1, 1, 15, 1])
+            desk.close()
+
+        packages(self.seats, 1234)
+        asyncio.run(asyncio.wait_for(exercise(), 3))
 
     @unittest.skipUnless(shutil.which('openssl'), 'OpenSSL CLI unavailable')
     def test_public_guest_and_game_tls(self):

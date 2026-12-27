@@ -136,12 +136,12 @@ public sealed partial class Session
         // Only the native protocol can recover it from a later checkpoint.
         if (nativeReturns == null)
         {
-            WaitFor(() => peers.Any(p => p.Failure != null) || peers.All(p => p.VerifiedTick == 0), 15000);
+            WaitFor(() => peers.Any(p => p.Failure != null) || peers.All(p => p.VerifiedTick == 0), AuthorityWire.StartAckMs);
             if (peers.Any(p => p.Failure != null)) throw new InvalidDataException("Start verification failed");
         }
         else
         {
-            try { WaitFor(() => peers.All(p => p.Failure != null || p.VerifiedTick == 0), 15000); }
+            try { WaitFor(() => peers.All(p => p.Failure != null || p.VerifiedTick == 0), AuthorityWire.StartAckMs); }
             catch (TimeoutException)
             {
                 foreach (var peer in peers)

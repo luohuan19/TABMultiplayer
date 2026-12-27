@@ -11,7 +11,7 @@ import ssl
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 import public_room as room
@@ -133,6 +133,23 @@ class PublicShutdownTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.TimeoutError):
                     await room._bounded(pending(), 0.02)
                 self.assertTrue(retired.is_set())
+
+    async def test_cancel_during_tls_shutdown_aborts_transport(self):
+        async def waiting():
+            started.set()
+            await asyncio.Future()
+
+        for name, api in self.modes():
+            for timeout in (1, 15):
+                with self.subTest(mode=name, timeout=timeout), patch.object(room, 'asyncio', api):
+                    started = asyncio.Event()
+                    writer = Mock(wait_closed=waiting)
+                    owner = asyncio.create_task(room.close_stream(writer, timeout=timeout))
+                    await asyncio.wait_for(started.wait(), 1)
+                    owner.cancel()
+                    await self.stopped(owner)
+                    writer.close.assert_called_once_with()
+                    writer.transport.abort.assert_called_once_with()
 
 
 class PublicRoomTests(unittest.TestCase):

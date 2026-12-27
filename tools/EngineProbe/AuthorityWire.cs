@@ -23,6 +23,7 @@ internal static class AuthorityWire
     // 15 MiB limit still wins for busy worlds or a large initial checkpoint.
     // Ordinary checksum peers retain their original six-second limit.
     internal const int NativeWindow = 60 * 30;
+    internal const int StartAckMs = 15000;
     internal const int PendingLimit = 16;
     internal const int LobbyMs = 180000;
     internal const int RoomMs = 600000;
@@ -712,6 +713,14 @@ internal static class AuthorityWire
 
         void Read()
         {
+            // No second ACK can arrive while the authority is still waiting
+            // for the other desktops to confirm tick zero. Give the socket
+            // enough time for that barrier and delivery of the first delta.
+            // Returning seats have their own deadline and never enter it.
+            const int openingReadMs = StartAckMs + 5000;
+            int liveReadMs = Native && room && returnDeadline == 0 ? stream.ReadTimeout : 0;
+            bool opening = liveReadMs > 0 && liveReadMs < openingReadMs;
+            if (opening) stream.ReadTimeout = openingReadMs;
             // Read the tag, tick and hash of a native ACK in one socket read
             // when available. The sole reader keeps this buffer across
             // reconnects. The writer and history still use the original stream.
@@ -759,6 +768,7 @@ internal static class AuthorityWire
                         Interlocked.Add(ref nativeBytes, -nativeSizes[tick % hashes.Length]);
                         (stream as ResumeStream)?.Retire(tick);
                     }
+                    if (opening && tick == 1) stream.ReadTimeout = liveReadMs;
                     if (Native && previous < 0)
                     {
                         // A first receipt and the lobby deadline must have

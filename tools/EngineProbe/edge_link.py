@@ -433,9 +433,17 @@ class Link:
             if remote is not None:
                 remote.close()
 
+    def entry_full(self):
+        # A check can finish and a claim arrive in the same batch of link
+        # records. CLOSE marks the stream closed synchronously; its writer
+        # may still need a turn to flush and remove it. Count only live
+        # requests here, and keep every draining stream in MAX_STREAMS.
+        return sum(ch.origin is not None and not ch.closed
+                   for ch in self.channels.values()) >= ENTRY_LIMIT
+
     async def accept_entry(self, reader, writer):
         if (self.stopping or len(self.channels) >= MAX_STREAMS or self.highest == 0xffffffff or
-                sum(ch.origin is not None for ch in self.channels.values()) >= ENTRY_LIMIT):
+                self.entry_full()):
             return
         # The peer comes from accept(), not from a player-supplied header.
         # The paired link authenticates the sender of OPEN at the engine.
@@ -470,8 +478,7 @@ class Link:
                     raise ValueError('Invalid edge channel number')
                 self.highest = key
                 origin = socket.inet_ntoa(await _bounded(self.reader.readexactly(4), LINK_DEAD)) if size else None
-                if len(self.channels) >= MAX_STREAMS or (size and sum(
-                        ch.origin is not None for ch in self.channels.values()) >= ENTRY_LIMIT):
+                if len(self.channels) >= MAX_STREAMS or (size and self.entry_full()):
                     self.send(CLOSE, key)
                 else:
                     channel = self.channels[key] = Channel(origin)

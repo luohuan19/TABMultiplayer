@@ -37,6 +37,7 @@ CHECK, CLAIM, RELEASE = 1, 2, 3
 OK, DENIED, FULL, CLOSED, THROTTLED, RETRY = range(6)
 RESERVE_SECONDS = 180
 DOWNLOAD_SECONDS = 7 * 60  # A download in progress is distinct from a seat reservation.
+DOWNLOAD_IDLE = 15  # Also allow the final TLS records to drain on slow links.
 INVITE_SECONDS = 570  # The engine needs at least 30 seconds left for preflight.
 MAX_ZIP = 257 * 1024 * 1024
 
@@ -268,7 +269,7 @@ class Invitations:
                 outgoing.write(REPLY.pack(OK, slot, size))
                 # Avoid stalling active game traffic on disk I/O or a slow guest.
                 remaining = self.deadline - loop.time()
-                await _bounded(self.download(stream, outgoing, size), min(DOWNLOAD_SECONDS, remaining))
+                return await _bounded(self.download(stream, outgoing, size), min(DOWNLOAD_SECONDS, remaining))
             finally:
                 self.sending.discard(slot)
                 # The same client can retry a partial transfer; a crashed
@@ -280,10 +281,11 @@ class Invitations:
         while remaining:
             chunk = await asyncio.to_thread(stream.read, min(65536, remaining))
             if not chunk:
-                return
+                return False
             remaining -= len(chunk)
             outgoing.write(chunk)
-            await _bounded(outgoing.drain(), 15)
+            await _bounded(outgoing.drain(), DOWNLOAD_IDLE)
+        return True
 
 
 async def copy_stream(source, destination):
@@ -295,10 +297,13 @@ async def copy_stream(source, destination):
         await _bounded(destination.drain(), 15)
 
 
-async def close_stream(writer):
+async def close_stream(writer, timeout=1):
     writer.close()
     try:
-        await _bounded(writer.wait_closed(), 1)
+        await _bounded(writer.wait_closed(), timeout)
+    except asyncio.CancelledError:
+        writer.transport.abort()
+        raise
     except (OSError, asyncio.TimeoutError):
         writer.transport.abort()
 
@@ -307,6 +312,7 @@ async def session(client, context, token, target, invites=None, *, origin=None):
     loop = asyncio.get_running_loop()
     writers = []
     pumps = []
+    download = None
 
     async def connect_bridge():
         # Register ownership before handing the result back to the caller.
@@ -327,7 +333,10 @@ async def session(client, context, token, target, invites=None, *, origin=None):
         # Consume exactly the outer token. A coalesced room hello remains buffered.
         supplied = await _bounded(incoming.readexactly(TOKEN_BYTES), HANDSHAKE_SECONDS)
         if invites is not None and supplied == INVITE:
-            await invites.respond(incoming, outgoing, origin or outgoing.get_extra_info('peername')[0])
+            if await invites.respond(incoming, outgoing, origin or outgoing.get_extra_info('peername')[0]):
+                # drain() only signals the transport's low-water mark. The
+                # last part of a ZIP may still be in TLS or socket buffers.
+                download = outgoing
             await _bounded(outgoing.drain(), 5)
             return
         if origin is not None:
@@ -349,7 +358,8 @@ async def session(client, context, token, target, invites=None, *, origin=None):
         await asyncio.gather(*pumps, return_exceptions=True)
         if not writers:
             client.close()
-        await asyncio.gather(*(close_stream(w) for w in writers), return_exceptions=True)
+        await asyncio.gather(*(close_stream(w, DOWNLOAD_IDLE if w is download else 1)
+                               for w in writers), return_exceptions=True)
 
 
 async def serve(bind, public, port, target, seats, ready, *, managed=False, unlimited=False,
