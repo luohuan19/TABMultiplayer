@@ -210,6 +210,44 @@ class EdgeEntryTests(unittest.IsolatedAsyncioTestCase):
             await self.request(public.RELEASE)
             self.assertTrue(self.arrivals.empty())
 
+    async def test_slow_guest_returns_credit_only_after_tcp_buffer_drains(self):
+        async with asyncio.timeout(20):
+            await self.start(large=True)
+            game, sender = await self.game()
+            flush = edge.Channel.flush
+            pending = []
+            transport = None
+
+            async def observe(channel, writer, delivered=None):
+                nonlocal transport
+                if delivered is None:
+                    return await flush(channel, writer)
+                writer.get_extra_info('socket').setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+                transport = writer.transport
+
+                def receipt():
+                    pending.append(transport.get_write_buffer_size())
+                    delivered()
+
+                await flush(channel, writer, receipt)
+
+            with patch.object(edge.Channel, 'flush', observe):
+                reader, writer = await self.entry()
+                writer.get_extra_info('socket').setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+                header = public.REQUEST.pack(public.CLAIM, self.code, bytes([1]) * 16, len(PASSWORD))
+                writer.write(public.INVITE + header + PASSWORD)
+                status, slot, size = public.REPLY.unpack(await reader.readexactly(public.REPLY.size))
+                self.assertEqual((status, slot), (public.OK, 2))
+                # Leave this guest's response unread until the gateway has a
+                # pending write. The independent game channel must still run.
+                await until(lambda: transport.get_write_buffer_size() > 0)
+                sender.write(b'frame')
+                self.assertEqual(await game.readexactly(5), b'frame')
+                package = (self.seats / 'invited' / 'seat-2.zip').read_bytes()
+                self.assertTrue(await reader.readexactly(size) == package)
+                await edge._close(writer)
+            self.assertTrue(pending and max(pending) == 0)
+
     async def test_forwarded_client_address_counts_against_same_lobby(self):
         async with asyncio.timeout(20):
             await self.start()

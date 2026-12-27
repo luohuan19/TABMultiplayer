@@ -33,7 +33,8 @@ TOKEN_BYTES = 32
 INVITE = b'TABMP-INVITE-1'.ljust(TOKEN_BYTES, b'\0')
 REQUEST = struct.Struct('<B8s16sH')
 REPLY = struct.Struct('<BBI')
-CHECK, CLAIM, RELEASE = 1, 2, 3
+CHECK, CLAIM, RELEASE, RESUME = 1, 2, 3, 4
+RANGE = struct.Struct('<BII')  # Confirmed slot, original full size, next byte.
 OK, DENIED, FULL, CLOSED, THROTTLED, RETRY = range(6)
 RESERVE_SECONDS = 180
 DOWNLOAD_SECONDS = 7 * 60  # A download in progress is distinct from a seat reservation.
@@ -136,6 +137,36 @@ def publish(seats, target, public, port, fingerprint, token, *, edge=None):
     return len(paths)
 
 
+def _revision(stream):
+    info = os.fstat(stream.fileno())
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+class _Download:
+    """One claimed ZIP. Reconnecting does not restart the transfer clock."""
+
+    def __init__(self, revision, deadline):
+        self.revision, self.size = revision, revision[-1]
+        self.deadline = deadline
+        self.digest = None
+
+    async def prepare(self, stream, offset):
+        # Only a resumed transfer pays for the full read. Files are published
+        # once, private to this lobby, and checked on the same open handle.
+        if self.digest is None:
+            digest = hashlib.sha256()
+            while True:
+                block = await asyncio.to_thread(stream.read, 256 * 1024)
+                if not block:
+                    break
+                digest.update(block)
+            if stream.tell() != self.size or _revision(stream) != self.revision:
+                return False
+            self.digest = digest.digest()
+        stream.seek(offset)
+        return True
+
+
 class Invitations:
     """Allocate guest seats on this event loop. The engine alone admits players."""
 
@@ -161,6 +192,7 @@ class Invitations:
         self.code = str(secrets.randbelow(90000000) + 10000000).encode('ascii')
         self.failures = deque()
         self.reserved = {}  # slot -> (opaque client ID, expiry)
+        self.downloads = {}  # slot -> source of the current claim, never a new allocation
         self.taken = set()
         self.sending = set()
 
@@ -197,7 +229,7 @@ class Invitations:
         if not (secrets.compare_digest(code, self.code) & secrets.compare_digest(password, self.password)):
             self.failures.append((now, address))
             return DENIED, 0
-        if operation not in (CHECK, CLAIM, RELEASE) or not any(owner):
+        if operation not in (CHECK, CLAIM, RELEASE, RESUME) or not any(owner):
             return DENIED, 0
         if now >= self.deadline:
             return CLOSED, 0
@@ -225,19 +257,24 @@ class Invitations:
                     return CLOSED, 0
             elif expires <= now and slot not in self.sending:
                 del self.reserved[slot]
+                self.downloads.pop(slot, None)
             elif owner == client:
                 existing = slot
         if existing in self.sending:
             return RETRY, 0
+        if operation == RESUME:
+            return (OK, existing) if existing else (CLOSED, 0)
         if operation == RELEASE:
             if existing:
                 del self.reserved[existing]
+                self.downloads.pop(existing, None)
             return OK, existing or 0
         slot = existing or next((s for s in self.slots if s not in self.reserved and s not in self.taken), 0)
         if not slot:
             return FULL, 0
         if operation == CLAIM:
             self.reserved[slot] = (owner, now + RESERVE_SECONDS)
+            self.downloads.pop(slot, None)
         return OK, slot
 
     async def respond(self, incoming, outgoing, address):
@@ -247,34 +284,61 @@ class Invitations:
             outgoing.write(REPLY.pack(DENIED, 0, 0))
             return
         password = await _bounded(incoming.readexactly(size), HANDSHAKE_SECONDS)
+        offset = 0
+        if operation == RESUME:
+            requested, total, offset = RANGE.unpack(
+                await _bounded(incoming.readexactly(RANGE.size), HANDSHAKE_SECONDS))
         loop = asyncio.get_running_loop()
-        status, slot = self.allocate(address, operation, code, owner, password, loop.time())
-        if status != OK or operation != CLAIM:
+        now = loop.time()
+        status, slot = self.allocate(address, operation, code, owner, password, now)
+        if status != OK or operation not in (CLAIM, RESUME):
             outgoing.write(REPLY.pack(status, 0, 0))
             return
+        if operation == RESUME:
+            source = self.downloads.get(slot)
+            if (requested != slot or source is None or now >= source.deadline
+                    or total != source.size or offset >= total):
+                outgoing.write(REPLY.pack(CLOSED, 0, 0))
+                return
         try:
             stream = (self.directory / f'seat-{slot}.zip').open('rb')
         except OSError:
-            self.reserved.pop(slot)
-            outgoing.write(REPLY.pack(RETRY, 0, 0))
+            if operation == CLAIM:
+                self.reserved.pop(slot)
+            outgoing.write(REPLY.pack(RETRY if operation == CLAIM else CLOSED, 0, 0))
             return
         with stream:
-            size = os.fstat(stream.fileno()).st_size
-            if not 1 <= size <= MAX_ZIP:
-                self.reserved.pop(slot)
-                outgoing.write(REPLY.pack(RETRY, 0, 0))
+            revision = _revision(stream)
+            size = revision[-1]
+            if operation == CLAIM:
+                if not 1 <= size <= MAX_ZIP:
+                    self.reserved.pop(slot)
+                    outgoing.write(REPLY.pack(RETRY, 0, 0))
+                    return
+                source = _Download(revision, min(self.deadline, now + DOWNLOAD_SECONDS))
+                self.downloads[slot] = source
+            elif revision != source.revision:
+                outgoing.write(REPLY.pack(CLOSED, 0, 0))
                 return
             self.sending.add(slot)
+            ready = False
             try:
-                outgoing.write(REPLY.pack(OK, slot, size))
+                header = REPLY.pack(OK, slot, size)
+                if operation == RESUME:
+                    if not await _bounded(source.prepare(stream, offset), source.deadline - loop.time()):
+                        outgoing.write(REPLY.pack(CLOSED, 0, 0))
+                        return
+                    header += source.digest
+                ready = True
+                outgoing.write(header)
                 # Avoid stalling active game traffic on disk I/O or a slow guest.
-                remaining = self.deadline - loop.time()
-                return await _bounded(self.download(stream, outgoing, size), min(DOWNLOAD_SECONDS, remaining))
+                return await _bounded(self.download(stream, outgoing, size - offset), source.deadline - loop.time())
             finally:
                 self.sending.discard(slot)
                 # The same client can retry a partial transfer; a crashed
                 # launcher cannot hold a slot for the rest of the lobby.
-                self.reserved[slot] = (owner, loop.time() + RESERVE_SECONDS)
+                if ready:
+                    self.reserved[slot] = (owner, loop.time() + RESERVE_SECONDS)
 
     @staticmethod
     async def download(stream, outgoing, remaining):

@@ -34,6 +34,7 @@ WITH_ENTRY = b'TABMP-EDGE-3\n'
 ENTRY = b'TABMP-ENTRY-1\n'
 ENTRY_LIMIT = 6
 ENTRY_WINDOW = 8  # At most 8 x MAX_RAW bytes in flight per download.
+ENTRY_DRAIN_LIMIT = 15  # Match the launcher's per-read download deadline.
 ENTRY_IDLE = 7 * 60 + 20  # No further client writes during an active seat download.
 ACCEPT = b'\xa5'
 HEADER = struct.Struct('!BIH')  # message, channel, payload bytes
@@ -274,13 +275,21 @@ class Channel:
             self.closed = True
 
     async def flush(self, writer, delivered=None):
+        timeout = DRAIN_LIMIT
+        if delivered is not None:
+            # Only the gateway's raw TCP writer for an invitation. TLS ends
+            # at the original host. The default high-water mark lets drain()
+            # leave a final partial ZIP in asyncio when the backhaul closes.
+            # Return credit only once this block is in the kernel's hands.
+            writer.transport.set_write_buffer_limits(high=0, low=0)
+            timeout = ENTRY_DRAIN_LIMIT
         while True:
             payload = await self.queue.get()
             if not payload:
                 return
             self.queued -= len(payload)
             writer.write(payload)
-            await _bounded(writer.drain(), DRAIN_LIMIT)
+            await _bounded(writer.drain(), timeout)
             if delivered is not None:
                 delivered()
 
@@ -363,7 +372,7 @@ class Link:
         allowance = 65536
         while True:
             if self.engine:
-                await _bounded(channel.credits.acquire(), 15)
+                await _bounded(channel.credits.acquire(), ENTRY_DRAIN_LIMIT)
             # A guest does not need to write anything during a large download.
             # Only the response direction expects regular progress.
             block = await _bounded(reader.read(MAX_RAW), 20 if self.engine else ENTRY_IDLE)

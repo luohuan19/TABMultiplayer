@@ -386,6 +386,50 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                 await link.accept_entry(None, player)
         self.assertEqual(link.highest, 11)
 
+    async def test_only_entry_downloads_drain_the_tail_before_returning_credit(self):
+        for download in (False, True):
+            with self.subTest(download=download):
+                channel = edge.Channel('127.0.0.1')
+                channel.offer(b'tail')
+                channel.offer(b'')  # Backhaul CLOSE in the same read.
+                writer = Writer()
+                writer.set_write_buffer_limits = Mock()
+                writer.writable.clear()
+                credit = Mock()
+                with patch.object(edge, '_bounded', wraps=edge._bounded) as wait:
+                    task = asyncio.create_task(channel.flush(writer, credit if download else None))
+                    try:
+                        await until(lambda: writer.writes)
+                        credit.assert_not_called()
+                        self.assertFalse(task.done())
+                        self.assertEqual(wait.await_args.args[1], 15 if download else 8)
+                        if download:
+                            writer.set_write_buffer_limits.assert_called_once_with(high=0, low=0)
+                        else:
+                            writer.set_write_buffer_limits.assert_not_called()
+                    finally:
+                        writer.writable.set()
+                        await asyncio.wait_for(task, 1)
+                self.assertEqual(credit.call_count, int(download))
+
+    async def test_cancel_stalled_entry_does_not_grant_credit(self):
+        for legacy in (False, True):
+            api = SimpleNamespace(**vars(asyncio))
+            if legacy and hasattr(api, 'timeout'):
+                del api.timeout
+            with self.subTest(legacy=legacy), patch.object(edge, 'asyncio', api):
+                channel = edge.Channel('127.0.0.1')
+                channel.offer(b'pending')
+                writer = Writer()
+                writer.set_write_buffer_limits = Mock()
+                writer.writable.clear()
+                credit = Mock()
+                task = asyncio.create_task(channel.flush(writer, credit))
+                await until(lambda: writer.writes)
+                task.cancel()
+                await self.assert_prompt_stop(task)
+                credit.assert_not_called()
+
     async def test_downlink_failure_aborts_before_another_reference(self):
         writer = Writer()
         engine = edge.Link(asyncio.StreamReader(), writer, target=TARGET)

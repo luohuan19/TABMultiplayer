@@ -23,6 +23,127 @@ from test_public_room import PUBLIC, packages
 PASSWORD = '房间 #7 🐻'.encode()
 
 
+class ResumeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        seats = Path(tmp.name)
+        packages(seats, 1234, count=3)
+        with zipfile.ZipFile(seats / 'seat-2.zip', 'a') as archive:
+            archive.writestr('data', bytes(range(251)) * 1200)
+        self.log = seats / 'room.log'
+        self.log.write_bytes(b'SEAT  1 x\n')
+        self.desk = room.Invitations(seats, 3, PASSWORD, asyncio.get_running_loop().time())
+        self.desk.publish()
+        self.addCleanup(self.desk.close)
+        self.path = self.desk.directory / 'seat-2.zip'
+        self.payload = self.path.read_bytes()
+        self.size = len(self.payload)
+        self.header = room.REPLY.pack(room.OK, 2, self.size)
+        self.digest = hashlib.sha256(self.payload).digest()
+
+    async def request(self, op=4, slot=2, size=None, offset=17, owner=1, password=PASSWORD, drain=None):
+        incoming = asyncio.StreamReader()
+        data = room.REQUEST.pack(op, self.desk.code, bytes([owner]) * 16, len(password)) + password
+        if op == 4:
+            data += struct.pack('<BII', slot, self.size if size is None else size, offset)
+        incoming.feed_data(data)
+        incoming.feed_eof()
+        output = bytearray()
+        writer = SimpleNamespace(write=output.extend, drain=AsyncMock(side_effect=drain))
+        complete = await self.desk.respond(incoming, writer, 'local')
+        self.assertEqual(bool(complete), len(output) > room.REPLY.size)
+        return bytes(output)
+
+    async def test_interrupted_claim_and_resumes_use_one_seat_and_one_deadline(self):
+        with self.assertRaises(BrokenPipeError):
+            await self.request(room.CLAIM, drain=BrokenPipeError)
+        original = self.desk.downloads[2]
+        deadline = original.deadline
+        self.assertIsNone(original.digest)  # No extra read for an uninterrupted claim.
+        with self.assertRaises(BrokenPipeError):
+            await self.request(offset=0, drain=BrokenPipeError)
+        for offset in (0, 71743, self.size - 1):
+            with self.subTest(offset=offset):
+                reply = await self.request(offset=offset)
+                self.assertEqual(reply, self.header + self.digest + self.payload[offset:])
+                self.assertEqual(self.desk.downloads[2].deadline, deadline)
+                self.assertEqual(set(self.desk.reserved), {2})
+                self.assertFalse(self.desk.sending)
+        self.assertEqual(await self.request(room.RELEASE), bytes(6))
+        self.assertFalse(self.desk.downloads)
+        self.assertEqual(await self.request(), bytes([room.CLOSED]) + bytes(5))
+
+    async def test_invalid_ranges_never_create_release_or_extend_a_claim(self):
+        closed = room.REPLY.pack(room.CLOSED, 0, 0)
+        self.assertEqual(await self.request(), closed)
+        self.assertFalse(self.desk.reserved)
+        self.assertEqual(await self.request(room.CLAIM), self.header + self.payload)
+        before = self.desk.reserved.copy()
+        self.assertEqual(await self.request(password=b'incorrect'), room.REPLY.pack(room.DENIED, 0, 0))
+        for args in (dict(slot=1), dict(slot=3), dict(owner=2), dict(size=0),
+                     dict(size=self.size - 1), dict(offset=self.size), dict(offset=2**32 - 1)):
+            with self.subTest(args=args):
+                self.assertEqual(await self.request(**args), closed)
+                self.assertEqual(self.desk.reserved, before)
+        self.desk.downloads[2].deadline = 0
+        self.assertEqual(await self.request(), closed)
+        self.assertEqual(self.desk.reserved, before)
+        self.desk.reserved[2] = before[2][0], 0
+        self.assertEqual(await self.request(), closed)
+        self.assertFalse(self.desk.reserved)
+        self.assertFalse(self.desk.downloads)
+
+    async def test_concurrent_resume_cannot_replace_or_release_the_sender(self):
+        await self.request(room.CLAIM)
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def pending():
+            entered.set()
+            await resume.wait()
+
+        sending = asyncio.create_task(self.request(drain=pending))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            for op in (room.RESUME, room.RELEASE, room.CLAIM):
+                self.assertEqual(await self.request(op), room.REPLY.pack(room.RETRY, 0, 0))
+            other = (self.desk.directory / 'seat-3.zip').read_bytes()
+            self.assertEqual(await self.request(room.CLAIM, owner=2),
+                             room.REPLY.pack(room.OK, 3, len(other)) + other)
+        finally:
+            resume.set()
+            self.assertEqual(await sending, self.header + self.digest + self.payload[17:])
+        self.log.write_bytes(b'TAKEN  2\n')
+        self.assertEqual(await self.request(), room.REPLY.pack(room.CLOSED, 0, 0))
+
+    async def test_missing_or_replaced_zip_does_not_get_spliced_into_partial_file(self):
+        await self.request(room.CLAIM)
+        await self.request()  # Even when the digest is already cached.
+        before = self.desk.reserved.copy()
+        self.path.rename(self.path.with_suffix('.old'))
+        self.assertEqual(await self.request(), room.REPLY.pack(room.CLOSED, 0, 0))
+        self.path.write_bytes(b'X' * self.size)
+        self.assertEqual(await self.request(), room.REPLY.pack(room.CLOSED, 0, 0))
+        self.assertEqual(self.desk.reserved, before)
+
+    async def test_zip_truncated_during_checksum_never_confirms_or_renews(self):
+        await self.request(room.CLAIM)
+        before = self.desk.reserved.copy()
+        original = asyncio.to_thread
+
+        async def truncate(read, size):
+            block = await original(read, size)
+            if block:
+                self.path.write_bytes(b'')
+            return block
+
+        with patch.object(room.asyncio, 'to_thread', truncate):
+            self.assertEqual(await self.request(), room.REPLY.pack(room.CLOSED, 0, 0))
+        self.assertFalse(self.desk.sending)
+        self.assertIsNone(self.desk.downloads[2].digest)
+        self.assertEqual(self.desk.reserved, before)
+
+
 class InvitationTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -241,18 +362,24 @@ class InvitationTests(unittest.TestCase):
                 return await asyncio.open_connection(
                     room.LOOPBACK, ready.result(), ssl=context, server_hostname='tabmp-room')
 
-            async def request(owner, op=2, number=code, password=PASSWORD):
+            async def request(owner, op=2, number=code, password=PASSWORD, resume=None):
                 reader, writer = await connect()
                 try:
                     writer.write(b'TABMP-INVITE-1'.ljust(32, b'\0'))
                     writer.write(struct.pack('<B8s16sH', op, number, bytes([owner]) * 16, len(password)) + password)
+                    if resume:
+                        writer.write(struct.pack('<BII', *resume))
                     status, slot, length = struct.unpack('<BBI', await reader.readexactly(6))
-                    if status or op != 2:
+                    if status or op not in (2, 4):
                         self.assertEqual((slot, length), (0, 0))
                     else:
                         self.assertIn(slot, range(2, 7))
-                        data = await reader.readexactly(length)
-                        self.assertEqual(data, (guests / f'seat-{slot}.zip').read_bytes())
+                        expected = (guests / f'seat-{slot}.zip').read_bytes()
+                        self.assertEqual(length, len(expected))
+                        if resume:
+                            self.assertEqual(await reader.readexactly(32), hashlib.sha256(expected).digest())
+                            expected = expected[resume[2]:]
+                        self.assertEqual(await reader.readexactly(len(expected)), expected)
                     self.assertEqual(await reader.read(1), b'')
                     return status, slot
                 finally:
@@ -265,6 +392,9 @@ class InvitationTests(unittest.TestCase):
             results = await asyncio.gather(*(request(i) for i in range(1, 7)))
             self.assertCountEqual(results, [(0, i) for i in range(2, 7)] + [(2, 0)])
             first, waiting = results.index((0, 2)) + 1, results.index((2, 0)) + 1
+            part = 2, (guests / 'seat-2.zip').stat().st_size, 80001
+            self.assertEqual(await request(first, 4, resume=part), (0, 2))
+            self.assertEqual(await request(waiting, 4, resume=part), (3, 0))
             self.assertEqual(await request(first), (0, 2))
             self.assertEqual(await request(first, 3), (0, 0))
             self.assertEqual(await request(waiting), (0, 2))

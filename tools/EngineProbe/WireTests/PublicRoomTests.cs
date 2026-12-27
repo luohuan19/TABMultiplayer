@@ -172,13 +172,14 @@ static partial class Program
             Require(via && address.Equals(entry) && port == endpoint.Port);
             return socket.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
         }
-        RoomInvite Invite() => via ? new RoomInvite(room, password, client, endpoint, Connect, entry, Dial) :
+        RoomInvite Invite() => via ? new RoomInvite(room, password, client, endpoint, Connect, entry, Dial, delay: _ => { }) :
                                      new RoomInvite(room, password, client, endpoint, Connect);
         byte[] content = new byte[65539];
+        new Random(917).NextBytes(content);
         content[65538] = 17;
         var server = Task.Run(() =>
         {
-            void Reply(byte op, byte status = 0, byte slot = 0, bool drop = false)
+            void Reply(byte op, byte status = 0, byte slot = 0, bool drop = false, int from = 0, int count = -1)
             {
                 using var socket = listener.AcceptTcpClient();
                 Configure(socket);
@@ -194,12 +195,15 @@ static partial class Program
                 Require(reader.ReadByte() == op && Encoding.ASCII.GetString(reader.ReadBytes(8)) == room);
                 Require(new Guid(reader.ReadBytes(16)) == client);
                 Require(Encoding.UTF8.GetString(reader.ReadBytes(reader.ReadUInt16())) == password);
+                if (op == 4)
+                    Require(reader.ReadByte() == slot && reader.ReadInt32() == content.Length && reader.ReadInt32() == from);
                 if (drop) return;
                 using var writer = new BinaryWriter(stream, Encoding.UTF8, true);
                 writer.Write(status);
                 writer.Write(slot);
                 writer.Write(slot == 0 ? 0 : content.Length);
-                if (slot > 1) writer.Write(content);
+                if (op == 4) writer.Write(SHA256.HashData(content));
+                if (slot > 1) writer.Write(content, from, count < 0 ? content.Length - from : count);
             }
             Reply(1);
             for (byte denied = 1; denied <= 5; denied++) Reply(2, denied);
@@ -207,7 +211,10 @@ static partial class Program
             Reply(3);
             Reply(2, 0, 2); // Failed local preflight must release this seat.
             Reply(3);
-            Reply(2, 0, 2);
+            // A new TLS connection to the same entry must resume exactly
+            // where this authenticated claim's body stopped.
+            Reply(2, 0, 2, count: via ? 65535 : content.Length);
+            if (via) Reply(4, 0, 2, from: 65535);
             if (via) Reply(1, drop: true);
         });
         using (var check = Invite())
@@ -233,8 +240,11 @@ static partial class Program
         }
         Require(!File.Exists(path));
         using (var success = Invite())
-        using (success.Claim(_ => { }))
+        using (var file = success.Claim(_ => { }))
         {
+            var received = new byte[content.Length];
+            file.ReadExactly(received);
+            Require(received.AsSpan().SequenceEqual(content) && file.ReadByte() == -1);
             success.Verify(2, gateway);
             Require(success.ViaEntry == via);
             success.Complete();
@@ -248,6 +258,187 @@ static partial class Program
             catch (IOException) { Require(lost.ViaEntry); }
         }
         Require(server.Wait(5000) && !listener.Pending());
+    }
+
+    // The TLS case above covers real disconnects. Script the remaining
+    // response boundaries without sleeping or opening a socket per retry.
+    sealed class InviteExchange : MemoryStream
+    {
+        readonly MemoryStream reply;
+        internal InviteExchange(byte[] data) => reply = new MemoryStream(data, false);
+        public override bool CanTimeout => true;
+        public override int ReadTimeout { get; set; }
+        public override int WriteTimeout { get; set; }
+        public override int Read(byte[] buffer, int offset, int count) => reply.Read(buffer, offset, count);
+        public override int Read(Span<byte> buffer) => reply.Read(buffer);
+        public override int ReadByte() => reply.ReadByte();
+    }
+
+    static void InviteResumeChecks(PublicRoom endpoint)
+    {
+        const string room = "81234567", password = " 原来的密码 ";
+        var client = Guid.NewGuid();
+        byte[] content = new byte[131075];
+        new Random(9123).NextBytes(content);
+        byte[] digest = SHA256.HashData(content);
+        var wrong = (byte[])digest.Clone();
+        wrong[^1] ^= 1;
+        byte[] Status(byte code) => new byte[] { code, 0, 0, 0, 0, 0 };
+        byte[] Data(int offset, int count, byte[] hash = null, byte slot = 3, int? length = null)
+        {
+            using var bytes = new MemoryStream();
+            using var writer = new BinaryWriter(bytes);
+            writer.Write((byte)0);
+            writer.Write(slot);
+            writer.Write(length ?? content.Length);
+            if (hash != null) writer.Write(hash);
+            writer.Write(content, offset, count);
+            return bytes.ToArray();
+        }
+
+        var plan = new List<(byte Op, int Offset, InviteExchange Stream)>();
+        var waits = new List<int>();
+        var progress = new List<string>();
+        int opened = 0;
+        bool rejectResumeTls = false;
+        void Expect(byte op, byte[] response, int offset = -1) =>
+            plan.Add((op, offset, new InviteExchange(response)));
+        Stream Connect(TcpClient socket, PublicRoom target, int timeout, Action<string> stage)
+        {
+            Require(target.SameEndpoint(endpoint) && timeout > 0 && opened < plan.Count);
+            if (opened > 0) Require(!plan[opened - 1].Stream.CanWrite);
+            if (rejectResumeTls && opened == 1)
+            {
+                rejectResumeTls = false;
+                throw new AuthenticationException("test certificate rejected");
+            }
+            return plan[opened++].Stream;
+        }
+        RoomInvite Invite() => new RoomInvite(room, password, client, endpoint, Connect, null, delay: waits.Add);
+        void Verify(int retries)
+        {
+            Require(opened == plan.Count && waits.Count == retries);
+            foreach (var (op, offset, stream) in plan)
+            {
+                Require(!stream.CanWrite);
+                using var reader = new BinaryReader(new MemoryStream(stream.ToArray()));
+                Require(reader.ReadByte() == op && Encoding.ASCII.GetString(reader.ReadBytes(8)) == room);
+                Require(new Guid(reader.ReadBytes(16)) == client);
+                Require(Encoding.UTF8.GetString(reader.ReadBytes(reader.ReadUInt16())) == password);
+                if (op == 4)
+                    Require(reader.ReadByte() == 3 && reader.ReadInt32() == content.Length && reader.ReadInt32() == offset);
+                Require(reader.BaseStream.Position == reader.BaseStream.Length);
+            }
+            plan.Clear();
+            waits.Clear();
+            progress.Clear();
+            opened = 0;
+        }
+        void Failed(int retries, bool transport = false)
+        {
+            Expect(3, Status(0)); // only the reserved seat should be released, once
+            using (var invite = Invite())
+            {
+                if (!transport) Reject(() => invite.Claim(progress.Add).Dispose());
+                else
+                {
+                    try { invite.Claim(progress.Add).Dispose(); throw new Exception("Missing transfer error"); }
+                    catch (IOException) { }
+                }
+            }
+            Verify(retries);
+        }
+
+        // Offset zero is valid after the complete claim header. A busy
+        // server must leave both the reservation and byte cursor intact.
+        Expect(2, Data(0, 0));
+        Expect(4, Status(5), 0);
+        Expect(4, Data(0, 1, digest), 0);
+        Expect(4, Data(1, 65535, digest), 1);
+        Expect(4, Data(65536, content.Length - 65537, digest), 65536);
+        Expect(4, Data(content.Length - 1, 1, digest), content.Length - 1);
+        using (var invite = Invite())
+        using (var file = invite.Claim(progress.Add))
+        {
+            Require(file.Position == 0 && file.Length == content.Length);
+            var got = new byte[content.Length];
+            file.ReadExactly(got);
+            Require(got.AsSpan().SequenceEqual(content));
+            invite.Verify(3, endpoint);
+            invite.Complete();
+        }
+        Require(progress.Exists(s => s.Contains("续传")) && progress.Exists(s => s.Contains("100%")) &&
+                !progress.Exists(s => s.Contains(password) || s.Contains(client.ToString())));
+        Require(waits.Count == 5 && waits[0] > 0 && waits[1] > waits[0] && waits[2] == waits[0]);
+        Verify(5); // Completed claims never release.
+
+        // Neither a partial resume header nor a partial digest is ZIP data.
+        // Keep the committed file offset and release if local preflight fails.
+        Expect(2, Data(0, 9));
+        Expect(4, Data(9, 0, digest)[..5], 9);
+        Expect(4, Data(9, 0, digest)[..37], 9);
+        const int maxResumes = 7;
+        for (int i = 2; i < maxResumes - 1; ++i) Expect(4, Status(5), 9);
+        Expect(4, Data(9, content.Length - 9, digest), 9);
+        Expect(3, Status(0));
+        using (var invite = Invite())
+        using (var file = invite.Claim(progress.Add))
+        {
+            Require(file.Length == content.Length && file.Position == 0);
+            invite.Verify(3, endpoint);
+        }
+        int waited = 0;
+        foreach (int ms in waits) waited += ms;
+        Require(waited >= 15000); // The previous sender can take 15 s to retire.
+        Verify(maxResumes);
+
+        Expect(2, Data(0, 0)[..5]); // partial header, no permission to resume
+        Failed(0, transport: true);
+        Expect(2, Data(0, 0, length: 0));
+        Failed(0);
+        Expect(2, Data(0, 9));
+        rejectResumeTls = true;
+        Failed(1, transport: true);
+        Require(!rejectResumeTls);
+        foreach (var reply in new[] {
+            Status(1), Status(2), Status(3), Status(4), Status(6),
+            Data(9, 0, digest, slot: 4), Data(9, 0, digest, length: content.Length - 1),
+            Data(9, content.Length - 9, wrong) })
+        {
+            Expect(2, Data(0, 9));
+            Expect(4, reply, 9);
+            Failed(1);
+        }
+        // A later correct hash cannot retroactively replace the first one.
+        Expect(2, Data(0, 9));
+        Expect(4, Data(9, 2, wrong), 9);
+        Expect(4, Data(11, content.Length - 11, digest), 11);
+        Failed(2);
+
+        // An IOException from local progress handling is not a broken link.
+        Expect(2, Data(0, 1));
+        Expect(3, Status(0));
+        using (var invite = Invite())
+        {
+            try
+            {
+                invite.Claim(text => {
+                    if (text.Contains('%') && !text.Contains("续传")) throw new IOException();
+                }).Dispose();
+                throw new Exception("Ignored local download failure");
+            }
+            catch (IOException) { }
+        }
+        Verify(0);
+
+        // Even forward progress must not reset the connection budget.
+        foreach (bool busy in new[] { true, false })
+        {
+            Expect(2, Data(0, 1));
+            for (int i = 1; i <= maxResumes; i++)
+                Expect(4, busy ? Status(5) : Data(i, 1, digest), busy ? 1 : i);
+            Failed(maxResumes, transport: !busy);
+        }
     }
 
     static void PublicRoomChecks()
@@ -270,6 +461,7 @@ static partial class Program
         var gateway = Parse(text);
         Require(gateway.Address.ToString() == host && gateway.Port == 8212);
         InviteChecks(certificate, pin, gateway);
+        InviteResumeChecks(PublicRoom.ParseServer(Encoding.ASCII.GetBytes($"TABMP-SERVER-1\n{host}\n8212\n{pin}\n")));
         var distributed = EdgeChecks(certificate, pin, text, pass);
         InviteChecks(certificate, pin, distributed);
         InviteChecks(certificate, pin, distributed, via: true);
