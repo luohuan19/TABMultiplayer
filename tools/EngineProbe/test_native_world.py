@@ -1321,6 +1321,62 @@ static class Program
         Mayors.Restored = previous;
     }
 
+    // Compare the exact same input with serial, background and batched
+    // decoding. Timings are diagnostic only, never a pass threshold.
+    static void IdenticalMotionStream()
+    {
+        const int n = 5058, ticks = 1200;
+        var source = new Scene(true, n);
+        var serial = new Scene(false, n);
+        var background = new Scene(false, n);
+        var catchup = new Scene(false, n);
+        var seats = new[] { serial, background, catchup };
+        var queue = background.World.StartPrefetch();
+        var burst = catchup.World.StartPrefetch();
+        try
+        {
+            var frames = new byte[ticks][];
+            for (int i = 0; i < ticks; i++)
+            {
+                for (int j = 1 + i % 8; j <= n; j += 8)
+                    source[(ulong)j * 10].Position = new PointF((j + i) % 320, (j * 3 + i) % 129);
+                if (i % 41 == 0) source[20].Skin++;
+                if (i % 17 == 0) source[30].Order++;
+                frames[i] = source.Write();
+                queue(i, frames[i], frames[i].Length, false);
+                burst(i, frames[i], frames[i].Length, false);
+            }
+            for (int i = 0; i < ticks; i++)
+            {
+                Check(background.World.DecodeReady(2000, false), "motion decode stalled");
+                if (i % 2 == 0) serial.Read(i, frames[i]);
+                background.Read(i, frames[i]);
+                if (i % 2 != 0) serial.Read(i, frames[i]);
+                Check(catchup.World.DecodeReady(i % 3 == 0 ? 2000 : 0, i % 3 != 0), "motion batch stalled");
+                catchup.Read(i, frames[i], more:i % 3 != 2 || i % 6 == 2);
+                if (i % 3 == 2) catchup.World.EndDecodeBatch();
+                foreach (var seat in seats)
+                {
+                    seat.Use();
+                    seat.World.CheckDisplayed();
+                    Check(seat[10].Position == serial[10].Position, "motion batch moved a tick early");
+                }
+            }
+            foreach (var seat in seats)
+            {
+                seat.Match(source);
+                Console.WriteLine(seat.World.Summary);
+            }
+            Check(background.World.Summary.Contains("prefetched=1200 inline=0 "), "missing prefetched motion");
+            Check(catchup.World.Summary.Contains("prefetched=400 inline=800 "), "incorrect motion batch count");
+        }
+        finally
+        {
+            background.World.StopPrefetch();
+            catchup.World.StopPrefetch();
+        }
+    }
+
     static void Main()
     {
         LifetimeAndReturn();
@@ -1338,6 +1394,7 @@ static class Program
         AllocationBudget();
         LargeFrames();
         PrefetchedFrames();
+        IdenticalMotionStream();
         Corruption();
         Console.WriteLine("NativeWorld publisher, mirror, checkpoint and rejection cases passed");
     }
