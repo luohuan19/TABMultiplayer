@@ -388,6 +388,47 @@ class Test
                 fps, gap, baseline.Peak, result.Peak, baseline.Delay, result.Delay, first);
     }
 
+    static void LongBursts(int fps, int gap, int cost, bool split)
+    {
+        (int first, int peak, double drain) Run(bool protect)
+        {
+            var d = new Desktop();
+            int through = 0, first = 0, peak = 0;
+            double released = -1, drain = -1;
+            for (int i = 0; i < fps * 6; i++)
+            {
+                double now = i * 1000.0 / fps;
+                if (now < 3000 || now >= 3000 + gap)
+                {
+                    bool head = released < 0 && now >= 3000;
+                    if (head) released = now;
+                    through = head && split ? through + 2 : i * 30 / fps;
+                }
+                int before = d.applied;
+                double work = d.Draw(now, through, cost, playing:protect);
+                if (released < 0) continue;
+                Check(work <= 4, "burst exceeded CPU slice");
+                if (now == released && !split) first = d.applied - before;
+                peak = Math.Max(peak, d.applied - before);
+                if (drain < 0 && now > released + 20 && through - d.applied <= 1)
+                    drain = now + work - released;
+                if (now >= released + 1300) Check(through - d.applied <= 2, "long recovery stuck");
+            }
+            Check(drain >= 0, "undrained long burst");
+            return (first, peak, drain);
+        }
+        var before = Run(false);
+        var after = Run(true);
+        if (!split) Check(after.first == 1, "large first step after network gap");
+        Check(after.drain <= before.drain + 210, "excess recovery delay");
+        if (cost == 0)
+        {
+            Check(after.peak <= 5 && after.peak < before.peak, "unbounded catch-up");
+            if (!split) Console.WriteLine("long burst fps={0} gap={1} peakTicks={2}->{3} drainMs={4:F1}->{5:F1}",
+                fps, gap, before.peak, after.peak, before.drain, after.drain);
+        }
+    }
+
     static void BurstBoundaries()
     {
         // Ten slots are queued only for the large-backlog test. Otherwise
@@ -613,6 +654,9 @@ class Test
                 foreach (bool smooth in new[]{true, false}) CatchUp(fps, cost, smooth);
         foreach (int fps in new[]{80, 120})
         {
+            foreach (int gap in new[]{400, 700, 1000})
+                foreach (int cost in new[]{0, 1, 2, 4})
+                    foreach (bool split in new[]{false, true}) LongBursts(fps, gap, cost, split);
             foreach (int gap in new[]{180, 200, 240})
                 foreach (int cost in new[]{2, 4})
                     foreach (bool vSync in new[]{false, true}) ShortBursts(fps, gap, cost, vSync);

@@ -78,10 +78,80 @@ class SenderTests(unittest.TestCase):
                 socket, 'TCP_INFO', 11, create=True), patch.object(edge, 'note') as report:
             for _ in range(7):
                 monitor.sample()
-            self.assertEqual(report.call_args_list, [
-                call('sender retrans=3 total=3 unsent=65536'),
-                call('sender retrans=0 total=3 unsent=1'),
-                call('sender retrans=1 total=4 unsent=0')])
+            self.assertEqual([c.args[0].split(' peakUnsent=')[0] for c in report.call_args_list], [
+                'sender retrans=3 total=3 unsent=65536',
+                'sender retrans=0 total=3 unsent=1',
+                'sender retrans=1 total=4 unsent=0'])
+            self.assertIn('sentBytes=-1 kbps=-1', report.call_args.args[0])
+
+    def test_short_spikes_are_aggregated_until_pulse_and_timer_is_cancelled(self):
+        writer = Mock()
+        info = bytearray(208)
+        sock = writer.get_extra_info.return_value
+        sock.getsockopt.return_value = info
+        tick = 0
+        clock = SimpleNamespace(monotonic_ns=lambda: tick * 1_000_000, time_ns=lambda: 999_000_000)
+        loop = Mock()
+        struct.pack_into('=Q', info, 200, 9000)
+        with patch.object(edge.sys, 'platform', 'linux'), patch.object(socket, 'TCP_INFO', 11, create=True), \
+                patch.object(edge, 'time', clock), patch.object(edge, 'note') as report, \
+                patch.object(asyncio, 'get_running_loop', return_value=loop):
+            monitor = edge.Downstream(writer, 'sender', False)
+            monitor.start()
+            for tick in range(200, 4000, 200):
+                struct.pack_into('=I', info, 100, 0 if tick < 600 else 2)
+                struct.pack_into('=I', info, 144, 23000 if tick == 600 else 0)
+                struct.pack_into('=I', info, 68, 187000 if tick == 1000 else 24000)
+                seconds, callback = loop.call_later.call_args.args
+                self.assertEqual(seconds, .2)
+                callback()
+            report.assert_not_called()
+            tick = 4000
+            struct.pack_into('=Q', info, 200, 509000)
+            monitor.sample()
+            report.assert_called_once_with('sender retrans=2 total=2 unsent=0 peakUnsent=23000 '
+                'peakSrttUs=187000 sentBytes=500000 kbps=1000 intervalMs=4000 maxSampleGapMs=200 utcMs=999')
+            tick = 4200
+            monitor.sample()
+            self.assertEqual(report.call_count, 2)
+            self.assertIn('retrans=0 total=2 unsent=0 peakUnsent=0 peakSrttUs=24000 sentBytes=0',
+                          report.call_args.args[0])
+            # Losing the socket at shutdown cannot erase the last peak.
+            tick = 4400
+            struct.pack_into('=I', info, 144, 16384)
+            callback()
+            sock.getsockopt.side_effect = OSError('socket gone')
+            monitor.close()
+            self.assertEqual(report.call_count, 3)
+            self.assertIn('peakUnsent=16384', report.call_args.args[0])
+            loop.call_later.return_value.cancel.assert_called_once_with()
+            self.assertIsNone(monitor.timer)
+
+    def test_baseline_and_event_loop_gaps(self):
+        tick = 0
+        clock = SimpleNamespace(monotonic_ns=lambda: tick * 1_000_000, time_ns=lambda: 0)
+        writer = Mock()
+        info = bytearray(208)
+        writer.get_extra_info.return_value.getsockopt.return_value = info
+        with patch.object(edge.sys, 'platform', 'linux'), patch.object(socket, 'TCP_INFO', 11, create=True), \
+                patch.object(edge, 'time', clock), patch.object(edge, 'note') as report:
+            monitor = edge.Downstream(writer, 'sender', False)
+            for tick in range(0, 120001, 200):
+                struct.pack_into('=Q', info, 200, min(tick, 60000) * 100)
+                if tick and tick % 4000 == 0:
+                    monitor.sample()
+                else:
+                    monitor._capture()
+            self.assertEqual(report.call_count, 1)
+            self.assertIn('sentBytes=400000 kbps=800 intervalMs=4000', report.call_args.args[0])
+            tick += 650
+            monitor.sample()
+            self.assertIn('maxSampleGapMs=650', report.call_args.args[0])
+            tick += 200
+            monitor.sample()
+            tick += 200
+            monitor.sample()
+            self.assertEqual(report.call_count, 3)
 
 
 def record(kind, key=0, payload=b''):

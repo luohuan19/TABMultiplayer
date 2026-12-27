@@ -22,6 +22,7 @@ import ssl
 import stat
 import struct
 import sys
+import time
 
 from edge_codec import Decoder, Encoder, MAX_ENCODED, MAX_RAW
 
@@ -174,11 +175,17 @@ def entry_enabled(directory):
 class Downstream:
     """Measure the two sending hops separately, without recording player details."""
 
+    SAMPLE_SECONDS = .2
+
     def __init__(self, writer, hop, bbr):
         self.sock = writer.get_extra_info('socket')
         self.hop = hop
         self.resent = 0
         self.congested = False
+        self.timer = None
+        self.start_at = self.last = self.reported = time.monotonic_ns()
+        self.first_sent = self.sent = None
+        self.samples = self.peak_queue = self.peak_srtt = self.max_gap = 0
         if bbr:
             try:
                 self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, b'bbr')
@@ -187,24 +194,71 @@ class Downstream:
             else:
                 note(f'{hop} BBR enabled')
 
-    def sample(self):
+    def start(self):
+        # Each live sender owns one timer. The link only walks all channels
+        # at its normal four-second pulse, never on the packet path.
+        self.start_at = self.last = self.reported = time.monotonic_ns()
+        if self._capture():
+            self.timer = asyncio.get_running_loop().call_later(self.SAMPLE_SECONDS, self._poll)
+
+    def _poll(self):
+        self._capture()
+        self.timer = asyncio.get_running_loop().call_later(self.SAMPLE_SECONDS, self._poll)
+
+    def close(self):
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        self.sample()
+
+    def _capture(self):
         if not sys.platform.startswith('linux') or not hasattr(socket, 'TCP_INFO'):
-            return
+            return False
         # Linux tcp_info. Older kernels may return only the initial fields.
         try:
-            info = self.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 148)
+            info = self.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 208)
         except (OSError, AttributeError):
-            return
+            return False
         if len(info) < 104:
+            return False
+        now = time.monotonic_ns()
+        self.max_gap = max(self.max_gap, now - self.last)
+        self.last = now
+        self.samples += 1
+        self.total, = struct.unpack_from('=I', info, 100)  # tcpi_total_retrans
+        self.queued = struct.unpack_from('=I', info, 144)[0] if len(info) >= 148 else 0
+        self.peak_queue = max(self.peak_queue, self.queued)
+        self.peak_srtt = max(self.peak_srtt, struct.unpack_from('=I', info, 68)[0])
+        # TCP payload sent, including TLS overhead and retransmissions.
+        # Do not include the TLS handshake in the first transfer rate.
+        self.sent = struct.unpack_from('=Q', info, 200)[0] if len(info) >= 208 else None
+        if self.samples == 1 and self.first_sent is None:
+            self.first_sent = self.sent
+        return True
+
+    def sample(self):
+        # A closed socket can still have a partial window worth reporting.
+        self._capture()
+        if not self.samples:
             return
-        total, = struct.unpack_from('=I', info, 100)  # tcpi_total_retrans
-        queued = struct.unpack_from('=I', info, 144)[0] if len(info) >= 148 else 0
-        delta = (total - self.resent) & 0xffffffff
-        self.resent = total
-        stalled = queued >= 65536
-        if delta or stalled or self.congested:
-            note(f'{self.hop} retrans={delta} total={total} unsent={queued}')
+        delta = (self.total - self.resent) & 0xffffffff
+        elapsed = self.last - self.start_at
+        sent = -1 if self.sent is None or self.first_sent is None else self.sent - self.first_sent
+        rate = sent * 8_000_000 // elapsed if elapsed > 0 and sent >= 0 else -1
+        stalled = self.peak_queue >= 16384 or self.peak_srtt >= 150000 or self.max_gap >= 500_000_000
+        # A pulse alone should not fill the log during a long empty lobby.
+        baseline = sent >= 1024 and self.last - self.reported >= 60_000_000_000
+        if delta or stalled or self.congested or baseline:
+            note(f'{self.hop} retrans={delta} total={self.total} unsent={self.queued} '
+                 f'peakUnsent={self.peak_queue} peakSrttUs={self.peak_srtt} '
+                 f'sentBytes={sent} kbps={rate} intervalMs={elapsed // 1_000_000} '
+                 f'maxSampleGapMs={self.max_gap // 1_000_000} utcMs={time.time_ns() // 1_000_000}')
+            self.reported = self.last
+        self.resent = self.total
         self.congested = stalled
+        self.start_at = self.last
+        self.first_sent = self.sent
+        self.samples = self.peak_queue = self.peak_srtt = self.max_gap = 0
 
 
 async def _bounded(operation, seconds, *, opening=False):
@@ -426,6 +480,8 @@ class Link:
         local = remote = None
         entry = channel.origin is not None
         try:
+            if channel.downstream:
+                channel.downstream.start()
             if self.engine:
                 if entry:
                     # Only an in-process invitation handler. No routable
@@ -466,7 +522,7 @@ class Link:
         finally:
             self.channels.pop(key, None)
             if channel.downstream:
-                channel.downstream.sample()
+                channel.downstream.close()
             if not self.stopping:
                 with suppress(OSError):
                     self.send(CLOSE, key)
@@ -576,11 +632,15 @@ class Link:
     async def run(self, *, listeners_own_clients=False):
         jobs = [asyncio.create_task(self.receive()), asyncio.create_task(self.pulse())]
         try:
+            if self.downstream:
+                self.downstream.start()
             done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
         finally:
             self.stopping = True
+            if self.downstream:
+                self.downstream.close()
             await _cancel(jobs)
             # The gateway must retire both listeners before waiting for any
             # player's TLS shutdown. Their accept tasks own every client,
@@ -589,7 +649,6 @@ class Link:
                 await _cancel(ch.task for ch in self.channels.values())
                 self.channels.clear()
             if self.engine:
-                self.downstream.sample()
                 note(f'sessions={self.connections} raw={self.raw} encoded={self.encoded}')
 
 

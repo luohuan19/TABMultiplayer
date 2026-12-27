@@ -60,6 +60,23 @@ using ZX.Commands;
 using ZX.Components;
 using ZX.Entities;
 
+namespace TABMP.MP
+{
+    class NativeInfection
+    {
+        internal static DXEntity Owner;
+        internal static bool Active, Seeded;
+        internal static void Update(ref NativeInfection view, DXEntity entity, bool infected, bool seeded)
+        {
+            view ??= new();
+            Owner = entity;
+            Active = infected;
+            Seeded = seeded;
+        }
+        internal void Retire() => Owner = null;
+    }
+}
+
 namespace DXVision
 {
     class DXEntityTemplate { public ulong ID; }
@@ -1064,6 +1081,8 @@ class Tests
         Apply(target, Send(source));
         Check(copy.bool_0 && copy.bool_2 && copy.bool_3 && copy.bool_4 &&
               copy.bool_6 && copy.bool_7 && copy.bool_8 && copy.bool_9, "structure flags");
+        Check(NativeInfection.Owner == copy && NativeInfection.Active && !NativeInfection.Seeded,
+              "checkpoint did not display infection");
         var progress = (CBuildable)copy.Components.Single();
         Check(progress.bool_0 && progress.float_0 == .5f && progress.zxbuildMode_0 == ZXBuildMode.Upgrading, "build mode");
         foreach (float factor in new[] { 0f, -0f, .5f })
@@ -1092,6 +1111,20 @@ class Tests
         Check(!copy.bool_2 && copy.Components.Count == 0, "removed construction");
         Check(copy.SceneObject.Opacity == 1 && copy.SceneObject.Contrast == .75f &&
             copy.SceneObject.ColorHue == Color.Coral, "construction tint remained");
+        target.Retire();
+        Check(NativeInfection.Owner == null, "infection retained after retirement");
+        copy = new Building { bool_7 = true };
+        target = new NativeVisual(copy);
+        house.bool_7 = false;
+        Apply(target, Send(source, true));
+        Check(NativeInfection.Owner == copy && !NativeInfection.Active && NativeInfection.Seeded && !copy.bool_7,
+              "old seed infection not removed on rejoin");
+        house.bool_7 = true;
+        Apply(target, Send(source));
+        Check(NativeInfection.Active && !NativeInfection.Seeded, "infection delta");
+        house.bool_7 = false;
+        Apply(target, Send(source));
+        Check(!NativeInfection.Active && !NativeInfection.Seeded, "cure delta");
         house.Components.Add(new CBuildable());
         Apply(target, Send(source));
         Check(copy.Components.Count == 1, "new construction with zero progress");

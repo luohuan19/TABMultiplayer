@@ -527,6 +527,9 @@ internal static class ViewDelta
         readonly MotionHistory history = new MotionHistory();
         internal long Tick { get; private set; } = -1;
         internal bool IsKeyframe { get; private set; }
+        // Only copy and move opcodes preserve the previous ID and type at
+        // every index. Equal row counts alone cannot prove that property.
+        internal bool SameRoster { get; private set; }
         internal ulong EntityHash { get; private set; }
         internal int Count { get; private set; }
         // Apply reads the old Rows and writes exclusively to scratch.
@@ -573,12 +576,13 @@ internal static class ViewDelta
                         Check(magic == Magic && count <= Count + (length - Header) / 21);
                 }
 
+                bool sameRoster = false;
                 if (scratch.Length < count)
                     scratch = new Row[Math.Min(MaxRows, Math.Max(count, scratch.Length * 2))];
                 if (key)
                     for (int i = 0; i < count; i++) scratch[i] = ReadRow(r);
                 else if (motion)
-                    ReadMotion(r, count, magic, tick);
+                    sameRoster = ReadMotion(r, count, magic, tick);
                 else
                     ReadChanges(r, count);
                 Check(r.BaseStream.Position == length && Hash(scratch, count) == expected);
@@ -592,6 +596,7 @@ internal static class ViewDelta
                 scratch = old;
                 Tick = tick;
                 IsKeyframe = key;
+                SameRoster = sameRoster;
                 EntityHash = expected;
                 Count = count;
             }
@@ -601,8 +606,9 @@ internal static class ViewDelta
             }
         }
 
-        void ReadMotion(BinaryReader r, int count, uint format, long tick)
+        bool ReadMotion(BinaryReader r, int count, uint format, long tick)
         {
+            bool sameRoster = true;
             int phase = format == PhaseMagic ? (int)(tick % Period) : -1;
             bool compact = ShortCodes(phase), predicted = format != MotionMagic;
             Row Basis(int i) => predicted ? history.Predict(Rows[i], i, phase) : Rows[i];
@@ -667,10 +673,12 @@ internal static class ViewDelta
                         break;
                     case 1:
                         Check(source < Count);
+                        sameRoster = false;
                         source++;
                         break;
                     case 2:
                         Check(target < count);
+                        sameRoster = false;
                         scratch[target++] = new Row
                         {
                             Id = bits.Get(r, 32) | ((ulong)bits.Get(r, 32) << 32),
@@ -682,6 +690,7 @@ internal static class ViewDelta
                 }
             }
             Check(bits.ZeroPadding);
+            return sameRoster;
         }
 
         void ReadChanges(BinaryReader r, int count)

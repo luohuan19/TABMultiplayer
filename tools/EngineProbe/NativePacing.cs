@@ -78,6 +78,10 @@ internal sealed class NativePacing
     float shown;
     bool running, planned, smoothingBurst, previousGap;
     double burstStart = double.NegativeInfinity;
+    double desktopAt = double.NegativeInfinity, quietSince = double.NegativeInfinity;
+    double splitUntil = double.NegativeInfinity, spreadAt = double.NegativeInfinity;
+    int spreadDepth;
+    internal bool Spreading { get; private set; }
     internal double PeriodMs { get; private set; } = Fast;
 
     void Reset()
@@ -121,6 +125,50 @@ internal sealed class NativePacing
         speed += (target - speed) * 0.5;
     }
 
+    // A long network gap resets the interpolation clock after 350 ms. Keep
+    // only evidence of an empty queue on a warm, continuously drawn scene.
+    // When packets finally arrive, spend up to 200 ms draining the burst in
+    // smaller batches. Never wait for data or bypass the normal CPU budget.
+    int BurstLimit(long applied, int buffered, double now, bool enabled)
+    {
+        double elapsed = now - desktopAt;
+        desktopAt = now;
+        if (!enabled || elapsed < 0 || elapsed > 20 || buffered > 36)
+        {
+            quietSince = splitUntil = double.NegativeInfinity;
+            Spreading = false;
+        }
+        else if (buffered == 0)
+        {
+            Spreading = false;
+            if (running && samples == Window && applied == newest && shown == 1)
+                quietSince = receivedAt;
+        }
+        else
+        {
+            double delay = now - quietSince;
+            quietSince = double.NegativeInfinity;
+            if (delay > 300 && delay <= 1200) splitUntil = now + 40;
+            if (Spreading)
+                Spreading = buffered > 1 && now - spreadAt <= 200;
+            else if (now <= splitUntil && buffered >= Recovery && now - spreadAt >= 1000)
+            {
+                spreadAt = now;
+                spreadDepth = buffered;
+                Spreading = true;
+                return 1;
+            }
+            if (Spreading)
+            {
+                // Allow for ticks still arriving at normal speed. If a TCP
+                // burst was split over two paints, use the larger depth.
+                spreadDepth = Math.Max(spreadDepth, buffered);
+                return Math.Max(1, (int)Math.Ceiling(elapsed * (1 / Fast + spreadDepth / 180.0)));
+            }
+        }
+        return int.MaxValue;
+    }
+
     // A fast desktop can absorb one short delivery gap without snapping
     // forward several ticks in one paint. Require a full observation window,
     // an empty queue before the burst and uninterrupted foreground draws.
@@ -128,6 +176,7 @@ internal sealed class NativePacing
     internal int DesktopBudget(long applied, int buffered, double now, bool smooth,
                                NativeCatchUp service, bool playing, out bool paced, bool draining = false)
     {
+        int limit = BurstLimit(applied, buffered, now, playing && smooth && !draining);
         bool ready = playing && smooth && running && samples == Window && buffered <= 9 &&
                      now >= frameAt && now - frameAt <= 20;
         bool gap = ready && buffered > 0 && applied == newest && shown == 1 &&
@@ -147,7 +196,7 @@ internal sealed class NativePacing
         if (service.Begin(buffered, now, smoothingBurst, draining))
         {
             paced = false;
-            return Math.Min(buffered, service.BatchLimit);
+            return Math.Min(buffered, Math.Min(limit, service.BatchLimit));
         }
         paced = smooth;
         return Budget(applied, buffered, now, smooth);

@@ -20,7 +20,7 @@ internal sealed class NativeSupply
     static readonly FieldInfo Cost = G.F("ZX.Entities.Building::zxresourcesCost_0"),
         List = G.F("ZX.ZXLevelState::list_7");
     static readonly Func<DXEntity, Values> Sample;
-    static readonly Action<DXEntity, Values> Display;
+    static readonly Func<Slot, bool> Correct;
 
     static void Check(bool ok)
     {
@@ -28,8 +28,9 @@ internal sealed class NativeSupply
     }
 
     // The two game builds store only eight instance integers in this value
-    // type. Compile one unboxed read and one exact struct replacement. Avoid
-    // both the simulation's recomputation and the HUD's preview callbacks.
+    // type. On a mirror compare those fields in place instead of copying a
+    // temporary Values struct for every building on every tick. Still check
+    // the live cache and replace the entire struct on any discrepancy.
     static NativeSupply()
     {
         var type = G.T("ZX.ZXResourcesCost");
@@ -39,7 +40,12 @@ internal sealed class NativeSupply
             List.FieldType == typeof(List<>).MakeGenericType(Building));
         var entity = Expression.Parameter(typeof(DXEntity));
         var cache = Expression.Field(Expression.Convert(entity, Building), Cost);
-        var arg = Expression.Parameter(typeof(Values));
+        var slot = Expression.Parameter(typeof(Slot));
+        var published = Expression.Field(slot, nameof(Slot.Value));
+        var building = Expression.Variable(Building);
+        var load = Expression.Assign(building, Expression.Convert(Expression.Field(slot, nameof(Slot.Entity)), Building));
+        var live = Expression.Field(building, Cost);
+        Expression differs = null;
         var read = new MemberBinding[8];
         var write = new MemberBinding[8];
         for (int i = 0; i < 8; i++)
@@ -48,12 +54,16 @@ internal sealed class NativeSupply
             var value = typeof(Values).GetField("V" + i);
             Check(game.DeclaringType == type && !game.IsStatic && !game.IsInitOnly && game.FieldType == typeof(int));
             read[i] = Expression.Bind(value, Expression.Field(cache, game));
-            write[i] = Expression.Bind(game, Expression.Field(arg, value));
+            var expected = Expression.Field(published, value);
+            var difference = Expression.NotEqual(Expression.Field(live, game), expected);
+            differs = differs == null ? difference : Expression.OrElse(differs, difference);
+            write[i] = Expression.Bind(game, expected);
         }
         Sample = Expression.Lambda<Func<DXEntity, Values>>(
             Expression.MemberInit(Expression.New(typeof(Values)), read), entity).Compile();
-        Display = Expression.Lambda<Action<DXEntity, Values>>(
-            Expression.Assign(cache, Expression.MemberInit(Expression.New(type), write)), entity, arg).Compile();
+        var update = Expression.Assign(live, Expression.MemberInit(Expression.New(type), write));
+        var repair = Expression.AndAlso(differs, Expression.Block(update, Expression.Constant(true)));
+        Correct = Expression.Lambda<Func<Slot, bool>>(Expression.Block(new[] { building }, load, repair), slot).Compile();
     }
 
     internal struct Values
@@ -92,6 +102,7 @@ internal sealed class NativeSupply
         internal readonly ulong Id;
         internal Values Value;
         internal bool Ready;
+        internal int Position;
 
         internal Slot(DXEntity entity) { Entity = entity; Id = entity.ID; }
     }
@@ -110,6 +121,9 @@ internal sealed class NativeSupply
     {
         Check(slot.Id != 0 && slot.Id == slot.Entity.ID && !slot.Entity.Disposed &&
             (current.Count == 0 || current[current.Count - 1].Id < slot.Id));
+        // A first packet must supply full coverage. Only a subsequent
+        // mirror frame can reuse it and needs these positions.
+        if (reading) slot.Position = current.Count;
         current.Add(slot);
     }
 
@@ -237,7 +251,14 @@ internal sealed class NativeSupply
                 pending.Add(slot);
             }
         }
-        else foreach (var slot in coverage) Check(Find(slot.Id) == slot);
+        else
+        {
+            // Observe refreshed the position of every surviving lifetime.
+            // A removed slot can retain an old index, so always check the
+            // reference as well, including reuse of the very same ID.
+            foreach (var slot in coverage)
+                Check(slot.Position < current.Count && ReferenceEquals(current[slot.Position], slot));
+        }
         foreach (var slot in current) Check(slot.Ready);
 
         // Validate both sections before touching the private HUD. A preview
@@ -254,11 +275,7 @@ internal sealed class NativeSupply
             List.SetValue(level, fresh);
         }
         foreach (var slot in current)
-        {
-            if (Sample(slot.Entity).Same(slot.Value)) continue;
-            Display(slot.Entity, slot.Value);
-            corrections++;
-        }
+            if (Correct(slot)) corrections++;
         Finish(tick, true, changed);
     }
 }

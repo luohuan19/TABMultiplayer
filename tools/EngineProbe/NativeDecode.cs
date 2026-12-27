@@ -48,23 +48,26 @@ internal sealed partial class NativeWorld
         long tick = input.Tick;
         int length = input.Length;
         byte[] plain = Unpack(input.Payload, ref length);
-        using var stream = new MemoryStream(plain, 0, length, false);
-        using var r = new BinaryReader(stream);
-        if (r.ReadInt32() != Version) throw new InvalidDataException("Unknown native packet version");
-        double time = r.ReadDouble();
-        long ia = r.ReadInt64(), nextId = r.ReadInt64();
+        // The same little-endian prefix as Unpack. Only the declared
+        // segment is readable, even for a larger recycled expansion buffer.
+        // Avoid allocating a stream and a second reader for the fixed header.
+        int offset = input.Returning ? 36 : 32;
+        if (length < offset || BitConverter.ToInt32(plain, 0) != Version)
+            throw new InvalidDataException("Invalid native packet header");
+        double time = BitConverter.ToDouble(plain, 4);
+        long ia = BitConverter.ToInt64(plain, 12), nextId = BitConverter.ToInt64(plain, 20);
         if (!(time >= 0 && time <= int.MaxValue) || ia != tick + 1 || nextId < 0)
             throw new InvalidDataException($"Invalid remote clock at {tick} time={time} ia={ia} id={nextId}");
-        int rounds = input.Returning ? r.ReadInt32() : 0;
+        int rounds = input.Returning ? BitConverter.ToInt32(plain, 28) : 0;
         if (rounds < 0 || rounds > 100000) throw new InvalidDataException("Invalid mayor history");
-        int bytes = r.ReadInt32();
-        if (bytes < 40 || bytes > ViewDelta.MaxBytes || bytes > stream.Length - stream.Position)
+        int bytes = BitConverter.ToInt32(plain, offset - 4);
+        if (bytes < 40 || bytes > ViewDelta.MaxBytes || bytes > length - offset)
             throw new InvalidDataException("Invalid native row length");
-        reader.ApplyMotion(plain, checked((int)stream.Position), bytes);
+        reader.ApplyMotion(plain, offset, bytes);
         if (reader.Tick != tick || reader.IsKeyframe != (tick == 0 || input.Returning))
             throw new InvalidDataException("Invalid native baseline");
         return new Decoded { Input = input, Plain = plain, Length = length,
-            Offset = checked((int)stream.Position + bytes), Rounds = rounds,
+            Offset = offset + bytes, Rounds = rounds,
             IA = ia, NextId = nextId, Time = time };
     }
 

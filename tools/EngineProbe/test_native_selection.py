@@ -266,6 +266,37 @@ class Tests {
             Check(next.Selector.Writes == 0);
         }
     }
+    static void RepeatedGroups() {
+        const int count = 256;
+        var wire = Batch(count);
+        var small = Batch(1);
+        using var ms = new MemoryStream(wire);
+        using var reader = new BinaryReader(ms);
+        DXGame.Current = new(); seat = new();
+        var old = Enumerable.Range(1,count).Select(i => Add((ulong)i*100,true,false)).ToArray();
+        var next = old.Select(e => Add(e.ID+10)).ToArray();
+        long before = 0;
+        for (int tick=0; tick<64; ++tick) {
+            if (tick==32) before = GC.GetAllocatedBytesForCurrentThread();
+            foreach (var e in next) { Game.Entities.Remove(e.ID); e.Selector.selected = false; }
+            foreach (var e in old) Game.Entities[e.ID] = e;
+            ms.Position = 0;
+            seat.Read(reader,tick);
+            foreach (var e in old) { seat.Retire(e); Game.Entities.Remove(e.ID); }
+            foreach (var e in next) Game.Entities.Add(e.ID,e);
+            seat.Apply(Game,tick);
+            foreach (var e in next) Check(e.Selector.Selected && e.Selector.Writes == tick+1);
+        }
+        Check(GC.GetAllocatedBytesForCurrentThread() - before < 32L*count*128);
+        // Reusing a larger scratch buffer must never apply a stale tail.
+        foreach (var e in next) { Game.Entities.Remove(e.ID); e.Selector.selected = false; }
+        foreach (var e in old) Game.Entities[e.ID] = e;
+        Read(small,64);
+        foreach (var e in old) { seat.Retire(e); Game.Entities.Remove(e.ID); }
+        foreach (var e in next) Game.Entities.Add(e.ID,e);
+        seat.Apply(Game,64);
+        Check(next[0].Selector.Selected && !next.Skip(1).Any(e => e.Selector.Selected));
+    }
     static void Main() {
         NativeSelection.Install(hook);
         Authority(4,false);
@@ -319,6 +350,7 @@ class Tests {
         try { Start(wire[..^1]); throw new Exception("truncation accepted"); }
         catch (EndOfStreamException) {}
         LargeFrames();
+        RepeatedGroups();
         Check(TABMP.Game.Log.Warnings == 0);
     }
 }

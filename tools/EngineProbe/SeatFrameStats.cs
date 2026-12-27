@@ -212,6 +212,8 @@ internal sealed class SeatFrameStats
     bool previousPlaying;
     double lowestFps = double.PositiveInfinity;
     string slowWindow;
+    double highestRtt = -1;
+    string peakNetworkWindow;
     double start = -1;
     internal Interval Peak { get; private set; }
     internal Interval Worst { get; private set; }
@@ -356,6 +358,18 @@ internal sealed class SeatFrameStats
             $"preDrawAvgMs={totals.View.BeforeDraw / n:F2} finishAvgMs={totals.View.Finish / n:F2} betweenAvgMs={totals.View.Between / n:F2} startAvgMs={totals.View.Start / n:F2} cameraAvgMs={totals.View.Camera / n:F2} setupAvgMs={totals.View.Setup / n:F2} inputAvgMs={totals.View.Input / n:F2} ") +
             windowLoops.Text(Peak.View.Windows) +
             FormattableString.Invariant($" p95FrameMs={p95:F1} p99FrameMs={p99:F1}");
+    }
+
+    // Keep the complete window containing the highest echo, even after its
+    // original log line rotates out of the launcher's bounded tail.
+    internal string NetworkWindow(double peak, double receiveGap, int buffered)
+    {
+        if (peak > highestRtt)
+        {
+            highestRtt = peak;
+            peakNetworkWindow = FormattableString.Invariant($" sessionRttPeak={peak:F1}/{receiveGap:F1}/{buffered}");
+        }
+        return FormattableString.Invariant($" rttPeakMs={peak:F1}") + peakNetworkWindow;
     }
 
     // The two-second threshold is checked on the next render. A stall can

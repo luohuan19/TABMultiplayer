@@ -298,46 +298,53 @@ namespace TABMP.MP
         // must never be retried as a transport failure on a different route.
         internal static Stream ConnectSeat(ref TcpClient socket, IPAddress address, int port, int timeoutMs,
             PublicRoom gateway, out string route, Action<string> stage = null,
-            Func<TcpClient, IPAddress, int, Task> connect = null) =>
-            ConnectSeat(ref socket, address, port, timeoutMs, gateway, out route, out _, null, stage, connect);
+            Func<TcpClient, IPAddress, int, Task> connect = null, bool originFirst = false) =>
+            ConnectSeat(ref socket, address, port, timeoutMs, gateway, out route, out _, null, stage, connect, originFirst);
 
         // Only an automatic reconnect in a live native process passes its
         // previously working edge. Always dial addresses from this ticket.
         internal static Stream ConnectSeat(ref TcpClient socket, IPAddress address, int port, int timeoutMs,
             PublicRoom gateway, out string route, out IPAddress selectedEdge, IPAddress previousEdge = null,
-            Action<string> stage = null, Func<TcpClient, IPAddress, int, Task> connect = null)
+            Action<string> stage = null, Func<TcpClient, IPAddress, int, Task> connect = null, bool originFirst = false)
         {
             Validate(address, port, timeoutMs, gateway);
             selectedEdge = null;
             route = gateway != null ? "公网直连" : IPAddress.Loopback.Equals(address) ? "本机隧道" : "NetBird";
             var edge = gateway?.Edge;
-            if (edge == null) return Dial(socket, address, port, timeoutMs, gateway, stage, connect);
+            if (edge == null || (originFirst && timeoutMs < 600))
+                return Dial(socket, address, port, timeoutMs, gateway, stage, connect);
 
             var watch = Stopwatch.StartNew();
-            int edgeMs = Math.Min(timeoutMs, 7500) * 3 / 5;
+            // The opt-in direct attempt receives at most a third of the
+            // deadline. Both distribution paths retain their normal budget,
+            // even during a three-second automatic reconnect.
+            int originMs = originFirst ? Math.Min(timeoutMs, 6000) / 3 : 0;
+            int edgeMs = Math.Min(timeoutMs, 7500) * 3 / 5 + originMs;
             var first = edge.Overlay.Equals(previousEdge) ? edge.Overlay : edge.Address;
             var second = first.Equals(edge.Address) ? edge.Overlay : edge.Address;
             const int retryAtMs = 550;
             bool canRetry = first.Equals(previousEdge) && edgeMs >= retryAtMs + 400;
-            int index = 0;
+            int index = originFirst ? -1 : 0;
             while (index < 2)
             {
-                // Reserve at least 40% of the caller's original deadline for
-                // direct access. In particular, ResumeStream dials for 3 s.
                 int left = edgeMs - (int)watch.ElapsedMilliseconds;
                 if (left < 200) break;
                 var target = index == 0 ? first : second;
                 var attempt = Volatile.Read(ref socket);
                 try
                 {
+                    if (index < 0)
+                        return Dial(attempt, address, port, originMs, gateway, stage, connect);
                     var stream = Dial(attempt, target, edge.Port, index == 0 ? left / 2 : left, edge, stage, connect);
                     selectedEdge = target;
                     route = target.Equals(edge.Overlay) ? "NetBird 分发" : "公网分发";
+                    if (originFirst) route += "（已回退）";
                     return stream;
                 }
                 catch (Exception ex) when (ex is AuthenticationException || ex is SocketException ||
                                            ex is IOException || ex is TimeoutException)
                 {
+                    if (originFirst && index == 1) throw;
                     // The owner may cancel a pending dial by clearing this
                     // field. Never reopen it after cancellation.
                     var next = new TcpClient(AddressFamily.InterNetwork);
@@ -368,6 +375,7 @@ namespace TABMP.MP
                     else index++;
                 }
             }
+            if (originFirst) throw new TimeoutException("直连及分发入口连接超时。");
             route = "公网直连（已回退）";
             return Dial(socket, address, port, Remaining(watch, timeoutMs), gateway, stage, connect);
         }
@@ -397,7 +405,7 @@ namespace TABMP.MP
 
         internal static string Check(IPAddress address, int port, Guid token, int slot, int players,
                                      int ticks, Guid module, int timeoutMs, PublicRoom gateway = null,
-                                     bool returning = false, Action onReleasing = null)
+                                     bool returning = false, Action onReleasing = null, bool originFirst = false)
         {
             // A process can restart faster than the previous transport's recovery window.
             // Only a signed response for this exact return check can trigger another try.
@@ -410,7 +418,7 @@ namespace TABMP.MP
                 {
                     int budget = waiting == null ? timeoutMs :
                         Math.Min(timeoutMs, Remaining(waiting, RecoveryGraceMs + retryMs + timeoutMs));
-                    return CheckOnce(address, port, token, slot, players, ticks, module, budget, gateway, returning);
+                    return CheckOnce(address, port, token, slot, players, ticks, module, budget, gateway, returning, originFirst);
                 }
                 catch (SeatReleasing)
                 {
@@ -427,7 +435,7 @@ namespace TABMP.MP
         }
 
         static string CheckOnce(IPAddress address, int port, Guid token, int slot, int players,
-                                int ticks, Guid module, int timeoutMs, PublicRoom gateway, bool returning)
+                                int ticks, Guid module, int timeoutMs, PublicRoom gateway, bool returning, bool originFirst)
         {
             var watch = Stopwatch.StartNew();
             string route = gateway != null ? "公网直连" : IPAddress.Loopback.Equals(address) ? "本机隧道" : "NetBird";
@@ -436,7 +444,8 @@ namespace TABMP.MP
             var socket = new TcpClient(AddressFamily.InterNetwork);
             try
             {
-                using (var stream = ConnectSeat(ref socket, address, port, timeoutMs, gateway, out route, at))
+                using (var stream = ConnectSeat(ref socket, address, port, timeoutMs, gateway, out route, at,
+                                               originFirst: originFirst))
                 {
                     Authenticate(stream, token, slot, players, ticks, module, 0, null, Remaining(watch, timeoutMs), at,
                         returning: returning);

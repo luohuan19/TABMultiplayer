@@ -59,6 +59,7 @@ internal sealed partial class NativeWorld
     int count, changed, created, removed, maxSize;
     long last = -1, totalBytes, work, interpolations;
     long poseWork, modelWork, mapWork, packWork, mergeWork, captureWork, emitWork;
+    long stableFrames, reusedPoses;
     SpawnTimings spawnTimings;
     long rowBytes, colonyBytes, modelBytes, gridBytes;
     static readonly bool serialCapture = Environment.GetEnvironmentVariable("TABMP_PROBE_MODEL_SERIAL") == "1";
@@ -317,7 +318,8 @@ internal sealed partial class NativeWorld
         $"maxBytes={maxSize} workMs={Millis(work):F1} positionsMs={Millis(poseWork):F1} " +
         $"modelsMs={Millis(modelWork):F1} worldMs={Millis(mapWork):F1} packMs={Millis(packWork):F1}" +
         (source ? $" mergeMs={Millis(mergeWork):F1} captureMs={Millis(captureWork):F1} emitMs={Millis(emitWork):F1}" : "") +
-        $" rowBytes={rowBytes} colonyBytes={colonyBytes} modelBytes={modelBytes} gridBytes={gridBytes}" + ahead?.Stats;
+        $" rowBytes={rowBytes} colonyBytes={colonyBytes} modelBytes={modelBytes} gridBytes={gridBytes}" +
+        (source ? "" : $" stableFrames={stableFrames} reusedPoses={reusedPoses}") + ahead?.Stats;
 
     // Measure the four uncompressed sections, including the clock in rows.
     // A peer that starts with a return checkpoint has its own byte baseline.
@@ -337,12 +339,16 @@ internal sealed partial class NativeWorld
         if (next.Length < size) Array.Resize(ref next, size + 256);
     }
 
-    void Finish(long tick, int size, ulong hash, int bytes, long since)
+    void Finish(long tick, int size, ulong hash, int bytes, long since, bool inPlace = false)
     {
-        Array.Clear(active, 0, count);
-        var old = active;
-        active = next;
-        next = old;
+        if (inPlace) stableFrames++;
+        else
+        {
+            Array.Clear(active, 0, count);
+            var old = active;
+            active = next;
+            next = old;
+        }
         count = size;
         last = tick;
         digest = hash;
@@ -665,6 +671,7 @@ internal sealed partial class NativeWorld
         var entity = actor.Entity;
         if (entity.ID != actor.Id) throw new InvalidDataException("Unannounced display identity change");
         selection.Retire(entity);
+        actor.Visual.Retire();
         if (actor.Holder != null) NativeGarrison.Retire(actor.Holder);
         if (entity.InScene) entity.RemoveFromScene();
         if (!entity.Disposed) entity.Dispose();
@@ -715,12 +722,40 @@ internal sealed partial class NativeWorld
         long colonyEnd = stream.Position, afterWorld = Stopwatch.GetTimestamp();
         mapWork += afterWorld - afterRows;
         bool correcting = !smooth && !returning && tick >= correctionFromTick;
-        int changeAt = -1, flags = Change(r, ref changeAt), old = 0;
+        // Only a verified motion delta without insertions or removals
+        // preserves every slot. A recycled lifetime may still replace one
+        // binding, so always process the separate appearance/order stream.
+        bool inPlace = reader.SameRoster && reader.Count == count && last >= 0;
+        int changeAt = -1, flags = Change(r, ref changeAt), old = inPlace ? count : 0;
+        int reused = 0;
+        var rows = reader.Rows;
         for (int i = 0; i < reader.Count; i++)
         {
-            ref var row = ref reader.Rows[i];
-            while (old < count && active[old].Id < row.Id) Retire(active[old++]);
-            var a = old < count && active[old].Id == row.Id ? active[old++] : null;
+            ref var row = ref rows[i];
+            Actor a;
+            if (inPlace)
+            {
+                a = active[i];
+                ref var previous = ref displayed[i];
+                if (changeAt != i && row.X == previous.X && row.Y == previous.Y)
+                {
+                    // The last confirmed target is already range-checked.
+                    // Local drifts and invalid bindings still need handling
+                    // even on a frame with zero changes from the server.
+                    var e = a.Entity;
+                    if (e.Disposed || e.ID != row.Id || a.Id != row.Id || a.Tag != row.Type)
+                        throw new InvalidDataException($"Invalid unchanged display actor at tick={tick} id={row.Id:X}");
+                    if (a.Supply != null) supply.Observe(a.Supply);
+                    if (e.Position != a.To) e.Position = a.To;
+                    reused++;
+                    continue;
+                }
+            }
+            else
+            {
+                while (old < count && active[old].Id < row.Id) Retire(active[old++]);
+                a = old < count && active[old].Id == row.Id ? active[old++] : null;
+            }
             var position = Target(row);
             int update = changeAt == i ? flags : 0;
             bool born = (update & Lifetime) != 0;
@@ -757,7 +792,8 @@ internal sealed partial class NativeWorld
                 flags = Change(r, ref changeAt);
             }
             if (a.Supply != null) supply.Observe(a.Supply);
-            next[i] = a;
+            if (!inPlace) next[i] = a;
+            else if (born) active[i] = a;
             a.From = a.To;
             a.To = position;
             if (smooth && !born && tick > 0 && a.From != a.To &&
@@ -794,7 +830,8 @@ internal sealed partial class NativeWorld
         pacing.Applied(tick, Driver.WallMs, smooth && !returning);
         finishedPose = !smooth || (moving.Count == 0 && !effects.Moving);
         displayed = reader.Rows;
-        Finish(tick, reader.Count, reader.EntityHash, encodedLength, since);
+        reusedPoses += reused;
+        Finish(tick, reader.Count, reader.EntityHash, encodedLength, since, inPlace);
         ahead?.Release(more);
     }
 
@@ -822,9 +859,12 @@ internal sealed partial class NativeWorld
                                bool playing, out bool paced, bool draining)
     {
         int budget = pacing.DesktopBudget(last, buffered, now, smooth, service, playing, out paced, draining);
-        correctionFromTick = !paced && smooth && playing && !draining && last > 0 &&
-            budget >= 2 && buffered <= NativePacing.MaxBatch && now - lastDrawAt < CorrectionMs
-            ? last + 2 : long.MaxValue;
+        correctionFromTick = long.MaxValue;
+        if (!paced && smooth && playing && !draining && last > 0 && now - lastDrawAt < CorrectionMs)
+        {
+            if (pacing.Spreading) correctionFromTick = last + 1;
+            else if (budget >= 2 && buffered <= NativePacing.MaxBatch) correctionFromTick = last + 2;
+        }
         return budget;
     }
 

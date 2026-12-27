@@ -98,6 +98,8 @@ internal static class PerformanceSummary
         @"maxQueue=[0-9]{1,6} maxFrameMs=[0-9]{1,8}[.,][0-9] over50ms=[0-9]{1,8} " +
         @"maxReceiveGapMs=[0-9]{1,8}[.,][0-9] rttMs=(-1[.,]0|[0-9]{1,7}[.,][0-9])(?: |\z)");
     static readonly Regex Window = new Regex(@" nativeActive=[01] nativeWindowMs=([0-9]{1,8}\.[0-9])(?: |\z)");
+    static readonly Regex NetworkPeak = new Regex(
+        @" sessionRttPeak=([0-9]{1,7}[.,][0-9])/([0-9]{1,8}[.,][0-9])/([0-9]{1,6})(?: |\z)");
     static readonly Regex Orders = new Regex(@" orderReplyMs=(?<count>[1-9][0-9]?|1[01][0-9]|12[0-8])/" +
         Fields(@"[0-9]{1,8}\.[0-9]", "average", "p95", "peak", "local") + @"(?: |\z)");
     static readonly Regex Mirror = new Regex(
@@ -134,7 +136,7 @@ internal static class PerformanceSummary
     {
         bool native = false, lostFocus = false;
         Match render = null, display = null, window = null, mirror = null, previous = null, slow = null, orders = null;
-        Match decode = null, priorDecode = null, spawn = null;
+        Match decode = null, priorDecode = null, spawn = null, network = null;
         using var reader = new StringReader(tail);
         string line;
         while ((line = reader.ReadLine()) != null)
@@ -173,6 +175,7 @@ internal static class PerformanceSummary
                 {
                     display = m;
                     window = Window.Match(message);
+                    network = NetworkPeak.Match(message);
                     orders = Orders.Match(message);
                     Match low = Foreground.Match(message);
                     if (low.Success) slow = low;
@@ -186,7 +189,7 @@ internal static class PerformanceSummary
         if (!native) return null;
         if (render == null && display == null && mirror == null)
             throw new NoData("本局尚无可用的性能采样。请将游戏切到前台并继续运行几秒后再试。");
-        var result = new StringBuilder("TABMP v4.1 云端房间");
+        var result = new StringBuilder("TABMP v4.2 云端房间");
         if (render != null) result.Append(Format($" · {Number(render, 1):0} 人"));
         result.AppendLine();
         if (render != null && Number(render, 2) > 0 && Number(render, 3) > 0)
@@ -204,13 +207,18 @@ internal static class PerformanceSummary
             result.AppendLine($"平均 {Value("average")} ms，P95 {Value("p95")} ms，最长 {Value("peak")} ms，其中收包后本机平均耗时 {Value("local")} ms");
         }
         if (slow != null) DescribeForeground(result, slow);
+        if (network?.Success == true)
+        {
+            result.AppendLine(Format($"本次主机 RTT 峰值 {Number(network, 1):F1} ms"));
+            result.AppendLine(Format($"同一采样时段最大收包间隔 {Number(network, 2):F1} ms，最大消息积压 {Number(network, 3):0} 帧"));
+        }
         if (display != null)
         {
             double tps = Number(display, 2), rtt = Number(display, 3);
             string duration = window.Success ? Format($" {Number(window, 1) / 1000:F2} 秒") : "";
             result.AppendLine($"最近采样{duration}（可含失焦或暂停）");
             result.AppendLine(Format($"画面 {Number(display, 1):F1} FPS，本机更新 {tps:F1} TPS，") +
-                (rtt < 0 ? "主机 RTT 测量中" : Format($"主机 RTT {rtt:F1} ms")));
+                (rtt < 0 ? "主机 RTT 测量中" : Format($"最新主机 RTT {rtt:F1} ms")));
             if (lostFocus) result.AppendLine("该窗口的最长帧检测到失焦。");
             if (tps == 0) result.AppendLine("该窗口未推进，可能在暂停、投票或等待更新。");
         }

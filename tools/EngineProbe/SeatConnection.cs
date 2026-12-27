@@ -139,6 +139,7 @@ internal sealed class SeatConnection : IDisposable
         readonly BlockingCollection<(long Tick, long Sent)> pending =
             new BlockingCollection<(long, long)>(AuthorityWire.EchoWindow);
         Sample latest;
+        double peakMs = -1;
 
         // When a probe backlog reaches its bound, still send a normal ACK.
         internal bool Begin(long tick, long sent) => pending.TryAdd((tick, sent));
@@ -147,8 +148,16 @@ internal sealed class SeatConnection : IDisposable
         {
             if (!pending.TryTake(out var probe) || probe.Tick != tick)
                 throw new InvalidDataException("Unexpected room echo");
-            Volatile.Write(ref latest, new Sample(probe.Sent, received));
+            var sample = new Sample(probe.Sent, received);
+            // Only this reader raises the peak. The desktop can only clear
+            // it, so a simultaneous exchange assigns the echo to one window.
+            if (sample.Ms > Volatile.Read(ref peakMs)) Interlocked.Exchange(ref peakMs, sample.Ms);
+            Volatile.Write(ref latest, sample);
         }
+
+        // The latest sample can remain visible for five seconds. Only an
+        // actual echo contributes to the peak of a new reporting window.
+        internal double TakePeak() => Interlocked.Exchange(ref peakMs, -1);
 
         internal double At(long now)
         {
@@ -311,6 +320,7 @@ internal sealed class SeatConnection : IDisposable
     internal int Outstanding => Unsent + outstanding + (PendingMayorRound != 0 ? 1 : 0);
     internal bool FinalAckSent => finalAckSent;
     internal double RttMs => rtt.At(Stopwatch.GetTimestamp());
+    internal double TakeRttPeak() => rtt.TakePeak();
     internal double TakeReceiveGap() =>
         Interlocked.Exchange(ref maxReceiveGap, 0) * 1000.0 / Stopwatch.Frequency;
     bool Closed => Volatile.Read(ref closed) != 0;
@@ -392,7 +402,8 @@ internal sealed class SeatConnection : IDisposable
             throw new ObjectDisposedException(nameof(SeatConnection));
         }
         return RoomProbe.ConnectSeat(ref socket, ticket.Address, ticket.Port, timeout,
-            ticket.Gateway, out route, out selectedEdge, previousEdge);
+            ticket.Gateway, out route, out selectedEdge, previousEdge,
+            originFirst: native && Environment.GetEnvironmentVariable("TABMP_SEAT_ORIGIN_FIRST") == "1");
     }
 
     void Read(ulong seed, byte[] digest, bool recover, Action<Guid> retain,

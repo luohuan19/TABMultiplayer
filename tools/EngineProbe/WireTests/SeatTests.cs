@@ -18,15 +18,29 @@ static partial class Program
                 EchoDue(31, 240) && !EchoDue(241, 242));
         long second = Stopwatch.Frequency;
         var rtt = new SeatConnection.RoundTrip();
-        Require(rtt.At(0) == -1);
+        Require(rtt.At(0) == -1 && rtt.TakePeak() == -1);
         Require(rtt.Begin(1, second) && rtt.Begin(31, 2 * second));
         rtt.Echo(1, 3 * second);
         Require(rtt.At(3 * second) == 2000);
         rtt.Echo(31, 5 * second);
+        Require(rtt.TakePeak() == 3000 && rtt.TakePeak() == -1);
         Require(rtt.At(10 * second) == 3000 && rtt.At(10 * second + 1) == -1);
         Reject(() => rtt.Echo(31, 11 * second));
+        Require(rtt.TakePeak() == -1);
         Require(rtt.Begin(61, 12 * second) && rtt.Begin(91, 13 * second));
         Reject(() => rtt.Echo(91, 14 * second));
+
+        // A spike may already have passed by the next display sample.
+        var spike = new SeatConnection.RoundTrip();
+        Require(spike.Begin(1, second));
+        spike.Echo(1, 2 * second);
+        Require(spike.Begin(31, 2 * second));
+        spike.Echo(31, 2 * second + second / 25);
+        Require(spike.At(3 * second) < 41 && spike.TakePeak() == 1000);
+        Require(spike.At(4 * second) >= 0 && spike.TakePeak() == -1);
+        Require(spike.Begin(61, 5 * second));
+        spike.Echo(61, 5 * second + second / 25);
+        Require(spike.TakePeak() == spike.At(6 * second));
 
         // A marker cannot bypass hash verification or opt legacy peers in.
         foreach (bool room in new[] { false, true })

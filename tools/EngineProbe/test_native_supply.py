@@ -164,8 +164,40 @@ class Tests {
         to.Read(new BinaryReader(new MemoryStream(snapshot)),90000);
         for (int i=0; i<n; i++) Check(buildings[i].Cost.Gold == i+7);
     }
+    static void MirrorDriftAndCoverage() {
+        var source = new World(20);
+        source.Level.Areas.AddRange(new[] { source.Right, source.Left });
+        var seat = new World(-100);
+        seat.Read(source.Write(0),0);
+        var before = seat.Level.Areas;
+        for (int i=0; i<8; i++) {
+            // A local preview can overwrite just one counter, including
+            // the last one. An unchanged packet must repair it as well.
+            object values = seat.House.Cost;
+            G.F("ZX.ZXResourcesCost::int_" + i).SetValue(values, -12345);
+            G.F("ZX.Entities.Building::zxresourcesCost_0").SetValue(seat.House, values);
+            Check(seat.House.Cost.All[i] == -12345);
+            var idle = source.Write(i + 1);
+            Check(idle.SequenceEqual(new byte[] { 0 }));
+            seat.Read(idle, i + 1);
+            Check(seat.House.Cost.All.SequenceEqual(source.House.Cost.All));
+        }
+        // Both coverage slots shifted left. Preserve their order and
+        // list identity, then reject a removed slot with a stale index.
+        source.House.Disposed = seat.House.Disposed = true;
+        var shift = source.Write(9);
+        Check(shift.SequenceEqual(new byte[] { 0 }));
+        seat.Read(shift,9);
+        Check(ReferenceEquals(before,seat.Level.Areas) &&
+            before.SequenceEqual(new[]{seat.Right,seat.Left}));
+        seat.Right.Disposed = true;
+        seat.Left.Set(-50);
+        Reject(()=>seat.Read(shift,10));
+        Check(seat.Left.Cost.Gold == -43 && ReferenceEquals(before, seat.Level.Areas));
+    }
     static void Main() {
         LargeCheckpoint();
+        MirrorDriftAndCoverage();
         Check(NativeSupply.Track(new DXEntity {ID=7}) == null);
         var server = new World(10);
         var source = server.Level.Areas;

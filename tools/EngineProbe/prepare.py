@@ -47,7 +47,7 @@ def prepare(root):
                  'AuthorityPacing', 'SeatPacing', 'SeatFrameStats', 'SeatFrameLimiter',
                  'DesktopSeat', 'SeatConnection', 'RoomProbe', 'MayorBallot', 'RoomMayors',
                  'CloudImport', 'CloudSave', 'RoomPassword', 'ResumeStream', 'FrozenStats', 'FrozenDisplay',
-                 'NativePacket', 'NativeColony', 'NativeVisual', 'NativeGrid', 'NativeOrders', 'NativeOrderBinding', 'NativeSlot',
+                 'NativePacket', 'NativeColony', 'NativeVisual', 'NativeInfection', 'NativeGrid', 'NativeOrders', 'NativeOrderBinding', 'NativeSlot',
                  'NativeEvents', 'NativeEffects', 'NativeEnd', 'NativeReturns', 'NativeRecall',
                  'NativeAnimation', 'NativeCamera', 'NativePlayTest', 'NativeMayors', 'NativeWorld', 'NativeDecode', 'NativePacing', 'NativeSeat', 'NativeRecovery',
                  'NativeSelection', 'NativeSupply', 'NativeMinimap', 'NativeSocial', 'NativeParticipants', 'NativePreferences',

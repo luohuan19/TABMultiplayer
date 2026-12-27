@@ -11,18 +11,33 @@ using TABMP.Sim;
 namespace TABMP.MP;
 
 // The game and mod target x64. Compare contiguous 32-bit cells in groups
-// of eight, then return the exact first change, including odd tails. No
+// of 32, then return the exact first change, including odd tails. No
 // temporary copies, managed per-cell callbacks or retained pinned handles.
 internal static class NativeCells
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static unsafe ulong Difference(ulong* x, ulong* y) =>
+        (x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]);
+
     internal static unsafe int FirstChange(uint* a, uint* b, int start, int end)
     {
         int i = start;
-        for (; i <= end - 8; i += 8)
+        // A dense edit can restart this search on every cell.
+        if (i < end && a[i] != b[i]) return i;
+        for (; i <= end - 32; i += 32)
         {
             ulong* x = (ulong*)(a + i);
             ulong* y = (ulong*)(b + i);
-            if (((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3])) != 0) break;
+            ulong d0 = Difference(x, y), d1 = Difference(x + 4, y + 4);
+            ulong d2 = Difference(x + 8, y + 8), d3 = Difference(x + 12, y + 12);
+            if ((d0 | d1 | d2 | d3) == 0) continue;
+            i += d0 != 0 ? 0 : d1 != 0 ? 8 : d2 != 0 ? 16 : 24;
+            while (i < end && a[i] == b[i]) i++;
+            return i;
+        }
+        for (; i <= end - 8; i += 8)
+        {
+            if (Difference((ulong*)(a + i), (ulong*)(b + i)) != 0) break;
         }
         while (i < end && a[i] == b[i]) i++;
         return i;
@@ -198,9 +213,9 @@ internal sealed class NativeGrid
             {
                 uint* current = masks != null ? masks : (uint*)colors;
                 int count = 0, i = 0, length = prior.Length;
+                if (firstOnly) return NativeCells.FirstChange(original, current, 0, length);
                 while ((i = NativeCells.FirstChange(original, current, i, length)) < length)
                 {
-                    if (firstOnly) return 1;
                     if (count == indices.Length) return -1;
                     indices[count++] = i++;
                 }
@@ -311,8 +326,11 @@ internal sealed class NativeGrid
             // Keep the same array references used by the native path finder,
             // minimap and preview. A local spawn/retirement can also touch
             // masks even when the authoritative plane has not changed.
-            if (!Changed && Differences(true) == 0) return false;
-            Buffer.BlockCopy(prior, 0, cells, 0, prior.Length * 4);
+            // If the wire is quiet the scan has already verified the prefix.
+            // Restore the entire remaining suffix, including unrelated edits.
+            int first = Changed ? 0 : Differences(true);
+            if (first == prior.Length) return false;
+            Buffer.BlockCopy(prior, first * 4, cells, first * 4, (prior.Length - first) * 4);
             return true;
         }
     }
@@ -331,6 +349,9 @@ internal sealed class NativeGrid
     readonly Array tiles;
     readonly Plane power, occupied, markers;
     readonly ulong terrainHash;
+    readonly Func<uint> readRevision;
+    readonly Action<uint> writeRevision;
+    static readonly object Dirty = true;
     readonly Func<object, bool> consumeMarkers;
     long last = -1, acknowledged = -1;
     uint lastNumber;
@@ -350,6 +371,13 @@ internal sealed class NativeGrid
         system = energySystem.GetValue(null);
         resourceSystem = resources.GetValue(null);
         Check(system != null && resourceSystem != null && GridSync.ResourcesFrozen, "missing common grid.bin");
+        // Compare against the live revision even on a quiet frame. A cached
+        // value would miss local changes, while GetValue boxes every tick.
+        var field = Expression.Field(Expression.Constant(system), revision);
+        readRevision = Expression.Lambda<Func<uint>>(field).Compile();
+        var value = Expression.Parameter(typeof(uint));
+        writeRevision = revision.IsInitOnly ? n => revision.SetValue(system, n) :
+            Expression.Lambda<Action<uint>>(Expression.Assign(field, value), value).Compile();
         tiles = (Array)terrain.GetValue(resourceSystem);
         Check(tiles != null && tiles.Length > 0 && tiles.Length <= MaxCells, "missing terrain");
         // Resource writes from visuals are already suppressed by GridSync.
@@ -459,10 +487,10 @@ internal sealed class NativeGrid
         bool repaint = markers.Commit(reading);
         if (reading)
         {
-            bool newer = (uint)revision.GetValue(system) != number;
-            if (newer) revision.SetValue(system, number);
-            if (changed || newer) redraw.SetValue(system, true);
-            if (repaint) redrawMarkers.SetValue(system, true);
+            bool newer = readRevision() != number;
+            if (newer) writeRevision(number);
+            if (changed || newer) redraw.SetValue(system, Dirty);
+            if (repaint) redrawMarkers.SetValue(system, Dirty);
             Visibility.Refresh(last < 0);
         }
         else
@@ -483,7 +511,7 @@ internal sealed class NativeGrid
     internal void Write(BinaryWriter writer, long tick)
     {
         Begin(tick, false);
-        uint number = (uint)revision.GetValue(system);
+        uint number = readRevision();
         bool full = last < 0 && tick > 0;
         writer.Write(full ? ~tick : tick);
         writer.Write(full ? terrainHash : Digest);

@@ -183,6 +183,39 @@ class Tests {
             if (t>0) Check(Send(t,true).SequenceEqual(Send(t,cold:true)));
         }
     }
-    static void Main() { Visibility(); Deltas(); }
+    static void QuietRepairs() {
+        // The wire remains quiet. Local visual changes at any cell, including
+        // the very last word, still require a repair and a redraw.
+        const int cells = 131;
+        var src = new Map(cells); var server = new NativeGrid();
+        var dst = new Map(cells); var client = new NativeGrid();
+        using var ms = new MemoryStream(128);
+        using var writer = new BinaryWriter(ms);
+        using var reader = new BinaryReader(ms);
+        int allocating = 0;
+        for (int tick = 0; tick < 1024; ++tick) {
+            src.Select();
+            ms.Position = 0;
+            server.Write(writer, tick);
+            dst.Select();
+            int first = tick % cells;
+            dst.uint_0[0,first] = 9;
+            dst.Mask[0,first] ^= 42;
+            dst.int_3[first] = -1;
+            dst.int_3[cells-1] = 1;
+            dst.uint_1 = 7;
+            dst.bool_0 = dst.bool_3 = false;
+            ms.Position = 0;
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            client.Read(reader, tick);
+            if (tick >= 512 && GC.GetAllocatedBytesForCurrentThread() != before) allocating++;
+            Check(dst.uint_0[0,first] == 0 && dst.Mask[0,first] == src.Mask[0,first] &&
+                  dst.int_3[first] == 0 && dst.int_3[cells-1] == 0 &&
+                  dst.uint_1 == 0 && dst.bool_0 && dst.bool_3 && client.Digest == server.Digest);
+        }
+        // Allow sporadic runtime bookkeeping, never a boxed revision per frame.
+        Check(allocating < 8);
+    }
+    static void Main() { Visibility(); Deltas(); QuietRepairs(); }
 }
 '''

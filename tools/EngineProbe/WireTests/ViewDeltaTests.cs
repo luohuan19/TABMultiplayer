@@ -268,15 +268,16 @@ internal static class ViewDeltaTests
         void Bad(Snapshot baseline, Action action)
         {
             var rows = reader.Rows;
-            bool wasKey = reader.IsKeyframe;
+            bool wasKey = reader.IsKeyframe, wasStable = reader.SameRoster;
             Reject(action);
-            Check(ReferenceEquals(reader.Rows, rows) && reader.IsKeyframe == wasKey, "failed motion republished rows");
+            Check(ReferenceEquals(reader.Rows, rows) && reader.IsKeyframe == wasKey &&
+                  reader.SameRoster == wasStable, "failed motion republished rows");
             Match(reader, baseline);
         }
         Reject(() => Apply(delta));
         Check(reader.Tick == -1, "unbased motion initialized reader");
         Apply(key);
-        Check(reader.IsKeyframe, "key not reported");
+        Check(reader.IsKeyframe && !reader.SameRoster, "key not reported");
         Bad(a, () => Apply(key));
         Bad(a, () => Apply(ViewDelta.Encode(a, b)));
         Bad(a, () => reader.Apply(delta));
@@ -311,7 +312,7 @@ internal static class ViewDeltaTests
         reader.ApplyMotion(nested, 3, delta.Length);
         Array.Clear(nested);
         Match(reader, b);
-        Check(!reader.IsKeyframe, "delta reported as key");
+        Check(!reader.IsKeyframe && !reader.SameRoster, "equal counts concealed a different roster");
         Bad(b, () => Apply(delta));
         var copy = Motion(b, c);
         // Four stationary rows consume precisely four bits. Even a single
@@ -329,15 +330,18 @@ internal static class ViewDeltaTests
         Bad(b, () => Apply(MotionBits(b, Frame(2), (65, 7)))); // insertion without space
         Apply(copy);
         Match(reader, c);
+        Check(reader.SameRoster, "stationary rows lost their roster");
+        Bad(c, () => Apply(delta));
         var late = Frame(89999, Unit(ulong.MaxValue, 4, 0x007fffff, 0x80000000));
         var next = Frame(90000, Unit(ulong.MaxValue, 4, 0x00800000, 0));
         Apply(Motion(null, late)); // a returning process need not have any intervening deltas
         Match(reader, late);
-        Check(reader.IsKeyframe, "return key not reported");
+        Check(reader.IsKeyframe && !reader.SameRoster, "return key not reported");
         var first = Motion(late, next);
         Bad(late, () => Apply(delta));
         Apply(first);
         Match(reader, next);
+        Check(reader.SameRoster, "position-only edit rebuilt the roster");
         reader = new ViewDelta.Reader();
         Apply(Motion(null, late));
         Apply(first);

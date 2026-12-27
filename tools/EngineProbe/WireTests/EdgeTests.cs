@@ -58,6 +58,7 @@ static partial class Program
         var front = gateway.Edge.Address;
         var mesh = gateway.Edge.Overlay;
         var origin = gateway.Address;
+        bool originFirst = false;
         void Exercise(IPAddress previous, int timeout, string expectedRoute,
                       params (IPAddress Address, string Result)[] steps)
         {
@@ -83,7 +84,7 @@ static partial class Program
                 Require(address.Equals(steps[index].Address));
                 bool direct = address.Equals(origin);
                 Require(port == (direct ? gateway.Port : gateway.Edge.Port));
-                if (index == 1 && address.Equals(previous)) Require(clock.ElapsedMilliseconds >= 500);
+                if (index == 1 && address.Equals(previous) && !originFirst) Require(clock.ElapsedMilliseconds >= 500);
                 if (direct && index == 3) Require(clock.ElapsedMilliseconds < timeout * 3 / 5);
                 string step = steps[index].Result;
                 if (step == "timeout") return new TaskCompletionSource<bool>().Task;
@@ -98,7 +99,7 @@ static partial class Program
                     {
                         try
                         {
-                            stream.AuthenticateAsServer(primary, false, SslProtocols.Tls12, false);
+                            stream.AuthenticateAsServer(direct ? edge : primary, false, SslProtocols.Tls12, false);
                             Require(stream.ReadByte() == -1);
                         }
                         catch (AuthenticationException) { }
@@ -138,7 +139,7 @@ static partial class Program
             try
             {
                 using var transport = RoomProbe.ConnectSeat(ref socket, gateway.Address, gateway.Port, timeout,
-                    gateway, out string selected, out var selectedEdge, previous, Stage, Dial);
+                    gateway, out string selected, out var selectedEdge, previous, Stage, Dial, originFirst);
                 Require(selected == expectedRoute && attempts.Count == steps.Length);
                 Require(waits == (steps.Length > 1 && steps[1].Address.Equals(steps[0].Address) ? 1 : 0));
                 var last = steps[steps.Length - 1].Address;
@@ -183,12 +184,24 @@ static partial class Program
         Exercise(front, 3000, "NetBird 分发", (front, "dial eof"), (mesh, "ready"));
         Exercise(mesh, 3000, "公网分发", (mesh, "not ready"), (front, "ready"));
 
+        // A route preference can only reorder the already pinned choices.
+        // The launcher and live reconnect both retain the same authority
+        // endpoint, two separate certificates and two separate passes.
+        originFirst = true;
+        Exercise(null, 3000, "公网直连", (origin, "ready"));
+        Exercise(mesh, 3000, "公网直连", (origin, "ready"));
+        Exercise(null, 3000, "公网分发（已回退）", (origin, "wrong pin"), (front, "ready"));
+        Exercise(null, 3000, "公网分发（已回退）", (origin, "timeout"), (front, "ready"));
+        Exercise(null, 3000, "NetBird 分发（已回退）", (origin, "refused"), (front, "wrong pin"), (mesh, "ready"));
+        Exercise(mesh, 3000, "NetBird 分发（已回退）", (origin, "refused"), (mesh, "ready"));
+        originFirst = false;
+
         // A game closing while a relay attempt is in flight must not
         // recreate its socket or start another route.
         var cancelled = new TcpClient(AddressFamily.InterNetwork);
         Task Cancel(TcpClient current, IPAddress address, int port)
         {
-            Require(ReferenceEquals(current, cancelled) && address.Equals(gateway.Edge.Address));
+            Require(ReferenceEquals(current, cancelled) && address.Equals(originFirst ? origin : gateway.Edge.Address));
             Interlocked.Exchange(ref cancelled, null).Close();
             throw new IOException();
         }
@@ -198,6 +211,16 @@ static partial class Program
             throw new Exception("Cancelled game opened another connection");
         }
         catch (ObjectDisposedException) { Require(cancelled == null); }
+        cancelled = new TcpClient(AddressFamily.InterNetwork);
+        originFirst = true;
+        try
+        {
+            RoomProbe.ConnectSeat(ref cancelled, gateway.Address, gateway.Port, 3000, gateway, out _,
+                connect: Cancel, originFirst: true);
+            throw new Exception("Cancelled origin dial opened a distribution socket");
+        }
+        catch (ObjectDisposedException) { Require(cancelled == null); }
+        originFirst = false;
 
         // Cancellation after refusal or ACK EOF, while waiting for re-pairing, owns
         // the newly allocated socket and must prevent even a second dial.

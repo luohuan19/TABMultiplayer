@@ -11,8 +11,8 @@ using static System.Linq.Expressions.Expression;
 namespace TABMP.MP;
 
 // One instance per lifetime, reused for successive authoritative samples OR for
-// a private display replica. No simulation callbacks, orders, template writes,
-// or scene changes. The owner deals with identity, pooling and component hooks.
+// a private display replica. No simulation callbacks, orders or template
+// writes. The owner deals with actor identity, pooling and component hooks.
 internal sealed class NativeVisual
 {
     // Arguments: entity, CBuildable present, veteran component present.
@@ -61,6 +61,13 @@ internal sealed class NativeVisual
     bool received;
     object displaySprite;
     ConstructionTint construction;
+    NativeInfection infection;
+
+    internal void Retire()
+    {
+        infection?.Retire();
+        infection = null;
+    }
 
     internal NativeVisual(DXEntity e)
     {
@@ -483,10 +490,14 @@ internal sealed class NativeVisual
         }
         if ((allowed & Infected) != 0)
         {
+            bool infected = (v.Flags & Infected) != 0;
+            bool seeded = !received && Infection.Get(entity);
             HasEnergy.Set(entity, (v.Flags & Connected) != 0);
-            Infection.Set(entity, (v.Flags & Infected) != 0);
+            Infection.Set(entity, infected);
             LowEnergy.Set(entity, (v.Flags & PowerOff) != 0);
             ManualOff.Set(entity, (v.Flags & Disabled) != 0);
+            if (infected || seeded || infection != null)
+                NativeInfection.Update(ref infection, entity, infected, seeded);
         }
         if ((allowed & Telescope) != 0)
         {

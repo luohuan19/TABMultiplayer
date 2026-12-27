@@ -1,7 +1,7 @@
 亿万僵尸 · TABMP 非官方多人联机 Mod
 联机大厅基础版本 0.20.2-catchup.7（含实验性失步修复功能）
 
-云端房间 v4.1（含配套 CloudRoom 的整合包）
+云端房间 v4.2（含配套 CloudRoom 的整合包）
 
 云端仅支持 GOG 64 位 1.1.4。Steam 玩家可通过普通联机大厅与 GOG 玩家联机。
 房主需启用 Windows OpenSSH 客户端（ssh.exe 和 scp.exe），核对并信任服务器指纹，

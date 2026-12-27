@@ -26,6 +26,16 @@ class PerformanceTest(TestCase):
         for forbidden in ('AllDirectories', 'File.ReadAll', 'File.ReadLines', 'System.Net', 'Process.Start'):
             self.assertNotIn(forbidden, reader)
 
+    def test_peak_uses_the_same_window_as_the_display(self):
+        desktop = (HERE / 'DesktopSeat.cs').read_text()
+        report = desktop[desktop.index('void MeasureDisplay('):desktop.index('bool SeatRunning')]
+        self.assertEqual(report.count('seat.TakeReceiveGap()'), 1)
+        self.assertEqual(report.count('seat.TakeRttPeak()'), 1)
+        self.assertIn('SeatStats.NetworkWindow(seat.TakeRttPeak(), receiveGap, sampleQueue)', report)
+        self.assertIn('maxQueue={sampleQueue}', report)
+        self.assertIn('maxReceiveGapMs={receiveGap:F1}', report)
+        self.assertIn('SeatStats.ViewAverages() + network', report)
+
     @skipUnless(shutil.which('dotnet'), 'Requires a .NET SDK')
     def test_latest_live_log_and_privacy(self):
         with TemporaryDirectory() as folder:
@@ -82,6 +92,31 @@ class Program {
     static void Missing(DateTime since = default) {
         try { PerformanceSummary.Latest(Local, since); throw new Exception("Expected no summary"); }
         catch (PerformanceSummary.NoData e) { Check(!e.Message.Contains(Secret) && !e.Message.Contains(Local)); }
+    }
+    static void NetworkWindows() {
+        var stats = new SeatFrameStats();
+        Check(stats.NetworkWindow(-1, 0, 0) == " rttPeakMs=-1.0");
+        var spike = stats.NetworkWindow(982.3, 456.7, 15);
+        Check(spike == " rttPeakMs=982.3 sessionRttPeak=982.3/456.7/15");
+        stats.ResetWindow();
+        var latest = stats.NetworkWindow(42.1, 81, 4);
+        Check(latest == " rttPeakMs=42.1 sessionRttPeak=982.3/456.7/15");
+        Check(stats.NetworkWindow(-1, 900, 45) == " rttPeakMs=-1.0 sessionRttPeak=982.3/456.7/15");
+        // Older lines can fall out of the bounded tail. Never splice the
+        // latest queue or receive gap into the session high-water mark.
+        Log(8, Row(Display + spike) + new string('x', 140000) + "\n" + Row(Ready) + Row(Display + latest));
+        string result = Read();
+        Check(result.Contains("本次主机 RTT 峰值 982.3 ms") &&
+              result.Contains("同一采样时段最大收包间隔 456.7 ms，最大消息积压 15 帧") &&
+              result.Contains("最新主机 RTT 42.1 ms"));
+        var next = stats.NetworkWindow(1000, 222.1, 8);
+        Log(8, Row(Ready) + Row(Display + next.Replace('.', ',')));
+        Check(Read().Contains("峰值 1000.0 ms") && Read().Contains("间隔 222.1 ms，最大消息积压 8 帧"));
+        foreach (string invalid in new[] { "", next.Replace("222.1", Secret), next.Replace("222.1", "NaN"),
+            next.Replace("1000.0", "12345678.0"), next.Replace("/8", "/-1"), next + Secret }) {
+            Log(8, Row(Ready) + Row(Display + invalid));
+            Check(!Read().Contains("RTT 峰值") && Read().Contains("最新主机 RTT 42.1 ms"));
+        }
     }
     static void ForegroundWindows(string render) {
         var stats = new SeatFrameStats();
@@ -235,6 +270,7 @@ class Program {
                 Row(Mirror(120, 200) + broken));
             Check(!Read().Contains("后台预解码"));
         }
+        NetworkWindows();
         ForegroundWindows(render);
         for (int i=9; i<=24; i++) Log(i, Row(Display));
         Missing(); // 16 live log candidates max

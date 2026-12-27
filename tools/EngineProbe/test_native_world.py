@@ -1,4 +1,4 @@
-"""Exercise the real native publisher, packet and mirror with two independent scenes."""
+"""Exercise the real native publisher, packet and mirrors with independent scenes."""
 
 from pathlib import Path
 import shutil
@@ -230,6 +230,7 @@ namespace TABMP.MP
         readonly DXEntity entity;
         int skin;
         public NativeVisual(DXEntity e) => entity = e;
+        public void Retire() {}
         public bool Capture(bool full) { int old = skin; skin = entity.Skin; return full || skin != old; }
         public void Write(BinaryWriter w) => w.Write(skin);
         public void WriteCheckpoint(BinaryWriter w)
@@ -1321,6 +1322,62 @@ static class Program
         Mayors.Restored = previous;
     }
 
+    static void StableRoster()
+    {
+        var source = new Scene(true);
+        var live = new Scene();
+        var table = typeof(NativeWorld).GetField("active", BindingFlags.NonPublic | BindingFlags.Instance);
+        void Next()
+        {
+            var packet = source.Write();
+            live.Read(source.World.PublishedTick, packet, smooth:true);
+            live.Match(source);
+        }
+        Next();
+        var initial = table.GetValue(live.World);
+        live[10].Position = PointF.Empty; // repair a local edit with no wire change
+        Next();
+        Check(ReferenceEquals(initial, table.GetValue(live.World)), "idle roster rebuilt");
+        Check(live.World.Summary.Contains("stableFrames=1 reusedPoses=3"), "stationary rows missed");
+        source[10].Position = new PointF(4, 3);
+        source[20].Order++;
+        source[30].Skin++;
+        Next();
+        Next();
+        Check(ReferenceEquals(initial, table.GetValue(live.World)), "moving roster rebuilt");
+        source.Remove(20);
+        source.Add(25, 2);
+        Next();
+        Check(!ReferenceEquals(initial, table.GetValue(live.World)), "equal-size roster change missed");
+        Next(); // the unchanged tower still participates in supply verification
+        source.Remove(25);
+        source.Add(25);
+        Next();
+        Check(live[25] is Soldier, "same-ID type change missed");
+        Next();
+        var first = new Scene(true);
+        var key = first.Write();
+        var quiet = first.Write();
+        foreach (bool disposed in new[] { true, false })
+        {
+            var bad = new Scene();
+            bad.Read(0, key);
+            if (disposed) bad[10].Disposed = true;
+            else bad[10].ID = 11;
+            Reject(() => bad.Read(1, quiet), "invalid unchanged binding");
+            Check(bad.World.PublishedTick == 0, "published invalid binding");
+        }
+        // A large backing array or receipt suffix cannot extend a short
+        // declared prefix, including the extra vote field on a checkpoint.
+        foreach (bool returning in new[] { false, true })
+        {
+            var packet = returning ? first.Checkpoint() : key;
+            for (int n = 4; n < (returning ? 36 : 32); n++)
+                Reject(() => new Scene().Read(returning ? 1 : 0, packet, returning:returning, worldBytes:n),
+                       "truncated native header");
+        }
+    }
+
     // Compare the exact same input with serial, background and batched
     // decoding. Timings are diagnostic only, never a pass threshold.
     static void IdenticalMotionStream()
@@ -1368,12 +1425,78 @@ static class Program
                 Console.WriteLine(seat.World.Summary);
             }
             Check(background.World.Summary.Contains("prefetched=1200 inline=0 "), "missing prefetched motion");
+            Check(background.World.Summary.Contains("stableFrames=1199 "), "unexpected motion rebinding");
             Check(catchup.World.Summary.Contains("prefetched=400 inline=800 "), "incorrect motion batch count");
         }
         finally
         {
             background.World.StopPrefetch();
             catchup.World.StopPrefetch();
+        }
+    }
+
+    // The same publisher alternates quiet stretches with equal-size swaps.
+    // One client catches up in triples while another rejoins mid-stream.
+    static void FiveMirrors()
+    {
+        const int rows = 5058, ticks = 420, resume = 209;
+        var source = new Scene(true, rows);
+        var seats = Enumerable.Range(0, 5).Select(_ => new Scene(false, rows)).ToArray();
+        var push = seats.Select(s => s.World.StartPrefetch()).ToArray();
+        var batch = new byte[3][];
+        ulong current = 90;
+        try
+        {
+            for (int t = 0; t < ticks; t++)
+            {
+                for (int j = 10 + t % 8; j <= rows; j += 8)
+                    source[(ulong)j * 10].Position = new PointF((j + t) % 320, j % 129);
+                if (t % 20 == 7)
+                {
+                    source.Remove(current);
+                    current = current == 90 ? 95UL : 90UL;
+                    source.Add(current, current == 95 ? 2UL : 1UL);
+                }
+                if (t % 29 == 3) source[20].Skin++;
+                if (t % 13 == 0) source[30].Order++;
+                var packet = batch[t % 3] = source.Write();
+                var checkpoint = t == resume ? source.Checkpoint() : null;
+                for (int i = 0; i < seats.Length; i++)
+                {
+                    bool returning = i == 3 && checkpoint != null;
+                    if (returning)
+                    {
+                        seats[i].World.StopPrefetch();
+                        seats[i] = new Scene(false, rows);
+                        push[i] = seats[i].World.StartPrefetch();
+                    }
+                    var seat = seats[i];
+                    var frame = returning ? checkpoint : packet;
+                    push[i](t, frame, frame.Length, returning);
+                    bool burst = i == 4;
+                    if (burst && t % 3 != 2) continue;
+                    int start = burst ? t - 2 : t;
+                    for (int k = start; k <= t; k++)
+                    {
+                        Check(seat.World.DecodeReady(k == start ? 2000 : 0, k != start), "seat decode stalled");
+                        if (k % 31 == i) seat[10].Position = PointF.Empty;
+                        seat.Read(k, burst ? batch[k % 3] : frame, returning:returning, more:k < t);
+                        Check(seat[10].Position == source[10].Position, "quiet actor drifted");
+                    }
+                    if (t % 15 == 14 || t == resume || t % 20 == 7) seat.Match(source);
+                }
+            }
+            foreach (var seat in seats)
+            {
+                seat.Match(source);
+                Console.WriteLine(seat.World.Summary);
+            }
+            Check(seats[4].World.Summary.Contains("prefetched=140 inline=280 "), "lost batch handoff");
+            Check(seats[3].World.Summary.Contains("prefetched=211 inline=0 "), "lost return baseline");
+        }
+        finally
+        {
+            foreach (var seat in seats) seat.World.StopPrefetch();
         }
     }
 
@@ -1394,7 +1517,9 @@ static class Program
         AllocationBudget();
         LargeFrames();
         PrefetchedFrames();
+        StableRoster();
         IdenticalMotionStream();
+        FiveMirrors();
         Corruption();
         Console.WriteLine("NativeWorld publisher, mirror, checkpoint and rejection cases passed");
     }

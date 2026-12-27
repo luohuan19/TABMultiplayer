@@ -77,6 +77,22 @@ class CloudUITest(TestCase):
         self.assertIn('request.Address = seat.Gateway.Address;', route)
         self.assertIn('验证线路为" + route', run)
 
+    def test_origin_preference_stays_on_the_game_transport(self):
+        # Both a fresh claim and a return preflight use the exact same
+        # preference as the launched game. Keep the invite / download route.
+        self.assertEqual(JOIN.count('originFirst: request.OriginFirst'), 2)
+        self.assertIn('OriginFirst = Public && originFirst.Checked', JOIN)
+        self.assertIn('OriginFirst = originFirst.Checked', JOIN)
+        self.assertIn('new RoomInvite(request.Room, request.Password, request.Client)', JOIN)
+        self.assertIn('request.Public && seat.Gateway?.Edge != null && request.OriginFirst', JOIN)
+        variable = 'info.EnvironmentVariables["TABMP_SEAT_ORIGIN_FIRST"] = preferOrigin ? "1" : "0";'
+        self.assertLess(JOIN.index('RoomTunnel.CleanEnvironment(info);'), JOIN.index(variable))
+        self.assertLess(JOIN.index(variable), JOIN.index('Process.Start(info)'))
+        self.assertIn('if (!string.IsNullOrEmpty(hostRoom)) originFirst.Checked = DisplayChoices.HostOriginFirst();', JOIN)
+        self.assertEqual(JOIN.count('originFirst.Checked = '), 1)
+        game = (HERE / 'SeatConnection.cs').read_text()
+        self.assertIn('originFirst: native && Environment.GetEnvironmentVariable("TABMP_SEAT_ORIGIN_FIRST") == "1"', game)
+
     def test_attachment_clears_unrelated_invites_but_allows_same_room_return(self):
         launch = HOST[HOST.index('async void StartRoom('):HOST.index('async Task Retrieve(')]
         self.assertLess(launch.index('passwordScope.Bind(host, id);'), launch.index('Remote(host, "start"'))

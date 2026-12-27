@@ -28,30 +28,31 @@ class NativePreferencesTests(TestCase):
         self.assertIn('info.EnvironmentVariables["TABMP_NATIVE_ROOM"] = NativeRecall.Enabled ? "1" : "0";', JOIN)
         self.assertIn('if (request.Classic) info.EnvironmentVariables["TABMP_SEAT_CLASSIC"] = "1";', JOIN)
         self.assertIn('画面兼容模式', JOIN)
-        self.assertIn('无法加入 v4.0 或 v4.0.1 房间', JOIN)
+        self.assertIn('无法加入 v4.0、v4.0.1 或 v4.1 房间', JOIN)
         for key in ('Ctrl+Shift+I', 'Ctrl+Shift+J', 'Ctrl+Shift+P', 'Shift+中键', '按住 ~', '空格'):
             self.assertIn(key, JOIN)
 
     def test_cloud_version_and_host_scripts(self):
         self.assertIn('AssemblyProduct("TABMP Cloud Room")', JOIN)
-        self.assertIn('AssemblyVersion("4.1.0.0")', JOIN)
-        self.assertIn('AssemblyFileVersion("4.1.0.0")', JOIN)
-        self.assertIn('AssemblyInformationalVersion("4.1")', JOIN)
-        self.assertIn('Text = "TABMP 云端房间 v4.1"', JOIN)
-        self.assertIn('Text = "TABMP 云端开房 v4.1"', HOST)
-        self.assertIn('TABMP v4.1 云端房间', (HERE / 'PerformanceSummary.cs').read_text())
+        self.assertIn('AssemblyVersion("4.2.0.0")', JOIN)
+        self.assertIn('AssemblyFileVersion("4.2.0.0")', JOIN)
+        self.assertIn('AssemblyInformationalVersion("4.2")', JOIN)
+        self.assertIn('Text = "TABMP 云端房间 v4.2"', JOIN)
+        self.assertIn('Text = "TABMP 云端开房 v4.2"', HOST)
+        self.assertIn('TABMP v4.2 云端房间', (HERE / 'PerformanceSummary.cs').read_text())
         self.assertIn('version.ProductName == "TABMP Cloud Room" && version.FileMajorPart >= 4', FORM)
         self.assertIn('{Txt.CloudRoom} v{version.FileMajorPart}.{version.FileMinorPart}', FORM)
         self.assertIn('version.FileBuildPart > 0 ? $".{version.FileBuildPart}" : ""', FORM)
 
         start = (HERE / 'cloud-host.sh').read_text()
         room = (HERE / 'try-room.sh').read_text()
-        self.assertIn('bash tabmp-check/tools/cloud-host-v410.sh ', HOST)
-        self.assertIn('bash tools/try-room-v410.sh ', start)
-        self.assertIn('bash tools/cloud-host-v410.sh collect ', room)
-        self.assertIn('pkg=tools/TABMP-catchup.7-room-v410.zip', room)
+        self.assertIn('bash tabmp-check/tools/cloud-host-v420.sh ', HOST)
+        self.assertIn('bash tools/try-room-v420.sh ', start)
+        self.assertIn('bash tools/cloud-host-v420.sh collect ', room)
+        self.assertIn('pkg=tools/TABMP-catchup.7-room-v420.zip', room)
         for source in (HOST, start, room):
             self.assertNotIn('-v401.', source)
+            self.assertNotIn('-v410.', source)
 
     def test_credential_roles_and_native_paths(self):
         self.assertIn('env["TABMP_CLOUD_ROLE"] = settings.Hosting ? "host" : "join";', FORM)
@@ -220,6 +221,7 @@ class Test {
     }
     static void TestDisplay() {
         Check(!DisplayChoices.Load(new Request()));
+        Check(!DisplayChoices.HostOriginFirst());
         Check(FpsOptions.SequenceEqual(new[] { 0, 60, 80, 90, 120 }));
         foreach (int fps in FpsOptions)
         foreach (int flags in Enumerable.Range(0,5)) {
@@ -235,6 +237,10 @@ class Test {
         Check(!DisplayChoices.Save(new Request {Compact=true, Performance=true}));
         var file=Directory.GetFiles(Root,"*",SearchOption.AllDirectories).Single();
         Check(File.ReadAllBytes(file).SequenceEqual(new byte[]{4,120,4}));
+        DisplayChoices.SaveHostRoute(true);
+        Check(DisplayChoices.HostOriginFirst() && File.ReadAllBytes(file).SequenceEqual(new byte[]{4,120,4}));
+        DisplayChoices.SaveHostRoute(false);
+        Check(!DisplayChoices.HostOriginFirst() && DisplayChoices.Load(new Request()));
         foreach (byte[] bad in new[]{new byte[]{4}, new byte[]{4,31,0}, new byte[]{4,90,7}, new byte[]{3,90,0}}) {
             File.WriteAllBytes(file,bad);
             var before = new Request { Fps=60 };

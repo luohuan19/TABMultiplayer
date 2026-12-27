@@ -242,12 +242,19 @@ public sealed partial class Session
         // Use the same scene counter as Diag. A catch-up pass is not a render.
         if (sampleAt >= 0 && now - sampleAt < 2000.0) return;
         int render = DXScene.Current.Render_Iteration;
+        // Read the display value before clearing the peak. An echo racing
+        // this boundary must not show a value above the recorded maximum.
+        double rtt = seat.RttMs;
+        double receiveGap = seat.TakeReceiveGap();
+        // A display-mode change restarts the FPS window. Still remember
+        // a latency spike from that partial window for the session report.
+        string network = ReplayClock.NativeSeat
+            ? SeatStats.NetworkWindow(seat.TakeRttPeak(), receiveGap, sampleQueue) : "";
         if (sampleAt >= 0 && render >= sampleRender)
         {
             double seconds = (now - sampleAt) / 1000.0;
             double fps = (render - sampleRender) / seconds;
             double tps = (checkedTick - sampleTick) / seconds;
-            double rtt = seat.RttMs;
             string latency = rtt < 0 ? "测量中" : $"{rtt:F0} ms";
             string cap = fpsLimit == 0 ? "" : $"  ·  上限 {fpsLimit} FPS";
             // Put() rebuilds the text image on the game thread whenever a
@@ -260,9 +267,9 @@ public sealed partial class Session
             var peak = SeatStats.Peak;
             Log.Info($"SEAT DISPLAY fps={fps:F1} tps={tps:F1} smoothFrames={Smooth.Frames - sampleSmooth} " +
                 $"maxQueue={sampleQueue} maxFrameMs={peak.Gap:F1} over50ms={SeatStats.Over50} " +
-                $"maxReceiveGapMs={seat.TakeReceiveGap():F1} rttMs={rtt:F1} fpsLimit={fpsLimit} interpolation={(ReplayClock.NativeSeat ? nativeSmooth : Cfg.Smooth)} posePeriodMs={(nativeWorld?.PeriodMs ?? displayClock.PosePeriodMs):F1} " +
+                $"maxReceiveGapMs={receiveGap:F1} rttMs={rtt:F1} fpsLimit={fpsLimit} interpolation={(ReplayClock.NativeSeat ? nativeSmooth : Cfg.Smooth)} posePeriodMs={(nativeWorld?.PeriodMs ?? displayClock.PosePeriodMs):F1} " +
                 $"seatInputs={submitted} paintRequests={paintRequests} paintsServiced={paintsServiced} verified={checkedTick + 1}/{ticket.Ticks} " +
-                SeatStats.ViewAverages() +
+                SeatStats.ViewAverages() + network +
                 (ReplayClock.NativeSeat ? SeatStats.NativeWindow(fps, tps, rtt, fpsLimit, nativeSmooth) + seat.OrderReport() : "") +
                 (peak.Gap > 33 ? " " + peak.Detail() : ""));
             if (nativeFrames != null && seatClock.ElapsedMilliseconds >= nextFrameReport)
@@ -271,7 +278,6 @@ public sealed partial class Session
                 nextFrameReport = seatClock.ElapsedMilliseconds + 15000;
             }
         }
-        else seat.TakeReceiveGap();
         sampleAt = now;
         sampleTick = checkedTick;
         sampleRender = render;

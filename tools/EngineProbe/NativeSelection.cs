@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq.Expressions;
 using System.Reflection;
 using DXVision;
 using HarmonyLib;
@@ -27,11 +28,30 @@ internal sealed class NativeSelection
     {
         internal static readonly Type Structure = G.T("ZX.Entities.Structure"),
             Selectable = G.T("ZX.Components.CSelectable");
-        internal static readonly MethodInfo Team = G.M("ZX.Entities.ZXEntity::get_Team"),
-            Upgraded = G.M("ZX.Entities.Structure::get_CreatedByUpgrading"),
-            Selected = G.M("ZX.Components.CSelectable::get_Selected"),
-            Select = G.M("ZX.Components.CSelectable::set_Selected");
-        internal static readonly object Player = Enum.Parse(Team.ReturnType, "Player");
+        internal static readonly Func<DXEntity, bool> Player = Test<DXEntity>("ZX.Entities.ZXEntity::get_Team", "Player"),
+            Upgraded = Test<DXEntity>("ZX.Entities.Structure::get_CreatedByUpgrading");
+        internal static readonly Func<DXComponent, bool> Selected = Test<DXComponent>("ZX.Components.CSelectable::get_Selected");
+        internal static readonly Action<DXComponent> Select = Setter();
+
+        // Large groups of walls can finish together. Call the game's actual
+        // accessors without boxing a team and several booleans per transfer.
+        static Func<T, bool> Test<T>(string name, string expected = null)
+        {
+            var target = Expression.Parameter(typeof(T));
+            var method = G.M(name);
+            Expression value = Expression.Call(Expression.Convert(target, method.DeclaringType), method);
+            if (expected != null)
+                value = Expression.Equal(value, Expression.Constant(Enum.Parse(method.ReturnType, expected)));
+            return Expression.Lambda<Func<T, bool>>(value, target).Compile();
+        }
+
+        static Action<DXComponent> Setter()
+        {
+            var target = Expression.Parameter(typeof(DXComponent));
+            var method = G.M("ZX.Components.CSelectable::set_Selected");
+            var call = Expression.Call(Expression.Convert(target, method.DeclaringType), method, Expression.Constant(true));
+            return Expression.Lambda<Action<DXComponent>>(call, target).Compile();
+        }
     }
 
     static void Warn(Exception error)
@@ -64,7 +84,7 @@ internal sealed class NativeSelection
     }
 
     static bool Owned(DXEntity e) => e != null && !e.Disposed && e.InScene && e.ID != 0 &&
-        Local.Structure.IsInstanceOfType(e) && Local.Player.Equals(Local.Team.Invoke(e, null));
+        Local.Structure.IsInstanceOfType(e) && Local.Player(e);
 
     sealed class Upgrade
     {
@@ -109,7 +129,7 @@ internal sealed class NativeSelection
             if ((!__state.Old.Disposed && __state.Old.InScene) || !Owned(next) || template == 0 ||
                 next.ID == __state.Id || next.CellArea != __state.Area ||
                 !ReferenceEquals(DXGame.Current.GetEntityByID(next.ID), next) ||
-                !(bool)Local.Upgraded.Invoke(next, null)) return;
+                !Local.Upgraded(next)) return;
             lock (published)
             {
                 if (publishedIds.Contains(__state.Id) || publishedIds.Contains(next.ID)) return;
@@ -166,6 +186,10 @@ internal sealed class NativeSelection
 
     readonly List<Pending> pending = new();
     readonly Dictionary<ulong, Pending> retiring = new();
+    // Bounded by MaxLinks, these buffers hold IDs only. No past entities
+    // are retained and only the validated prefix participates in a transfer.
+    Link[] links = Array.Empty<Link>();
+    readonly HashSet<ulong> ids = new();
     Dictionary<ulong, DXEntity> selection;
 
     bool SameSelection()
@@ -208,8 +232,8 @@ internal sealed class NativeSelection
         // Validate every pair before registering even one retirement.
         if (r.BaseStream.CanSeek && r.BaseStream.Length - r.BaseStream.Position < 3L * sizeof(ulong) * count)
             throw new EndOfStreamException("Incomplete native upgrade links");
-        var links = new Link[count];
-        var ids = new HashSet<ulong>();
+        if (links.Length < count) links = new Link[Math.Min(MaxLinks, Math.Max(count, links.Length * 2))];
+        ids.Clear();
         for (int i = 0; i < count; i++)
         {
             var link = new Link(r.ReadUInt64(), r.ReadUInt64(), r.ReadUInt64());
@@ -218,8 +242,9 @@ internal sealed class NativeSelection
                 throw new InvalidDataException("Invalid native upgrade link");
             links[i] = link;
         }
-        foreach (var link in links)
+        for (int i = 0; i < count; i++)
         {
+            var link = links[i];
             try
             {
                 var game = DXGame.Current;
@@ -243,7 +268,7 @@ internal sealed class NativeSelection
         try
         {
             var c = Selector(entity);
-            swap.Selected = c != null && (bool)Local.Selected.Invoke(c, null);
+            swap.Selected = c != null && Local.Selected(c);
         }
         catch (Exception error) { Warn(error); }
     }
@@ -270,11 +295,11 @@ internal sealed class NativeSelection
                 }
                 if (!swap.Selected || !Owned(next) || next.ID != swap.Link.New ||
                     next.Template?.ID != swap.Link.Template || next.CellArea != swap.Area ||
-                    !(bool)Local.Upgraded.Invoke(next, null)) continue;
+                    !Local.Upgraded(next)) continue;
                 var c = Selector(next);
-                if (c == null || (bool)Local.Selected.Invoke(c, null)) continue;
-                Local.Select.Invoke(c, new object[] { true });
-                if ((bool)Local.Selected.Invoke(c, null)) moved++;
+                if (c == null || Local.Selected(c)) continue;
+                Local.Select(c);
+                if (Local.Selected(c)) moved++;
             }
             catch (Exception error) { Warn(error); }
         }
