@@ -32,8 +32,46 @@ static partial class Program
         }
     }
 
+    static void RecoveryCommitChecks()
+    {
+        Pair((original, seat) => Pair((broken, first) => Pair((replacement, second) =>
+        {
+            // Both candidates reach the offset exchange. The first promises
+            // two replay bytes but drops after one, so it must not be reported
+            // as the last working route or advance either application cursor.
+            void Respond(TcpClient peer, bool truncate)
+            {
+                var writer = new BinaryWriter(peer.GetStream());
+                writer.Write(0L);
+                writer.Write(2L);
+                writer.Write((byte)(truncate ? 99 : 41));
+                if (truncate) peer.Client.Shutdown(SocketShutdown.Send);
+                else writer.Write((byte)42);
+            }
+            Respond(broken, true);
+            Respond(replacement, false);
+            int attempts = 0, commits = 0;
+            using var stream = new ResumeStream(seat.GetStream(), _ =>
+            {
+                Require(commits == 0 && attempts < 2);
+                return ++attempts == 1 ? first.GetStream() : second.GetStream();
+            }, native: true);
+            stream.RecoveryCompleted += () =>
+            {
+                Require(attempts == 2 && ++commits == 1 && stream.Restored == 1 && !stream.Recovering);
+                // A slow observer must not hold the writer's lock.
+                Require(Task.Run(() => stream.WriteByte(43)).Wait(3000));
+            };
+            original.Client.Shutdown(SocketShutdown.Send);
+            Require(stream.ReadByte() == 41 && stream.ReadByte() == 42 && commits == 1);
+            var received = new BinaryReader(replacement.GetStream());
+            Require(received.ReadInt64() == 0 && received.ReadInt64() == 0 && received.ReadByte() == 43);
+        })));
+    }
+
     static void RecoveryChecks()
     {
+        RecoveryCommitChecks();
         var shared = SharedRoomOrders();
         // Neither reader has consumed a complete packet when both ends close.
         // Replay must start at different byte offsets in the two directions.

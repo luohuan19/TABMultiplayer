@@ -220,6 +220,41 @@ class EdgeEntryTests(unittest.IsolatedAsyncioTestCase):
             await self.request(source=OTHER)
             self.assertTrue(self.arrivals.empty())
 
+    async def test_stalled_player_close_releases_both_listeners_before_repair(self):
+        async with asyncio.timeout(20):
+            await self.start()
+            old = self.gateway.current
+            closing = asyncio.Event()
+            server_stream = edge._server_stream
+
+            async def stall_close():
+                closing.set()
+                await asyncio.Future()  # No reply to the TLS shutdown.
+
+            async def slow_player(*args):
+                reader, writer = await server_stream(*args)
+                writer.wait_closed = stall_close
+                return reader, writer
+
+            with patch.object(edge, '_server_stream', slow_player):
+                await self.game()
+            await self.game()
+            players = [ch.task for ch in old.channels.values()]
+            self.assertEqual(len(players), 2)
+            old.writer.transport.abort()
+            await closing.wait()
+            # A fresh dial must get a refusal, not a handshake from the
+            # retiring room followed by EOF while waiting for ACCEPT.
+            for ip in (LOCAL, PRIVATE):
+                with self.assertRaises(ConnectionRefusedError):
+                    await self.dial(ip)
+            async with asyncio.timeout(.5):
+                await until(lambda: self.gateway.current is not old)
+            self.assertFalse(old.channels)
+            self.assertTrue(all(task.done() for task in players))
+            await until(lambda: self.gateway.current is not None)
+            await self.game()
+
     async def rejected(self, reader):
         try:
             self.assertEqual(await asyncio.wait_for(reader.read(1), 6), b'')

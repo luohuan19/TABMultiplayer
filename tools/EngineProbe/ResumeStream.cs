@@ -81,6 +81,7 @@ internal sealed class ResumeStream : Stream
 
     internal bool Recovering => recovering;
     internal int Restored => Volatile.Read(ref restored);
+    internal event Action RecoveryCompleted;
 
     // Called only after a fresh room handshake with the process-only key.
     // Closing the previous socket also wakes a reader on a half-open link.
@@ -284,14 +285,18 @@ internal sealed class ResumeStream : Stream
                     // even if the writer has not yet woken up to return.
                     if (writingTerminal) terminalSent = true;
                     Monitor.PulseAll(sending);
-                    return;
                 }
             }
             catch (Exception ex) when (Interrupted(ex) && !closed.IsSet)
             {
                 if (dial != null) closed.Wait(200);
+                continue;
             }
             finally { next?.Dispose(); }
+            // The active stream and both cursors are committed. Notify the
+            // reader outside the write lock and the transport retry handler.
+            RecoveryCompleted?.Invoke();
+            return;
         }
         throw new IOException("连接恢复超时，未跳过任何校验帧。");
     }

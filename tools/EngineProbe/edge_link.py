@@ -227,12 +227,16 @@ async def _bounded(operation, seconds, *, opening=False):
             await _close(job.result()[1])
 
 
-async def _close(writer):
+async def _close(writer, *, timeout=1):
     if writer is None:
         return
     writer.close()
     try:
-        await _bounded(writer.wait_closed(), 1)
+        await _bounded(writer.wait_closed(), timeout)
+    except asyncio.CancelledError:
+        # Another shutdown can interrupt a graceful close already in flight.
+        writer.transport.abort()
+        raise
     except (OSError, asyncio.TimeoutError):
         writer.transport.abort()
 
@@ -508,7 +512,7 @@ class Link:
                     raise ValueError('Unconfirmed edge channel')
                 channel.offer(block)
 
-    async def run(self):
+    async def run(self, *, listeners_own_clients=False):
         jobs = [asyncio.create_task(self.receive()), asyncio.create_task(self.pulse())]
         try:
             done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
@@ -517,8 +521,12 @@ class Link:
         finally:
             self.stopping = True
             await _cancel(jobs)
-            await _cancel(ch.task for ch in self.channels.values())
-            self.channels.clear()
+            # The gateway must retire both listeners before waiting for any
+            # player's TLS shutdown. Their accept tasks own every client,
+            # including those still in the middle of a handshake.
+            if not listeners_own_clients:
+                await _cancel(ch.task for ch in self.channels.values())
+                self.channels.clear()
             if self.engine:
                 self.downstream.sample()
                 note(f'sessions={self.connections} raw={self.raw} encoded={self.encoded}')
@@ -577,6 +585,7 @@ class Listener:
 
     async def serve(self, client):
         writer = None
+        close_timeout = 1
         try:
             if self.entry is not None and await _bounded(_is_entry(client), 5):
                 reader, writer = await _bounded(asyncio.open_connection(sock=client), 3, opening=True)
@@ -585,13 +594,19 @@ class Listener:
             else:
                 reader, writer = await _server_stream(client, self.context)
                 await self.handler(reader, writer)
+        except asyncio.CancelledError:
+            # A cancelled player must not hold up the next engine pairing.
+            # Keep normal closes and the paired control listener unchanged.
+            if self.peer is None:
+                close_timeout = .1
+            raise
         except EXCEPTIONS:
             pass
         finally:
             if writer is None:
                 client.close()
             else:
-                await _close(writer)
+                await _close(writer, timeout=close_timeout)
 
     def retired(self, task):
         self.active.discard(task)
@@ -693,7 +708,7 @@ class Gateway:
             writer.write(ACCEPT)
             await _bounded(writer.drain(), 3)
             note('room ready')
-            jobs.append(asyncio.create_task(mux.run()))
+            jobs.append(asyncio.create_task(mux.run(listeners_own_clients=True)))
             done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
@@ -701,9 +716,11 @@ class Gateway:
             mux.stopping = True
             for listener in listeners:
                 listener.socket.close()
-            await _cancel(jobs)
-            self.current = None
-            note('room closed')
+            try:
+                await _cancel(jobs)
+            finally:
+                self.current = None
+                note('room closed')
 
     async def serve(self):
         cfg = self.identity.profile

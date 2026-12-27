@@ -177,19 +177,24 @@ internal static class ViewDeltaTests
         }
     }
 
-    static byte[] Motion(Snapshot previous, Snapshot current)
+    const uint PredictedMagic = 0x33564d54u;
+
+    static byte[] Motion(Snapshot previous, Snapshot current, ViewDelta.MotionHistory history = null)
     {
         using var bytes = new MemoryStream();
         using var w = new BinaryWriter(bytes);
         w.Write((byte)0xc3); // unaligned length and payload
-        ViewDelta.WriteMotionFramed(w, previous, current);
+        if (history == null) ViewDelta.WriteMotionFramed(w, previous, current);
+        else history.WriteFramed(w, previous, current);
         w.Write(0x12345678);
         var data = bytes.ToArray();
         int length = BitConverter.ToInt32(data, 1);
         Check(data.Length == 5 + length + 4 && data[0] == 0xc3 &&
               BitConverter.ToInt32(data, data.Length - 4) == 0x12345678, "motion framing");
+        uint magic = BitConverter.ToUInt32(data, 5);
         Check(length >= 40 && (length & 3) == 0 &&
-              BitConverter.ToUInt32(data, 5) == (previous == null ? 0x31564d54u : 0x32564d54u), "motion header");
+              (previous == null ? magic == 0x31564d54u :
+               magic == 0x32564d54u || (history != null && magic == PredictedMagic)), "motion header");
         var packet = data[5..^4];
         if (previous == null) Check(packet.SequenceEqual(ViewDelta.Encode(null, current)), "changed TMV1 keyframe");
         return packet;
@@ -388,15 +393,20 @@ internal static class ViewDeltaTests
     {
         var live = new ViewDelta.Reader();
         var legacy = new ViewDelta.Reader();
+        var history = new ViewDelta.MotionHistory();
+        var adaptive = new ViewDelta.Reader();
         Snapshot previous = null;
         void Publish(Snapshot next, bool dense = false)
         {
             var original = ViewDelta.Encode(previous, next);
             var packet = Motion(previous, next);
+            var selected = Motion(previous, next, history);
             legacy.Apply(original);
             live.ApplyMotion(packet, 0, packet.Length);
+            adaptive.ApplyMotion(selected, 0, selected.Length);
             Match(legacy, next);
             Match(live, next);
+            Match(adaptive, next);
             if (dense) Check(packet.Length * 4 < original.Length * 3, "dense motion saved less than 25%");
             previous = next;
         }
@@ -440,6 +450,131 @@ internal static class ViewDeltaTests
         for (int tick = 64; tick < 192; ++tick) Publish(Frame(tick, rows));
         rows[^1].X ^= 1;
         Publish(Frame(192, rows));
+    }
+
+    // Five different displacements repeat. Insertions shift the indices of
+    // the moving rows and type changes reuse IDs while the predictor is live.
+    static Snapshot Periodic(int step)
+    {
+        uint[] phase = { 0, 2200, 1300, 5300, 2700 };
+        uint[] edge = { 0x80000000, 0, 1, 0x7f7fffff, 0xff7fffff, 0x007fffff, 0x00800000 };
+        var rows = new List<Row>();
+        if (step >= 7 && step < 10) rows.Add(Unit(0, int.MinValue, 0x80000001));
+        for (int i = 1; i <= 1024; ++i)
+        {
+            if (i == 127 && step >= 8 && step < 12) continue;
+            uint d = phase[(i + step) % 5] * (uint)(1 + i % 7);
+            int type = i == 512 && step >= 9 && step < 14 ? -1 : i % 3;
+            rows.Add(Unit((ulong)i, type, 0x42800000u + d, 0x42000000u - d));
+        }
+        rows.Add(Unit(ulong.MaxValue, 3, edge[step % edge.Length], edge[(step + 1) % edge.Length]));
+        return Frame(826 + step, rows.ToArray());
+    }
+
+    static void MotionHistoryGuard()
+    {
+        // With zero displacements the same payload and hash are correct
+        // under both magics. Only the history check can reject a premature
+        // TMV3. A later key must invalidate even a fully primed reader.
+        var reader = new ViewDelta.Reader();
+        foreach (int start in new[] { 42, 99 })
+        {
+            var previous = Frame(start, Unit(1));
+            var key = Motion(null, previous);
+            reader.ApplyMotion(key, 0, key.Length);
+            for (int known = 0; known <= 5; known++)
+            {
+                var next = Frame(previous.Tick + 1, Unit(1));
+                var packet = Motion(previous, next);
+                packet[3] = (byte)'3';
+                if (known < 5)
+                {
+                    Reject(() => reader.ApplyMotion(packet, 0, packet.Length));
+                    Match(reader, previous);
+                    packet[3] = (byte)'2';
+                }
+                reader.ApplyMotion(packet, 0, packet.Length);
+                Match(reader, next);
+                previous = next;
+            }
+        }
+    }
+
+    static void MotionPrediction()
+    {
+        var history = new ViewDelta.MotionHistory();
+        var live = new ViewDelta.Reader();
+        var returning = new ViewDelta.Reader();
+        var fresh = new ViewDelta.Reader();
+        Snapshot previous = null;
+        const int checkpoint = 13;
+        for (int step = 0; step < 36; step++)
+        {
+            var next = step == 26 ? Frame(previous.Tick + 1, previous.Buf[..previous.Count]) : Periodic(step);
+            var old = Motion(previous, next);
+            var packet = Motion(previous, next, history);
+            if (step <= 5 || (step > checkpoint && step <= checkpoint + 5) || step == 26)
+                Check(packet.SequenceEqual(old), "incompatible warm-up or stationary frame at " + step);
+            if (step == 6 || step == 9 || step == checkpoint + 6 || step == 35)
+                Check(BitConverter.ToUInt32(packet, 0) == PredictedMagic && packet.Length < old.Length,
+                      "five-step displacement not used at " + step);
+
+            if (step == 6)
+            {
+                // A valid packet with the right baseline but no history.
+                var cold = new ViewDelta.Reader();
+                var key = Motion(null, previous);
+                cold.ApplyMotion(key, 0, key.Length);
+                Reject(() => cold.ApplyMotion(packet, 0, packet.Length));
+                Match(cold, previous);
+                cold.ApplyMotion(old, 0, old.Length);
+                Match(cold, next);
+            }
+
+            if (step == 9)
+            {
+                // A late hash failure must not consume a history slot. Retry
+                // the intact packet and verify the next full cycle as well.
+                var rows = live.Rows;
+                Reject(() => live.Apply(packet));
+                Reject(() => live.ApplyMotion(packet, 0, packet.Length - 4));
+                var bad = (byte[])packet.Clone();
+                bad[40] ^= 1;
+                Reject(() => live.ApplyMotion(bad, 0, bad.Length));
+                bad[40] ^= 1;
+                bad[28] ^= 1;
+                Reject(() => live.ApplyMotion(bad, 0, bad.Length));
+                Check(ReferenceEquals(rows, live.Rows) && !live.IsKeyframe, "failed prediction published rows");
+                Match(live, previous);
+            }
+
+            live.ApplyMotion(packet, 0, packet.Length);
+            Match(live, next);
+            if (step < 9 || step > checkpoint)
+            {
+                returning.ApplyMotion(packet, 0, packet.Length);
+                Match(returning, next);
+            }
+            if (step == checkpoint)
+            {
+                // Only the arriving seats receive this key. The uninterrupted
+                // seat must decode the same subsequent stream as both of them.
+                var key = Motion(null, next, history);
+                foreach (var reader in new[] { returning, fresh })
+                {
+                    reader.ApplyMotion(key, 0, key.Length);
+                    Check(reader.IsKeyframe, "return checkpoint not reported");
+                    Match(reader, next);
+                }
+            }
+            if (step > checkpoint)
+            {
+                fresh.ApplyMotion(packet, 0, packet.Length);
+                Match(fresh, next);
+            }
+            if (previous != null) Array.Clear(previous.Buf); // recycled by the producer
+            previous = next;
+        }
     }
 
     static void Poses()
@@ -602,6 +737,8 @@ internal static class ViewDeltaTests
         MotionRecovery();
         MotionRuns();
         MotionTraffic();
+        MotionHistoryGuard();
+        MotionPrediction();
         Poses();
         Sequence();
         SparseMovement();

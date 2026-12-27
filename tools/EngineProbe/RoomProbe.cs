@@ -140,6 +140,10 @@ namespace TABMP.MP
             }
         }
 
+        // Only EOF at the distribution ACK can indicate a stale gateway.
+        // An EOF during TLS or an inner room exchange is not this signal.
+        internal sealed class EdgeAckEofException : EndOfStreamException { }
+
         internal SslStream Protect(NetworkStream stream, int timeoutMs, Action<string> stage = null)
         {
             var watch = Stopwatch.StartNew();
@@ -155,8 +159,10 @@ namespace TABMP.MP
                 if (Overlay != null)
                 {
                     stage?.Invoke("等候分发节点确认");
-                    if (RoomProbe.Read(tls, 1, watch, timeoutMs)[0] != 0xA5)
-                        throw new IOException("分发节点未就绪。");
+                    tls.ReadTimeout = RoomProbe.Remaining(watch, timeoutMs);
+                    int ack = tls.ReadByte();
+                    if (ack < 0) throw new EdgeAckEofException();
+                    if (ack != 0xA5) throw new IOException("分发节点未就绪。");
                 }
                 return tls;
             }
@@ -341,11 +347,13 @@ namespace TABMP.MP
                         throw new ObjectDisposedException(nameof(TcpClient));
                     }
                     attempt.Close();
-                    // A backhaul reconnect briefly closes both listeners.
+                    // A backhaul reconnect can close a listener or retire a
+                    // gateway just before it acknowledges the outer preamble.
                     // Give the known route one chance after re-pairing, with
                     // the wait and both dials charged to the same edge budget.
                     if (index == 0 && canRetry && watch.ElapsedMilliseconds < 500 &&
-                        ex is SocketException refused && refused.SocketErrorCode == SocketError.ConnectionRefused)
+                        (ex is PublicRoom.EdgeAckEofException ||
+                         ex is SocketException refused && refused.SocketErrorCode == SocketError.ConnectionRefused))
                     {
                         canRetry = false;
                         stage?.Invoke("等候分发节点恢复");

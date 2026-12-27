@@ -20,7 +20,7 @@ namespace TABMP.MP;
 // from the scene. The separate browser reader never receives this stream.
 internal sealed class NativeWorld
 {
-    internal const int Version = 0x43564154; // TAV revision 12, inn offers and additional model details
+    internal const int Version = 0x44564154; // TAV revision 13, optional TMV3 motion residuals
     const int Lifetime = 1, Shape = 2, Appearance = 4, Queue = 8;
     const int MaxRaw = 16 * 1024 * 1024;
     const int MaxRetainedRaw = NativePacket.MaxPacketBytes;
@@ -43,6 +43,7 @@ internal sealed class NativeWorld
     readonly NativeEvents events;
     readonly NativeEffects effects;
     readonly ViewDelta.Reader reader = new ViewDelta.Reader();
+    readonly ViewDelta.MotionHistory motion = new ViewDelta.MotionHistory();
     byte[] unpackBuffer = Array.Empty<byte>();
     readonly MemoryStream output = new MemoryStream(65536);
     readonly BinaryWriter frameWriter;
@@ -396,7 +397,7 @@ internal sealed class NativeWorld
         writer.Write(game.GameTime);
         writer.Write(game.IAIteration);
         writer.Write(SimContext.NextId);
-        ViewDelta.WriteMotionFramed(writer, tick == 0 ? null : projected ?? Checksum.Get(tick - 1), state);
+        motion.WriteFramed(writer, tick == 0 ? null : projected ?? Checksum.Get(tick - 1), state);
         // A projected baseline must survive both the next delta and any
         // rejoin in between. Recycle only our own buffer, after encoding.
         var prior = projected;
@@ -493,7 +494,7 @@ internal sealed class NativeWorld
         w.Write(game.IAIteration);
         w.Write(SimContext.NextId);
         w.Write(Mayors.RoundForCheckpoint - (Mayors.RoomRound == 0 ? 0 : 1));
-        ViewDelta.WriteMotionFramed(w, null, state);
+        motion.WriteFramed(w, null, state);
         var full = new NativeColony();
         full.Write(w, last);
         if (full.Digest != colony.Digest) throw new InvalidDataException("Unstable colony checkpoint");

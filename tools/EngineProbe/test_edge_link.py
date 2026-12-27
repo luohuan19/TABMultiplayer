@@ -415,6 +415,29 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_prompt_stop(running)
         self.assertTrue(link.stopping)
 
+    async def test_second_cancellation_aborts_a_closing_player(self):
+        active, closing = asyncio.Event(), asyncio.Event()
+        writer = Writer()
+
+        async def play(*_):
+            active.set()
+            await asyncio.Future()
+
+        async def slow_close():
+            closing.set()
+            await asyncio.Future()
+
+        writer.wait_closed = slow_close
+        listener = SimpleNamespace(entry=None, context=None, peer=None, handler=play)
+        with patch.object(edge, '_server_stream', return_value=(asyncio.StreamReader(), writer)):
+            player = asyncio.create_task(edge.Listener.serve(listener, None))
+            await until(active.is_set)
+            player.cancel()  # The room lost its backhaul.
+            await until(closing.is_set)
+            player.cancel()  # The service also stopped during TLS shutdown.
+            await self.assert_prompt_stop(player)
+        self.assertTrue(writer.closed and writer.abort_called)
+
     async def test_seat_cancel_as_last_write_drains(self):
         class LastWrite(Writer):
             async def drain(self):

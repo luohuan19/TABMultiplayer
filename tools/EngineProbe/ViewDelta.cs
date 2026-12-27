@@ -11,6 +11,7 @@ internal static class ViewDelta
 {
     const uint Magic = 0x31564d54; // TMV1, little endian
     const uint MotionMagic = 0x32564d54; // TMV2, native deltas only
+    const uint CycleMagic = 0x33564d54; // TMV3, residual against motion five updates ago
     const int Header = 40;
     internal const int MaxRows = 262144;
     internal const int MaxBytes = 8 * 1024 * 1024;
@@ -104,17 +105,20 @@ internal static class ViewDelta
     internal static void WriteMotionFramed(BinaryWriter w, Snapshot previous, Snapshot current) =>
         WriteFramed(w, previous, current, previous != null);
 
-    static void WriteFramed(BinaryWriter w, Snapshot previous, Snapshot current, bool motion)
+    static void WriteFramed(BinaryWriter w, Snapshot previous, Snapshot current, bool motion,
+                            MotionHistory history = null)
     {
         Validate(previous, current);
+        bool cycle = history != null && previous != null && history.Prepare(previous, current);
         var stream = w.BaseStream;
         long prefix = stream.Position;
         w.Write(0);
-        Write(w, previous, current, motion);
+        Write(w, previous, current, motion, cycle ? history : null);
         long end = stream.Position;
         stream.Position = prefix;
         w.Write(checked((int)(end - prefix - sizeof(int))));
         stream.Position = end;
+        history?.Commit(current.Tick, current.EntityHash, previous == null);
     }
 
     static void Validate(Snapshot previous, Snapshot current)
@@ -125,10 +129,11 @@ internal static class ViewDelta
                   Hash(previous.Buf, previous.Count) == previous.EntityHash);
     }
 
-    static void Write(BinaryWriter w, Snapshot previous, Snapshot current, bool motion = false)
+    static void Write(BinaryWriter w, Snapshot previous, Snapshot current, bool motion = false,
+                      MotionHistory cycle = null)
     {
         long start = w.BaseStream.Position;
-        w.Write(motion ? MotionMagic : Magic);
+        w.Write(cycle != null ? CycleMagic : motion ? MotionMagic : Magic);
         w.Write(current.Tick);
         w.Write(previous?.Tick ?? -1L);
         w.Write(previous?.EntityHash ?? 0UL);
@@ -139,7 +144,7 @@ internal static class ViewDelta
             for (int i = 0; i < current.Count; i++) WriteRow(w, current.Buf[i]);
         }
         else if (motion)
-            WriteMotion(w, previous, current);
+            WriteMotion(w, previous, current, cycle);
         else
         {
             int source = 0, target = 0;
@@ -267,7 +272,117 @@ internal static class ViewDelta
         internal bool ZeroPadding => pending == 0;
     }
 
-    static void WriteMotion(BinaryWriter w, Snapshot previous, Snapshot current)
+    // A physical update spans 2.5 world ticks. For many actors the exact
+    // change in the position bits repeats every five ticks. TMV3 uses that
+    // change as a coding baseline only. No position is displayed or published
+    // until its complete residual has been applied and the row hash verified.
+    internal sealed class MotionHistory
+    {
+        const int Period = 5;
+        struct Shift { internal uint X, Y; }
+        struct Trail { internal Shift A, B, C, D, E; }
+        Trail[] prior = Array.Empty<Trail>(), next = Array.Empty<Trail>();
+        int depth;
+        long tick = -1;
+        ulong hash;
+
+        // Insert/remove costs are identical. They still break a copy run.
+        struct Cost
+        {
+            int bits, copies;
+            internal int Size => bits + Math.Min(copies, 25);
+            internal void Break() { bits = Size; copies = 0; }
+            internal void Add(uint x, uint y)
+            {
+                if ((x | y) == 0) { copies++; return; }
+                Break();
+                int code = Code(Zig(unchecked((int)x)) | Zig(unchecked((int)y)));
+                bits += 5 + 2 * (code < 14 ? code : code == 14 ? 16 : 32);
+            }
+        }
+
+        internal void WriteFramed(BinaryWriter w, Snapshot previous, Snapshot current) =>
+            ViewDelta.WriteFramed(w, previous, current, previous != null, this);
+
+        internal bool Ready => depth == Period;
+
+        internal bool Prepare(Snapshot previous, Snapshot current)
+        {
+            if (tick != previous.Tick || hash != previous.EntityHash) depth = 0;
+            return Capture(previous.Buf, previous.Count, current.Buf, current.Count, Ready);
+        }
+
+        // Remap the trails in the same sorted order as the rows. Never keep
+        // references to the game's pooled snapshots. A birth or type change
+        // has zero history even if another actor formerly occupied this index.
+        internal bool Capture(Row[] before, int n, Row[] after, int m, bool compare)
+        {
+            if (next.Length < m) next = new Trail[Math.Min(MaxRows, Math.Max(m, next.Length * 2))];
+            Cost raw = default, residual = default;
+            int i = 0;
+            for (int j = 0; j < m; j++)
+            {
+                ref Row row = ref after[j];
+                if (i < n && before[i].Id < row.Id)
+                {
+                    raw.Break();
+                    residual.Break();
+                    do { i++; } while (i < n && before[i].Id < row.Id);
+                }
+                if (i == n || before[i].Id != row.Id || before[i].Type != row.Type)
+                {
+                    raw.Break();
+                    residual.Break();
+                    next[j] = default;
+                    continue;
+                }
+                ref Row old = ref before[i];
+                uint x = unchecked(row.X - old.X), y = unchecked(row.Y - old.Y);
+                ref Trail dest = ref next[j];
+                if (depth == 0) dest = default;
+                else
+                {
+                    ref Trail p = ref prior[i];
+                    dest.A = p.B;
+                    dest.B = p.C;
+                    dest.C = p.D;
+                    dest.D = p.E;
+                    if (compare)
+                    {
+                        raw.Add(x, y);
+                        residual.Add(unchecked(x - p.A.X), unchecked(y - p.A.Y));
+                    }
+                }
+                dest.E.X = x;
+                dest.E.Y = y;
+                i++;
+            }
+            // Save at least one complete word regardless of final padding.
+            return compare && raw.Size - residual.Size >= 32;
+        }
+
+        internal void Commit(long t, ulong h, bool key)
+        {
+            tick = t;
+            hash = h;
+            // A return checkpoint is sent only to the returning seats.
+            // Five ordinary deltas rebuild the same history for everyone.
+            if (key) { depth = 0; return; }
+            var temp = prior;
+            prior = next;
+            next = temp;
+            if (depth < Period) depth++;
+        }
+
+        internal Row Predict(Row row, int i)
+        {
+            row.X = unchecked(row.X + prior[i].A.X);
+            row.Y = unchecked(row.Y + prior[i].A.Y);
+            return row;
+        }
+    }
+
+    static void WriteMotion(BinaryWriter w, Snapshot previous, Snapshot current, MotionHistory cycle)
     {
         Bits bits = default;
         int source = 0, target = 0, copies = 0;
@@ -297,7 +412,9 @@ internal static class ViewDelta
                 bits.Put(w, row.Y, 32);
                 continue;
             }
-            ref Row old = ref previous.Buf[source++];
+            Row old = previous.Buf[source];
+            if (cycle != null) old = cycle.Predict(old, source);
+            source++;
             uint x = Zig(unchecked((int)(row.X - old.X)));
             uint y = Zig(unchecked((int)(row.Y - old.Y)));
             if ((x | y) == 0) { copies++; continue; }
@@ -321,6 +438,7 @@ internal static class ViewDelta
 
     internal sealed class Reader
     {
+        readonly MotionHistory history = new MotionHistory();
         internal long Tick { get; private set; } = -1;
         internal bool IsKeyframe { get; private set; }
         internal ulong EntityHash { get; private set; }
@@ -360,7 +478,7 @@ internal static class ViewDelta
                 {
                     Check(Tick >= 0 && previous == Tick && previous == tick - 1 && basis == EntityHash);
                     if (motion)
-                        Check(magic == MotionMagic && (length & 3) == 0 &&
+                        Check((magic == MotionMagic || (magic == CycleMagic && history.Ready)) && (length & 3) == 0 &&
                               count <= Count + (length - Header) * 8 / 167);
                     else
                         Check(magic == Magic && count <= Count + (length - Header) / 21);
@@ -371,13 +489,15 @@ internal static class ViewDelta
                 if (key)
                     for (int i = 0; i < count; i++) scratch[i] = ReadRow(r);
                 else if (motion)
-                    ReadMotion(r, count);
+                    ReadMotion(r, count, magic == CycleMagic);
                 else
                     ReadChanges(r, count);
                 Check(r.BaseStream.Position == length && Hash(scratch, count) == expected);
 
                 // Publish only a complete, verified buffer. A corrupt delta
                 // leaves both the current frame and its recovery point intact.
+                if (motion && !key) history.Capture(Rows, Count, scratch, count, false);
+                history.Commit(tick, expected, key || !motion);
                 var old = Rows;
                 Rows = scratch;
                 scratch = old;
@@ -392,7 +512,9 @@ internal static class ViewDelta
             }
         }
 
-        void ReadMotion(BinaryReader r, int count)
+        Row Basis(int index, bool cycle) => cycle ? history.Predict(Rows[index], index) : Rows[index];
+
+        void ReadMotion(BinaryReader r, int count, bool cycle)
         {
             Bits bits = default;
             int source = 0, target = 0;
@@ -401,7 +523,7 @@ internal static class ViewDelta
                 if (bits.Get(r, 1) == 0)
                 {
                     Check(source < Count && target < count);
-                    scratch[target++] = Rows[source++];
+                    scratch[target++] = Basis(source++, cycle);
                     continue;
                 }
                 int code = (int)bits.Get(r, 4);
@@ -411,7 +533,7 @@ internal static class ViewDelta
                     int width = code < 14 ? code : code == 14 ? 16 : 32;
                     uint x = bits.Get(r, width), y = bits.Get(r, width);
                     Check(Code(x | y) == code);
-                    var row = Rows[source++];
+                    var row = Basis(source++, cycle);
                     row.X = unchecked(row.X + Unzig(x));
                     row.Y = unchecked(row.Y + Unzig(y));
                     scratch[target++] = row;
@@ -422,7 +544,9 @@ internal static class ViewDelta
                     case 0:
                         int n = (int)bits.Get(r, 18) + 1;
                         Check(n > 25 && n <= Count - source && n <= count - target);
-                        Array.Copy(Rows, source, scratch, target, n);
+                        if (cycle)
+                            for (int k = 0; k < n; k++) scratch[target + k] = Basis(source + k, true);
+                        else Array.Copy(Rows, source, scratch, target, n);
                         source += n;
                         target += n;
                         break;

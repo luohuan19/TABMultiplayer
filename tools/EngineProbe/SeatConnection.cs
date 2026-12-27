@@ -330,7 +330,7 @@ internal sealed class SeatConnection : IDisposable
         }) { IsBackground = true }.Start();
     }
 
-    Stream OpenTransport(int timeout, out IPAddress selectedEdge, IPAddress previousEdge = null)
+    Stream OpenTransport(int timeout, out string route, out IPAddress selectedEdge, IPAddress previousEdge = null)
     {
         // Both the initial dial and a replacement belong to the sole reader.
         // Close must be able to stop whichever socket is currently in use.
@@ -340,17 +340,24 @@ internal sealed class SeatConnection : IDisposable
             Interlocked.Exchange(ref socket, null)?.Close();
             throw new ObjectDisposedException(nameof(SeatConnection));
         }
-        var stream = RoomProbe.ConnectSeat(ref socket, ticket.Address, ticket.Port, timeout,
-            ticket.Gateway, out string route, out selectedEdge, previousEdge);
-#if !NET8_0_OR_GREATER
-        Log.Info("SEAT ROUTE " + route);
-#endif
-        return stream;
+        return RoomProbe.ConnectSeat(ref socket, ticket.Address, ticket.Port, timeout,
+            ticket.Gateway, out route, out selectedEdge, previousEdge);
     }
 
     void Read(ulong seed, byte[] digest, bool recover, Action<Guid> retain)
     {
-        var stream = OpenTransport(10000, out var lastEdge);
+        // Only this reader dials. A candidate may fail even after the room
+        // accepts its proof, so keep the last working edge until replay commits.
+        IPAddress lastEdge = null;
+        var stream = OpenTransport(10000, out var route, out var candidateEdge);
+        void CommitRoute()
+        {
+            lastEdge = candidateEdge;
+#if !NET8_0_OR_GREATER
+            Log.Info("SEAT ROUTE " + route);
+#endif
+        }
+
         // Both threads must retain the same TLS stream through the final ACK,
         // which is sent after this reader has received the last frame.
         Interlocked.Exchange(ref transport, stream);
@@ -375,11 +382,10 @@ internal sealed class SeatConnection : IDisposable
                 try
                 {
                     var watch = Stopwatch.StartNew();
-                    connected = OpenTransport(timeout, out var candidateEdge, native ? lastEdge : null);
+                    connected = OpenTransport(timeout, out route, out candidateEdge, native ? lastEdge : null);
                     RoomProbe.Authenticate(connected, key, ticket.Slot, ticket.Players, ticket.Ticks,
                         typeof(AuthorityWire).Module.ModuleVersionId, seed, digest, RoomProbe.Remaining(watch, timeout),
                         nativeResume: native);
-                    lastEdge = candidateEdge;
                     return connected;
                 }
                 catch
@@ -408,6 +414,10 @@ internal sealed class SeatConnection : IDisposable
             first = NativeReturns.ReadHeader(reader, key, AuthorityWire.Bound(ticket.Ticks), out checkpointHash,
                 out sequence, out request, out pausedAtStart, out voted);
         }
+        // A reconnect while reading the signed return header must not be
+        // reported until the entire header has also passed validation.
+        CommitRoute();
+        if (stream is ResumeStream resumable) resumable.RecoveryCompleted += CommitRoute;
         long last = 0;
         Action<int, int, int, uint> heartbeat = (round, voted, active, serial) =>
         {

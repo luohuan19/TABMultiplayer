@@ -67,6 +67,14 @@ static partial class Program
             var responses = new List<Task>();
             var socket = new TcpClient(AddressFamily.InterNetwork);
             var clock = Stopwatch.StartNew();
+            int waits = 0;
+            void Stage(string stage)
+            {
+                if (stage != "等候分发节点恢复") return;
+                ++waits;
+                // A null expected route means the game exits during this wait.
+                if (expectedRoute == null) Interlocked.Exchange(ref socket, null)?.Close();
+            }
             Task Dial(TcpClient current, IPAddress address, int port)
             {
                 Require(ReferenceEquals(socket, current));
@@ -80,6 +88,7 @@ static partial class Program
                 string step = steps[index].Result;
                 if (step == "timeout") return new TaskCompletionSource<bool>().Task;
                 if (step == "refused") throw new SocketException((int)SocketError.ConnectionRefused);
+                if (step == "dial eof") throw new EndOfStreamException();
                 responses.Add(Task.Run(() =>
                 {
                     using var server = listener.AcceptTcpClient();
@@ -100,7 +109,11 @@ static partial class Program
                     var token = new byte[32];
                     stream.ReadExactly(token);
                     Require(token.AsSpan().SequenceEqual(direct ? primaryPass : pass));
-                    if (step == "closed") return;
+                    if (step == "closed")
+                    {
+                        stream.ShutdownAsync().GetAwaiter().GetResult();
+                        return;
+                    }
                     if (step == "silent")
                     {
                         // The edge accepted TLS but never established its
@@ -125,8 +138,9 @@ static partial class Program
             try
             {
                 using var transport = RoomProbe.ConnectSeat(ref socket, gateway.Address, gateway.Port, timeout,
-                    gateway, out string selected, out var selectedEdge, previous, connect: Dial);
+                    gateway, out string selected, out var selectedEdge, previous, Stage, Dial);
                 Require(selected == expectedRoute && attempts.Count == steps.Length);
+                Require(waits == (steps.Length > 1 && steps[1].Address.Equals(steps[0].Address) ? 1 : 0));
                 var last = steps[steps.Length - 1].Address;
                 Require(last.Equals(origin) ? selectedEdge == null : last.Equals(selectedEdge));
                 Require(ReferenceEquals(socket, attempts[steps.Length - 1]) && socket.Connected);
@@ -135,26 +149,38 @@ static partial class Program
                 transport.WriteByte(27);
                 Require(transport.ReadByte() == 73 && Task.WaitAll(responses.ToArray(), 5000));
             }
-            finally { socket.Close(); }
+            catch (ObjectDisposedException) when (expectedRoute == null)
+            {
+                Require(socket == null && attempts.Count == 1 && waits == 1 && Task.WaitAll(responses.ToArray(), 5000));
+            }
+            finally { socket?.Close(); }
         }
         Exercise(null, 3000, "公网分发", (front, "ready"));
         Exercise(null, 3000, "NetBird 分发", (front, "timeout"), (mesh, "ready"));
         Exercise(null, 3000, "NetBird 分发", (front, "wrong pin"), (mesh, "ready"));
+        Exercise(null, 3000, "NetBird 分发", (front, "closed"), (mesh, "ready"));
         Exercise(null, 3000, "公网直连（已回退）", (front, "not ready"), (mesh, "closed"), (origin, "ready"));
         Exercise(null, 3000, "公网直连（已回退）", (front, "silent"), (mesh, "refused"), (origin, "ready"));
         Exercise(null, 3000, "公网直连（已回退）", (front, "refused"), (mesh, "refused"), (origin, "ready"));
 
         // A live seat can survive the pairing interval without moving every
         // player onto the original host's upload. Never wait for an unknown
-        // address, retry a TLS exchange or spend the reserved direct budget.
+        // address, retry a TLS failure or spend the reserved direct budget.
         Exercise(front, 3000, "公网分发", (front, "refused"), (front, "ready"));
         Exercise(mesh, 3000, "NetBird 分发", (mesh, "refused"), (mesh, "ready"));
+        Exercise(front, 3000, "公网分发", (front, "closed"), (front, "ready"));
+        Exercise(mesh, 3000, "NetBird 分发", (mesh, "closed"), (mesh, "ready"));
+        Exercise(front, 3000, "NetBird 分发", (front, "closed"), (front, "closed"), (mesh, "ready"));
+        Exercise(front, 3000, "公网直连（已回退）", (front, "closed"), (front, "refused"),
+            (mesh, "closed"), (origin, "ready"));
         Exercise(mesh, 3000, "公网分发", (mesh, "refused"), (mesh, "refused"), (front, "ready"));
         Exercise(front, 3000, "公网直连（已回退）", (front, "refused"), (front, "timeout"),
             (mesh, "refused"), (origin, "ready"));
         Exercise(front, 1400, "公网直连（已回退）", (front, "refused"), (mesh, "refused"), (origin, "ready"));
+        Exercise(front, 1400, "NetBird 分发", (front, "closed"), (mesh, "ready"));
         Exercise(IPAddress.Loopback, 3000, "NetBird 分发", (front, "refused"), (mesh, "ready"));
         Exercise(front, 3000, "NetBird 分发", (front, "wrong pin"), (mesh, "ready"));
+        Exercise(front, 3000, "NetBird 分发", (front, "dial eof"), (mesh, "ready"));
         Exercise(mesh, 3000, "公网分发", (mesh, "not ready"), (front, "ready"));
 
         // A game closing while a relay attempt is in flight must not
@@ -173,26 +199,10 @@ static partial class Program
         }
         catch (ObjectDisposedException) { Require(cancelled == null); }
 
-        // Cancellation after refusal, while waiting for re-pairing, owns
+        // Cancellation after refusal or ACK EOF, while waiting for re-pairing, owns
         // the newly allocated socket and must prevent even a second dial.
-        cancelled = new TcpClient(AddressFamily.InterNetwork);
-        int calls = 0;
-        Task Refuse(TcpClient current, IPAddress address, int port)
-        {
-            Require(++calls == 1 && ReferenceEquals(current, cancelled) && address.Equals(mesh));
-            throw new SocketException((int)SocketError.ConnectionRefused);
-        }
-        void CancelWait(string stage)
-        {
-            if (calls == 1) Interlocked.Exchange(ref cancelled, null)?.Close();
-        }
-        try
-        {
-            RoomProbe.ConnectSeat(ref cancelled, gateway.Address, gateway.Port, 3000, gateway,
-                out _, out _, mesh, CancelWait, Refuse);
-            throw new Exception("Cancelled game retried after refusal");
-        }
-        catch (ObjectDisposedException) { Require(cancelled == null && calls == 1); }
+        Exercise(mesh, 3000, null, (mesh, "refused"));
+        Exercise(front, 3000, null, (front, "closed"));
         return gateway;
     }
 }
