@@ -144,8 +144,12 @@ namespace TABMP.MP
         // An EOF during TLS or an inner room exchange is not this signal.
         internal sealed class EdgeAckEofException : EndOfStreamException { }
 
-        internal SslStream Protect(NetworkStream stream, int timeoutMs, Action<string> stage = null)
+        internal SslStream Protect(NetworkStream stream, int timeoutMs, Action<string> stage = null,
+                                   Action<byte[]> grant = null, byte[] attach = null)
         {
+            bool repair = grant != null || attach != null;
+            if (repair && (Overlay == null || attach != null && (attach.Length != 32 || grant != null)))
+                throw new InvalidOperationException("Invalid distribution mode");
             var watch = Stopwatch.StartNew();
             var tls = new SslStream(stream, false, Pinned);
             try
@@ -155,7 +159,15 @@ namespace TABMP.MP
                 RoomProbe.WaitFor(handshake, RoomProbe.Remaining(watch, timeoutMs), "公网房间 TLS 握手超时。");
                 stage?.Invoke("发送公网通行凭证");
                 tls.WriteTimeout = RoomProbe.Remaining(watch, timeoutMs);
-                tls.Write(pass, 0, pass.Length);
+                if (repair)
+                {
+                    var hello = new byte[attach == null ? 64 : 96];
+                    Encoding.ASCII.GetBytes(attach == null ? "TABMP-REPAIR-MAIN-1" : "TABMP-REPAIR-COPY-1").CopyTo(hello, 0);
+                    pass.CopyTo(hello, 32);
+                    attach?.CopyTo(hello, 64);
+                    tls.Write(hello, 0, hello.Length);
+                }
+                else tls.Write(pass, 0, pass.Length);
                 if (Overlay != null)
                 {
                     stage?.Invoke("等候分发节点确认");
@@ -163,6 +175,7 @@ namespace TABMP.MP
                     int ack = tls.ReadByte();
                     if (ack < 0) throw new EdgeAckEofException();
                     if (ack != 0xA5) throw new IOException("分发节点未就绪。");
+                    if (grant != null) grant(RoomProbe.Read(tls, 32, watch, timeoutMs));
                 }
                 return tls;
             }
@@ -269,7 +282,7 @@ namespace TABMP.MP
         }
 
         static Stream Dial(TcpClient socket, IPAddress address, int port, int timeoutMs, PublicRoom gateway,
-                           Action<string> stage, Func<TcpClient, IPAddress, int, Task> connect)
+                           Action<string> stage, Func<TcpClient, IPAddress, int, Task> connect, Action<byte[]> grant = null)
         {
             if (socket == null) throw new ObjectDisposedException(nameof(TcpClient));
             var watch = Stopwatch.StartNew();
@@ -281,7 +294,7 @@ namespace TABMP.MP
             socket.NoDelay = true;
             var stream = socket.GetStream();
             if (gateway == null) return stream;
-            return gateway.Protect(stream, Remaining(watch, timeoutMs), stage);
+            return gateway.Protect(stream, Remaining(watch, timeoutMs), stage, grant);
         }
 
         // Invitation checks, claims and releases always use the original
@@ -305,7 +318,8 @@ namespace TABMP.MP
         // previously working edge. Always dial addresses from this ticket.
         internal static Stream ConnectSeat(ref TcpClient socket, IPAddress address, int port, int timeoutMs,
             PublicRoom gateway, out string route, out IPAddress selectedEdge, IPAddress previousEdge = null,
-            Action<string> stage = null, Func<TcpClient, IPAddress, int, Task> connect = null, bool originFirst = false)
+            Action<string> stage = null, Func<TcpClient, IPAddress, int, Task> connect = null, bool originFirst = false,
+            Action<byte[]> grant = null)
         {
             Validate(address, port, timeoutMs, gateway);
             selectedEdge = null;
@@ -335,7 +349,7 @@ namespace TABMP.MP
                 {
                     if (index < 0)
                         return Dial(attempt, address, port, originMs, gateway, stage, connect);
-                    var stream = Dial(attempt, target, edge.Port, index == 0 ? left / 2 : left, edge, stage, connect);
+                    var stream = Dial(attempt, target, edge.Port, index == 0 ? left / 2 : left, edge, stage, connect, grant);
                     selectedEdge = target;
                     route = target.Equals(edge.Overlay) ? "NetBird 分发" : "公网分发";
                     if (originFirst) route += "（已回退）";
@@ -344,7 +358,12 @@ namespace TABMP.MP
                 catch (Exception ex) when (ex is AuthenticationException || ex is SocketException ||
                                            ex is IOException || ex is TimeoutException)
                 {
-                    if (originFirst && index == 1) throw;
+                    // Legacy gateways can close on the new outer preamble.
+                    // Retry the original pinned endpoint once, before the
+                    // inner seat hello. Never retry a certificate mismatch here.
+                    bool legacy = index >= 0 && grant != null && ex is IOException &&
+                                  watch.ElapsedMilliseconds + 250 < edgeMs;
+                    if (!legacy && originFirst && index == 1) throw;
                     // The owner may cancel a pending dial by clearing this
                     // field. Never reopen it after cancellation.
                     var next = new TcpClient(AddressFamily.InterNetwork);
@@ -354,6 +373,7 @@ namespace TABMP.MP
                         throw new ObjectDisposedException(nameof(TcpClient));
                     }
                     attempt.Close();
+                    if (legacy) { grant = null; continue; }
                     // A backhaul reconnect can close a listener or retire a
                     // gateway just before it acknowledges the outer preamble.
                     // Give the known route one chance after re-pairing, with

@@ -417,6 +417,7 @@ static partial class Program
         Pacing();
         SeatPacingTests.Run();
         SeatFrameTests.Run();
+        EdgeRepairTests.Run();
         FrozenStatsTests.Run();
         NativePacketTests.Run();
         NativeFanoutTests.Run();

@@ -13,6 +13,7 @@ internal static class ViewDelta
     const uint MotionMagic = 0x32564d54; // TMV2, native deltas only
     const uint CycleMagic = 0x33564d54; // TMV3, residual against motion five updates ago
     const uint PhaseMagic = 0x34564d54; // TMV4, residual against a phase-specific estimate
+    const uint ActiveMagic = 0x35564d54; // TMV5, phase residuals on active rows only
     const int Header = 40;
     internal const int MaxRows = 262144;
     internal const int MaxBytes = 8 * 1024 * 1024;
@@ -144,6 +145,8 @@ internal static class ViewDelta
         {
             for (int i = 0; i < current.Count; i++) WriteRow(w, current.Buf[i]);
         }
+        else if (format == ActiveMagic)
+            history.WriteActive(w, previous, current);
         else if (format != Magic)
             WriteMotion(w, previous, current, history, format);
         else
@@ -224,6 +227,7 @@ internal static class ViewDelta
 
     static int Code(uint bits) => bits < 256 ? BitCounts[bits] :
         bits < 65536 ? Math.Min(14, 8 + BitCounts[bits >> 8]) : 15;
+    static int MotionWidth(int code) => code < 14 ? code : code == 14 ? 16 : 32;
     static uint Zig(int delta) => unchecked((uint)((delta << 1) ^ (delta >> 31)));
     static uint Unzig(uint code) => unchecked((code >> 1) ^ (0u - (code & 1)));
 
@@ -283,7 +287,17 @@ internal static class ViewDelta
     internal sealed class MotionHistory
     {
         struct Shift { internal uint X, Y; }
-        struct Trail { internal Shift A, B, C, D, E; }
+        struct Trail
+        {
+            internal Shift A, B, C, D, E;
+            internal bool Idle => (A.X | A.Y | B.X | B.Y | C.X | C.Y | D.X | D.Y | E.X | E.Y) == 0;
+        }
+
+        // Sorted indices of rows moving after five still updates. The writer
+        // reuses the list across frames. MaxRows itself is the largest legal
+        // terminator, so an index needs 19 bits even at the upper bound.
+        const int IndexBits = 19;
+        int[] waking = Array.Empty<int>();
         Trail[] prior = Array.Empty<Trail>(), next = Array.Empty<Trail>();
         int depth;
         long tick = -1;
@@ -311,7 +325,7 @@ internal static class ViewDelta
                     bits += 4; // escape before the normal width
                 }
                 int code = Code(x | y);
-                bits += 5 + 2 * (code < 14 ? code : code == 14 ? 16 : 32);
+                bits += 5 + 2 * MotionWidth(code);
             }
         }
 
@@ -371,6 +385,11 @@ internal static class ViewDelta
             if (next.Length < m) next = new Trail[Math.Min(MaxRows, Math.Max(m, next.Length * 2))];
             Cost raw = default, residual = default, phased = default;
             bool compact = ShortCodes(phase);
+            // TMV5 cannot express edits. Even a same-ID type replacement
+            // invalidates it, regardless of how few other rows changed.
+            bool stable = phase >= 0 && n == m;
+            if (stable && waking.Length <= n) waking = new int[next.Length + 1];
+            int wakes = 0, activeBits = IndexBits;
             int i = 0;
             for (int j = 0; j < m; j++)
             {
@@ -380,6 +399,7 @@ internal static class ViewDelta
                     raw.Break();
                     residual.Break();
                     phased.Break();
+                    stable = false;
                     do { i++; } while (i < n && before[i].Id < row.Id);
                 }
                 if (i == n || before[i].Id != row.Id || before[i].Type != row.Type)
@@ -387,6 +407,7 @@ internal static class ViewDelta
                     raw.Break();
                     residual.Break();
                     phased.Break();
+                    stable = false;
                     next[j] = default;
                     continue;
                 }
@@ -406,7 +427,20 @@ internal static class ViewDelta
                         raw.Add(x, y);
                         residual.Add(unchecked(x - p.A.X), unchecked(y - p.A.Y));
                         var estimate = Estimate(ref p, phase);
-                        phased.Add(unchecked(x - estimate.X), unchecked(y - estimate.Y), compact);
+                        uint rx = unchecked(x - estimate.X), ry = unchecked(y - estimate.Y);
+                        phased.Add(rx, ry, compact);
+                        bool idle = p.Idle;
+                        if (stable && (!idle || (x | y) != 0))
+                        {
+                            if (idle)
+                            {
+                                waking[wakes++] = j;
+                                activeBits += IndexBits;
+                            }
+                            ActiveTag(Zig(unchecked((int)rx)), Zig(unchecked((int)ry)),
+                                      phase, out int prefix, out int width);
+                            activeBits += prefix + 2 * width;
+                        }
                     }
                 }
                 dest.E.X = x;
@@ -417,8 +451,72 @@ internal static class ViewDelta
             // word after padding. The reader only maintains the trail.
             if (phase < 0) return MotionMagic;
             bool cycle = raw.Size - residual.Size >= 32;
+            if (stable && Math.Min(raw.Size, Math.Min(residual.Size, phased.Size)) - activeBits >= 32)
+            {
+                waking[wakes] = n;
+                return ActiveMagic;
+            }
             if ((cycle ? residual.Size : raw.Size) - phased.Size >= 32) return PhaseMagic;
             return cycle ? CycleMagic : MotionMagic;
+        }
+
+        // The first index precedes the row stream. Each waking row carries
+        // the following index before its own residual. Count ends the list.
+        // All other idle rows are copied bit for bit without a marker.
+        internal void WriteActive(BinaryWriter w, Snapshot previous, Snapshot current)
+        {
+            Bits bits = default;
+            int phase = (int)(current.Tick % Period), wake = 0;
+            bits.Put(w, (uint)waking[0], IndexBits);
+            for (int i = 0; i < current.Count; i++)
+            {
+                if (i == waking[wake]) bits.Put(w, (uint)waking[++wake], IndexBits);
+                else if (prior[i].Idle) continue;
+                Row old = Predict(previous.Buf[i], i, phase);
+                ref Row row = ref current.Buf[i];
+                uint x = Zig(unchecked((int)(row.X - old.X)));
+                uint y = Zig(unchecked((int)(row.Y - old.Y)));
+                uint tag = ActiveTag(x, y, phase, out int prefix, out int width);
+                if (width == 0) bits.Put(w, tag, prefix);
+                else if (prefix + 2 * width <= 32)
+                    bits.Put(w, tag | (x << prefix) | (y << (prefix + width)), prefix + 2 * width);
+                else
+                {
+                    bits.Put(w, tag, prefix);
+                    bits.Put(w, x, width);
+                    bits.Put(w, y, width);
+                }
+            }
+            bits.Finish(w);
+        }
+
+        internal void ReadActive(BinaryReader r, Row[] rows, Row[] scratch, int count, int phase)
+        {
+            Bits bits = default;
+            int wake = (int)bits.Get(r, IndexBits);
+            Check(wake <= count);
+            for (int i = 0; i < count; i++)
+            {
+                bool idle = prior[i].Idle;
+                if (i == wake)
+                {
+                    Check(idle);
+                    wake = (int)bits.Get(r, IndexBits);
+                    Check(wake > i && wake <= count);
+                }
+                else if (idle)
+                {
+                    scratch[i] = rows[i];
+                    continue;
+                }
+                ReadActivePair(ref bits, r, phase, out uint x, out uint y);
+                Check(!idle || (x | y) != 0);
+                Row row = Predict(rows[i], i, phase);
+                row.X = unchecked(row.X + Unzig(x));
+                row.Y = unchecked(row.Y + Unzig(y));
+                scratch[i] = row;
+            }
+            Check(bits.ZeroPadding);
         }
 
         internal void Commit(long t, ulong h, bool key)
@@ -448,6 +546,56 @@ internal static class ViewDelta
     // for edits, 1..8 for the inner square, 9..12 plus two bits for the
     // outer ring, and 13 plus four bits for a regular width. 14,15 are invalid.
     const int Wide = 13;
+
+    // TMV5 has no edit or copy prefix. Even phases usually stay inside
+    // a 3x3 (phase 0) or 5x5 (phases 2 and 4) square of tiny residuals.
+    // The first six pairs use one fewer bit. The last tag escapes to a
+    // normal four-bit width. Odd phases use 0..8 for the inner square,
+    // 9..14 for widths 2..7, and 15 plus three bits for widths 8..15.
+    static uint ActiveTag(uint x, uint y, int phase, out int prefix, out int width)
+    {
+        bool small = ShortCodes(phase);
+        uint side = phase == 2 || phase == 4 ? 5u : 3u;
+        width = 0;
+        if (x < side && y < side)
+        {
+            uint tag = x + side * y;
+            if (!small) { prefix = 4; return tag; }
+            int n = phase == 0 ? 3 : 4;
+            prefix = tag < 6 ? n : n + 1;
+            return tag < (1u << n) ? tag : tag + 6;
+        }
+        int code = Code(x | y);
+        width = MotionWidth(code);
+        if (!small)
+        {
+            prefix = code < 8 ? 4 : 7;
+            return code < 8 ? (uint)(code + 7) : 15u | ((uint)(code - 8) << 4);
+        }
+        int escape = phase == 0 ? 4 : 5;
+        prefix = escape + 4;
+        return ((uint)(code + 1) << escape) - 1;
+    }
+
+    static void ReadActivePair(ref Bits bits, BinaryReader r, int phase, out uint x, out uint y)
+    {
+        bool small = ShortCodes(phase);
+        uint side = phase == 2 || phase == 4 ? 5u : 3u;
+        int n = phase == 0 ? 3 : 4;
+        uint tag = bits.Get(r, n);
+        if (small && tag >= 6 && bits.Get(r, 1) != 0) tag += (1u << n) - 6;
+        if (tag < side * side)
+        {
+            x = tag % side;
+            y = tag / side;
+            return;
+        }
+        int code = small ? (int)bits.Get(r, 4) : tag == 15 ? 8 + (int)bits.Get(r, 3) : (int)tag - 7;
+        int width = MotionWidth(code);
+        x = bits.Get(r, width);
+        y = bits.Get(r, width);
+        Check((x >= side || y >= side) && Code(x | y) == code);
+    }
 
     static void WriteSmall(ref Bits bits, BinaryWriter w, uint x, uint y)
     {
@@ -512,7 +660,7 @@ internal static class ViewDelta
                 bits.Put(w, tag | (x << prefix) | (y << (prefix + code)), prefix + 2 * code);
             else
             {
-                int width = code < 14 ? code : code == 14 ? 16 : 32;
+                int width = MotionWidth(code);
                 bits.Put(w, tag, prefix);
                 bits.Put(w, x, width);
                 bits.Put(w, y, width);
@@ -569,9 +717,11 @@ internal static class ViewDelta
                 {
                     Check(Tick >= 0 && previous == Tick && previous == tick - 1 && basis == EntityHash);
                     if (motion)
-                        Check((magic == MotionMagic || ((magic == CycleMagic || magic == PhaseMagic) && history.Ready))
-                              && (length & 3) == 0 &&
-                              count <= Count + (length - Header) * 8 / 167);
+                    {
+                        Check((length & 3) == 0 && count <= Count + (length - Header) * 8 / 167);
+                        if (magic == ActiveMagic) Check(history.Ready && count == Count);
+                        else Check(magic == MotionMagic || ((magic == CycleMagic || magic == PhaseMagic) && history.Ready));
+                    }
                     else
                         Check(magic == Magic && count <= Count + (length - Header) / 21);
                 }
@@ -581,6 +731,11 @@ internal static class ViewDelta
                     scratch = new Row[Math.Min(MaxRows, Math.Max(count, scratch.Length * 2))];
                 if (key)
                     for (int i = 0; i < count; i++) scratch[i] = ReadRow(r);
+                else if (magic == ActiveMagic)
+                {
+                    history.ReadActive(r, Rows, scratch, count, (int)(tick % Period));
+                    sameRoster = true;
+                }
                 else if (motion)
                     sameRoster = ReadMotion(r, count, magic, tick);
                 else
@@ -649,7 +804,7 @@ internal static class ViewDelta
                             code = (int)bits.Get(r, 4);
                             Check(code >= 3);
                         }
-                        int width = code < 14 ? code : code == 14 ? 16 : 32;
+                        int width = MotionWidth(code);
                         x = bits.Get(r, width);
                         y = bits.Get(r, width);
                         Check(Code(x | y) == code && (!compact || x > 4 || y > 4));

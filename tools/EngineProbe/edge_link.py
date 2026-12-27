@@ -9,6 +9,7 @@ opaque TLS to the original host, which retains admission and save ownership.
 import argparse
 import asyncio
 import base64
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
@@ -172,6 +173,80 @@ def entry_enabled(directory):
         return False
 
 
+class _Uplink:
+    """One byte budget on the paired engine socket, shared by all seats."""
+
+    @classmethod
+    def configured(cls, writer):
+        value = os.getenv('TABMP_EDGE_UPLINK_KBPS', '').strip()
+        if value in ('', '0'):
+            return None
+        if (not 4 <= len(value) <= 7 or not value.isascii() or not value.isdigit()
+                or not 1000 <= int(value) <= 1_000_000):
+            note('ignoring invalid TABMP_EDGE_UPLINK_KBPS')
+            return None
+        kbps = int(value)
+        # Also bound kernel bursts after a loss or a TLS flush. This is
+        # only a ceiling, never a substitute for TCP congestion control.
+        # Linux asm-generic/socket.h uses 47 on the two deployment ABIs.
+        pacing = False
+        if sys.platform.startswith('linux'):
+            option = getattr(socket, 'SO_MAX_PACING_RATE', None)
+            if option is None and os.uname().machine in ('x86_64', 'aarch64'):
+                option = 47
+            if option is not None:
+                try:
+                    writer.get_extra_info('socket').setsockopt(socket.SOL_SOCKET, option, kbps * 117)
+                    pacing = True
+                except (OSError, AttributeError):
+                    pass
+        note(f'uplinkKbps={kbps} gameBudgetKbps={kbps * 88 // 100} '
+             f'liveEntryKbps={kbps // 5} kernelPacing={int(pacing)}')
+        return cls(kbps)
+
+    def __init__(self, kbps):
+        # Decimal line rate in kbit/s. Leave room for TCP, TLS and control
+        # traffic. Ordinary 30 Hz updates fit in one game read at 5 Mbit/s.
+        self.rate = kbps * 110  # bytes/s at 88% of the uplink
+        self.entry_rate = kbps * 25
+        self.game_chunk = min(16384, max(4096, self.rate // 40))
+        self.entry_chunk = min(8192, max(1024, self.rate // 125))
+        self._lane = asyncio.Lock()
+        self._downloads = asyncio.Lock()
+        self._ready = self._next_entry = self._live_until = 0.0
+
+    async def _admit(self, lead):
+        # The FIFO only waits for time, never for a read, ACK or drain.
+        # Leaving it and charging the actual encoded length happen in the
+        # same event-loop turn. Cancelling a waiter consumes no capacity.
+        async with self._lane:
+            delay = self._ready - asyncio.get_running_loop().time() - lead
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+    async def game(self):
+        # Allow one small invitation fragment's worth of lead. Do not
+        # accumulate a burst allowance during idle periods.
+        await self._admit(self.entry_chunk / self.rate)
+
+    def sent(self, size, live):
+        now = asyncio.get_running_loop().time()
+        if live:
+            self._live_until = now + .5
+        self._ready = max(now, self._ready) + size / self.rate
+
+    async def download(self, size):
+        # Only one downloader may compete with games for the next turn.
+        # During the lobby downloads can borrow the entire idle link.
+        async with self._downloads:
+            delay = min(self._next_entry, self._live_until) - asyncio.get_running_loop().time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await self._admit(0)
+            self._next_entry = asyncio.get_running_loop().time() + size / self.entry_rate
+            self.sent(size, False)
+
+
 class Downstream:
     """Measure the two sending hops separately, without recording player details."""
 
@@ -308,6 +383,109 @@ async def _cancel(jobs):
     await asyncio.gather(*jobs, return_exceptions=True)
 
 
+MAIN_HELLO = b'TABMP-REPAIR-MAIN-1'.ljust(32, b'\0')
+COPY_HELLO = b'TABMP-REPAIR-COPY-1'.ljust(32, b'\0')
+REPAIR_HEADER = struct.Struct('<QI')  # exclusive end, trailing payload size
+REPAIR_CURSOR = struct.Struct('<Q')
+MORE_REPAIR = 1 << 63
+
+
+class RepairWindow:
+    """One authenticated player's recent downstream bytes, never a second engine seat.
+
+    The companion reports its contiguous receive cursor. A healthy path uses
+    only small progress notices. Repair bytes are strictly optional and never
+    enter the input mux. Drop this window on primary close or room change.
+    """
+
+    LIMIT = 1024 * 1024
+    RECORDS = 768
+    CHUNK = 96 * 1024
+    PRIVATE_PREFIX = 1024
+
+    def __init__(self):
+        self.grant = secrets.token_bytes(32)
+        self.history = deque()
+        self.end = self.bytes_sent = self.copies = 0
+        self.changed = asyncio.Event()
+        self.worker = None
+
+    def publish(self, block):
+        start = self.end
+        self.end += len(block)
+        if self.end <= self.PRIVATE_PREFIX:
+            return
+        if start < self.PRIVATE_PREFIX:
+            block = block[self.PRIVATE_PREFIX - start:]
+            start = self.PRIVATE_PREFIX
+        self.history.append((start, block))
+        while len(self.history) > self.RECORDS or self.end - self.history[0][0] > self.LIMIT:
+            self.history.popleft()
+        self.changed.set()
+
+    def suffix(self, cursor):
+        if not self.history or cursor < self.history[0][0] or cursor >= self.end:
+            return b''
+        stop = min(self.end, cursor + self.CHUNK)
+        parts = []
+        for start, block in reversed(self.history):
+            if start < stop:
+                parts.append(block[max(0, cursor - start):stop - start])
+            if start <= cursor:
+                break
+        return b''.join(reversed(parts))
+
+    def close(self):
+        self.grant = None
+        self.history.clear()
+        if self.worker is not None:
+            self.worker.cancel()
+
+    async def serve(self, reader, writer, key, bbr):
+        self.worker = asyncio.current_task()
+        self.grant = None  # single claim, even if the companion later fails
+        cursor = sent = 0
+        follow = False
+        try:
+            if bbr:
+                with suppress(OSError, AttributeError):
+                    writer.get_extra_info('socket').setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, b'bbr')
+            writer.write(ACCEPT)
+            await _bounded(writer.drain(), DRAIN_LIMIT)
+            while True:
+                # No unbounded backup send queue. One notification or copy
+                # may be outstanding. No need to poll an idle room.
+                if self.end <= self.PRIVATE_PREFIX or cursor == self.end or (
+                        self.history and cursor < self.history[0][0] and sent == self.end):
+                    self.changed.clear()
+                    await _bounded(self.changed.wait(), IDLE)
+                # If the previous copy arrived ahead of the primary, send
+                # the next available suffix immediately. Still require a
+                # fresh receipt for each copy. Stop as soon as TCP catches up.
+                data = self.suffix(cursor) if follow or cursor < sent else b''
+                sent = cursor + len(data) if data else self.end
+                writer.write(REPAIR_HEADER.pack(sent, len(data)) + data)
+                await _bounded(writer.drain(), DRAIN_LIMIT)
+                if data:
+                    self.copies += 1
+                    self.bytes_sent += len(data)
+                message = await _bounded(reader.readexactly(REPAIR_CURSOR.size), DRAIN_LIMIT)
+                acknowledged, = REPAIR_CURSOR.unpack(message)
+                follow = bool(acknowledged & MORE_REPAIR)
+                if follow and not data:
+                    raise ValueError('Unexpected repair continuation')
+                acknowledged &= MORE_REPAIR - 1
+                if not cursor <= acknowledged <= sent or (data and acknowledged != sent):
+                    raise ValueError('Invalid repair cursor')
+                cursor = acknowledged
+                if not data:
+                    # Limit notice frequency even on a LAN.
+                    await asyncio.sleep(.008)
+        finally:
+            self.worker = None
+            note(f'repair channel={key} copies={self.copies} bytes={self.bytes_sent}')
+
+
 class Channel:
     """Bounded independent writer. A slow seat never blocks the link reader."""
 
@@ -320,11 +498,12 @@ class Channel:
         self.input_key = input_key
         self.credits = asyncio.BoundedSemaphore(ENTRY_WINDOW) if origin is not None else None
         self.downstream = None
+        self.repair = None
         self.opened = False
         self.closed = False
         self.task = None
 
-    def offer(self, payload):
+    def offer(self, payload, *, ready=False):
         if self.closed:
             return
         if self.queue.full() or self.queued + len(payload) > MAX_QUEUE:
@@ -339,6 +518,10 @@ class Channel:
             self.task.cancel()
             return
         self.queued += len(payload)
+        # Mirror immutable records as they arrive. A congested primary can
+        # already be blocked in drain(), before the primary write queue runs.
+        if self.repair is not None and not ready and payload:
+            self.repair.publish(bytes(payload))
         # Only a gateway's game downlink can combine already decoded bytes.
         # Leave the ready marker, short queues and per-block invitation
         # receipts alone. Never wait for a second fragment before sending.
@@ -401,6 +584,7 @@ class Link:
         self.highest = 0
         self.raw = self.encoded = self.connections = 0
         self.stopping = False
+        self.uplink = _Uplink.configured(writer) if self.engine else None
         _configure(writer)
         self.bbr = bbr
         self.downstream = Downstream(writer, 'engine-to-edge', bbr) if self.engine else None
@@ -429,11 +613,23 @@ class Link:
 
     async def forward(self, key, reader):
         prefix = 1024
+        budget = self.uplink
+        chunk = budget.game_chunk if budget else MAX_RAW
+        batch = 0
         while True:
-            block = await _bounded(reader.read(MAX_RAW), IDLE)
+            block = await _bounded(reader.read(chunk), IDLE)
             if not block:
                 return
             if self.engine:
+                if budget:
+                    # Yield even when a backlog of cheap references fits
+                    # the budget and both read() and drain() stay ready.
+                    if batch == 8:
+                        await asyncio.sleep(0)
+                        batch = 0
+                    batch += 1
+                    await budget.game()
+                    before = self.encoded
                 self.raw += len(block)
                 if prefix:
                     n = min(prefix, len(block))
@@ -451,6 +647,8 @@ class Link:
                         coded = block
                         self.send(RAW, key, coded)
                     self.encoded += HEADER.size + len(coded)
+                if budget:
+                    budget.sent(self.encoded - before, len(block) >= 128)
             else:
                 self.send(INPUT, key, block)
             await _bounded(self.writer.drain(), DRAIN_LIMIT)
@@ -460,18 +658,21 @@ class Link:
         # or cache these bytes. The player sends one small request per TLS
         # connection. In the reverse direction a ZIP can be hundreds of MiB.
         allowance = 65536
+        chunk = self.uplink.entry_chunk if self.uplink else MAX_RAW
         while True:
             if self.engine:
                 await _bounded(channel.credits.acquire(), ENTRY_DRAIN_LIMIT)
             # A guest does not need to write anything during a large download.
             # Only the response direction expects regular progress.
-            block = await _bounded(reader.read(MAX_RAW), 20 if self.engine else ENTRY_IDLE)
+            block = await _bounded(reader.read(chunk), 20 if self.engine else ENTRY_IDLE)
             if not block:
                 return
             if not self.engine:
                 allowance -= len(block)
                 if allowance < 0:
                     return
+            elif self.uplink:
+                await self.uplink.download(HEADER.size + len(block))
             self.send(RAW if self.engine else INPUT, key, block)
             await _bounded(self.writer.drain(), DRAIN_LIMIT)
 
@@ -506,7 +707,7 @@ class Link:
                 if marker != ACCEPT:
                     return
                 channel.queued -= 1
-                writer.write(marker)
+                writer.write(marker if channel.repair is None else marker + channel.repair.grant)
                 await _bounded(writer.drain(), DRAIN_LIMIT)
             if not entry:
                 self.connections += 1
@@ -521,6 +722,8 @@ class Link:
             pass
         finally:
             self.channels.pop(key, None)
+            if channel.repair is not None:
+                channel.repair.close()
             if channel.downstream:
                 channel.downstream.close()
             if not self.stopping:
@@ -556,12 +759,29 @@ class Link:
 
     async def accept_player(self, reader, writer, token, *, via='local'):
         supplied = await _bounded(reader.readexactly(32), 5)
+        mode = None
+        if supplied in (MAIN_HELLO, COPY_HELLO) and not secrets.compare_digest(supplied, token):
+            mode = supplied
+            supplied = await _bounded(reader.readexactly(32), 5)
+        if mode == COPY_HELLO:
+            if self.stopping or not secrets.compare_digest(token, supplied):
+                return
+            grant = await _bounded(reader.readexactly(32), 3)
+            for number, active in self.channels.items():
+                repair = active.repair
+                if (repair is not None and repair.grant is not None and
+                        not active.closed and secrets.compare_digest(grant, repair.grant)):
+                    await repair.serve(reader, writer, number, self.bbr)
+                    return
+            return
         if (not secrets.compare_digest(token, supplied) or self.stopping or
                 len(self.channels) >= MAX_STREAMS or self.highest == 0xffffffff):
             return
         self.highest += 1
         key = self.highest
         channel = self.channels[key] = Channel()
+        if mode == MAIN_HELLO:
+            channel.repair = RepairWindow()
         channel.task = asyncio.current_task()
         channel.downstream = Downstream(writer, f'edge-to-player path={via} channel={key}', self.bbr)
         await self.run_channel(key, channel, reader, writer)
@@ -604,7 +824,7 @@ class Link:
                     if channel.opened:
                         raise ValueError('Duplicate edge ready')
                     channel.opened = True
-                    channel.offer(ACCEPT)
+                    channel.offer(ACCEPT, ready=True)
                 continue
             if (not size or kind not in ((INPUT,) if self.engine else (SHARED, RAW))
                     or (size > MAX_RAW and kind != SHARED)):

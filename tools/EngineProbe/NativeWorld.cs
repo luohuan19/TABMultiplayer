@@ -20,7 +20,7 @@ namespace TABMP.MP;
 // from the scene. The separate browser reader never receives this stream.
 internal sealed partial class NativeWorld
 {
-    internal const int Version = 0x45564154; // TAV revision 14, optional TMV4 motion residuals
+    internal const int Version = 0x46564154; // TAV revision 15, optional TMV5 motion residuals
     const int Lifetime = 1, Shape = 2, Appearance = 4, Queue = 8;
     const int MaxRaw = 16 * 1024 * 1024;
     const int MaxRetainedRaw = NativePacket.MaxPacketBytes;
@@ -862,7 +862,7 @@ internal sealed partial class NativeWorld
         correctionFromTick = long.MaxValue;
         if (!paced && smooth && playing && !draining && last > 0 && now - lastDrawAt < CorrectionMs)
         {
-            if (pacing.Spreading) correctionFromTick = last + 1;
+            if (pacing.BlendingBurst) correctionFromTick = last + 1;
             else if (budget >= 2 && buffered <= NativePacing.MaxBatch) correctionFromTick = last + 2;
         }
         return budget;

@@ -179,6 +179,7 @@ internal static class ViewDeltaTests
 
     const uint PredictedMagic = 0x33564d54u;
     const uint PhaseMagic = 0x34564d54u;
+    const uint ActiveMagic = 0x35564d54u;
 
     static byte[] Motion(Snapshot previous, Snapshot current, ViewDelta.MotionHistory history = null)
     {
@@ -195,7 +196,8 @@ internal static class ViewDeltaTests
         uint magic = BitConverter.ToUInt32(data, 5);
         Check(length >= 40 && (length & 3) == 0 &&
               (previous == null ? magic == 0x31564d54u :
-               magic == 0x32564d54u || (history != null && (magic == PredictedMagic || magic == PhaseMagic))),
+               magic == 0x32564d54u || (history != null &&
+               (magic == PredictedMagic || magic == PhaseMagic || magic == ActiveMagic))),
               "motion header");
         var packet = data[5..^4];
         if (previous == null) Check(packet.SequenceEqual(ViewDelta.Encode(null, current)), "changed TMV1 keyframe");
@@ -482,7 +484,8 @@ internal static class ViewDeltaTests
     {
         // With zero displacements the same payload and hash are correct
         // under both magics. Only the history check can reject a premature
-        // TMV3 or TMV4. A later key must invalidate even a fully primed reader.
+        // TMV3 or TMV4. TMV5 uses just the count sentinel for an idle roster.
+        // A later key must invalidate even a fully primed reader.
         var reader = new ViewDelta.Reader();
         foreach (int start in new[] { 42, 99 })
         {
@@ -500,6 +503,10 @@ internal static class ViewDeltaTests
                     Match(reader, previous);
                     packet[3] = (byte)'3';
                     Reject(() => reader.ApplyMotion(packet, 0, packet.Length));
+                    Match(reader, previous);
+                    var active = MotionBits(previous, next, (1, 19));
+                    active[3] = (byte)'5';
+                    Reject(() => reader.ApplyMotion(active, 0, active.Length));
                     Match(reader, previous);
                     packet[3] = (byte)'2';
                 }
@@ -605,6 +612,118 @@ internal static class ViewDeltaTests
             Match(reader, last);
             reader.ApplyMotion(packet, 0, packet.Length);
             Match(reader, current);
+        }
+    }
+
+    // A stable mixed roster including two formerly stationary actors.
+    // Build each valid TMV5 stream independently, one field at a time.
+    static void ActiveMotion()
+    {
+        const int count = 2048;
+        uint[] estimates = { 120, 60, 240, 180, 0 };
+        for (int phase = 0; phase < 5; ++phase)
+        {
+            long tick = 4294967300L + phase;
+            var history = new ViewDelta.MotionHistory();
+            var reader = new ViewDelta.Reader();
+            Snapshot previous = null;
+            var rows = Enumerable.Range(0, count).Select(i => Unit((ulong)i, 1, 0x42800000, 0x42000000)).ToArray();
+            for (int j = 0; j <= 5; ++j)
+            {
+                if (j > 0)
+                    for (int i = 4; i < count; i += 8) { rows[i].X += 120; rows[i].Y -= 120; }
+                var frame = Frame(tick - 6 + j, rows);
+                byte[] packet = Motion(previous, frame, history);
+                reader.ApplyMotion(packet, 0, packet.Length);
+                previous = frame;
+            }
+            bool even = (phase & 1) == 0;
+            int side = phase == 2 || phase == 4 ? 5 : 3;
+            int prefix = phase == 0 ? 3 : 4;
+            var fields = new List<(uint, int)> { (0, 19), (count - 1, 19) };
+            void Add(int i, uint x, uint y)
+            {
+                static int Signed(uint n) => (n & 1) == 0 ? (int)(n >> 1) : ~(int)(n >> 1);
+                rows[i].X = unchecked(rows[i].X + (uint)Signed(x));
+                rows[i].Y = unchecked(rows[i].Y + (uint)Signed(y));
+                if (x < side && y < side)
+                {
+                    uint pair = x + y * (uint)side;
+                    if (!even || pair < 6) fields.Add((pair, prefix));
+                    else
+                    {
+                        uint group = (1u << prefix) - 6;
+                        fields.Add((6 + (pair - 6) % group, prefix));
+                        fields.Add(((pair - 6) / group, 1));
+                    }
+                    return;
+                }
+                int n = 0;
+                for (uint bits = x | y; bits > 0; bits >>= 1) n++;
+                int code = n <= 13 ? n : n <= 16 ? 14 : 15;
+                int width = code <= 13 ? code : code == 14 ? 16 : 32;
+                if (even)
+                {
+                    fields.Add(((2u << prefix) - 1, prefix + 1));
+                    fields.Add(((uint)code, 4));
+                }
+                else
+                {
+                    fields.Add(((uint)Math.Min(15, code + 7), 4));
+                    if (code >= 8) fields.Add(((uint)code - 8, 3));
+                }
+                fields.Add((x, width));
+                fields.Add((y, width));
+            }
+            Add(0, 2, 0);
+            for (int i = 4; i < count; i += 8)
+            {
+                rows[i].X += estimates[phase];
+                rows[i].Y -= estimates[phase];
+                int k = (i / 8) % 42;
+                if (k < 25) Add(i, (uint)(k % 5), (uint)(k / 5));
+                else Add(i, (1u << (k - 24)) - 1, 1);
+            }
+            fields.Add((count, 19));
+            Add(count - 1, uint.MaxValue, 0);
+            var current = Frame(tick, rows);
+            byte[] Fields(IEnumerable<(uint, int)> values)
+            {
+                var result = MotionBits(previous, current, values.ToArray());
+                result[3] = (byte)'5';
+                return result;
+            }
+            byte[] valid = Motion(previous, current, history);
+            Check(valid.SequenceEqual(Fields(fields)), "active phase " + phase);
+            void Bad(byte[] packet)
+            {
+                Reject(() => reader.ApplyMotion(packet, 0, packet.Length));
+                Match(reader, previous);
+            }
+            Bad(valid[..^4]);
+            Bad(Fields(new (uint, int)[] { (count + 1, 19) }));
+            Bad(Fields(new (uint, int)[] { (4, 19) })); // already moving
+            Bad(Fields(new (uint, int)[] { (0, 19), (0, 19) }));
+            Bad(Fields(new (uint, int)[] { (0, 19), (count, 19), (0, prefix) }));
+            // This encodes the same +1,0 first displacement using a wide
+            // pair instead of the mandatory short tag, preserving the hash.
+            var wide = even ? new (uint, int)[] { ((2u << prefix) - 1, prefix + 1), (2, 4) }
+                            : new (uint, int)[] { (9, 4) };
+            Bad(Fields(fields.Take(2).Concat(wide).Append((2u, 2)).Append((0u, 2)).Concat(fields.Skip(3))));
+            var damaged = (byte[])valid.Clone();
+            damaged[28] ^= 1;
+            Bad(damaged);
+            reader.ApplyMotion(valid, 0, valid.Length);
+            Check(reader.SameRoster, "stable active motion not recognized");
+            Match(reader, current);
+
+            // A replacement changes no row count but must keep the edit.
+            rows[^1].Type++;
+            var edited = Frame(tick + 1, rows);
+            var delta = Motion(current, edited, history);
+            Check(BitConverter.ToUInt32(delta) != ActiveMagic, "active motion swallowed a type change");
+            reader.ApplyMotion(delta, 0, delta.Length);
+            Match(reader, edited);
         }
     }
 
@@ -847,6 +966,7 @@ internal static class ViewDeltaTests
         MotionTraffic();
         MotionHistoryGuard();
         MotionPhases();
+        ActiveMotion();
         MotionPrediction();
         Poses();
         Sequence();

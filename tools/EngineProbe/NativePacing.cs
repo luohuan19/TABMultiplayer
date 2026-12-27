@@ -76,12 +76,12 @@ internal sealed class NativePacing
     long newest;
     double phase, frameAt, receivedAt, speed;
     float shown;
-    bool running, planned, smoothingBurst, previousGap;
+    bool running, planned, smoothingBurst, previousGap, warmDesktop;
     double burstStart = double.NegativeInfinity;
     double desktopAt = double.NegativeInfinity, quietSince = double.NegativeInfinity;
     double splitUntil = double.NegativeInfinity, spreadAt = double.NegativeInfinity;
     int spreadDepth;
-    internal bool Spreading { get; private set; }
+    internal bool BlendingBurst { get; private set; }
     internal double PeriodMs { get; private set; } = Fast;
 
     void Reset()
@@ -125,40 +125,49 @@ internal sealed class NativePacing
         speed += (target - speed) * 0.5;
     }
 
-    // A long network gap resets the interpolation clock after 350 ms. Keep
-    // only evidence of an empty queue on a warm, continuously drawn scene.
-    // When packets finally arrive, spend up to 200 ms draining the burst in
-    // smaller batches. Never wait for data or bypass the normal CPU budget.
+    // The pose clock expires at 350 ms. Track a warm foreground separately:
+    // a second network gap may arrive before we have another twelve samples.
+    // Only an emptied queue can earn another bounded recovery. A stalled
+    // renderer, a checkpoint or an interrupted session loses that evidence.
     int BurstLimit(long applied, int buffered, double now, bool enabled)
     {
         double elapsed = now - desktopAt;
         desktopAt = now;
-        if (!enabled || elapsed < 0 || elapsed > 20 || buffered > 36)
+        if (!enabled || elapsed < 0 || elapsed > Fast || buffered > 96)
         {
+            warmDesktop = false;
             quietSince = splitUntil = double.NegativeInfinity;
-            Spreading = false;
+            BlendingBurst = false;
+            return int.MaxValue;
         }
-        else if (buffered == 0)
+        if (running && samples == Window) warmDesktop = true;
+        if (buffered == 0)
         {
-            Spreading = false;
-            if (running && samples == Window && applied == newest && shown == 1)
-                quietSince = receivedAt;
+            BlendingBurst = false;
+            if (warmDesktop && double.IsNegativeInfinity(quietSince))
+                quietSince = running && applied == newest ? receivedAt : now;
         }
         else
         {
             double delay = now - quietSince;
             quietSince = double.NegativeInfinity;
-            if (delay > 300 && delay <= 1200) splitUntil = now + 40;
-            if (Spreading)
-                Spreading = buffered > 1 && now - spreadAt <= 200;
-            else if (now <= splitUntil && buffered >= Recovery && now - spreadAt >= 1000)
+            // Keep up to three seconds of withheld 30 TPS traffic eligible,
+            // including a small first read before the rest of the burst.
+            if (delay > 300 && delay <= 3500) splitUntil = now + 75;
+            if (BlendingBurst)
+                BlendingBurst = buffered > 1;
+            else if (now <= splitUntil && buffered >= Recovery && elapsed <= 20)
             {
+                splitUntil = double.NegativeInfinity;
                 spreadAt = now;
                 spreadDepth = buffered;
-                Spreading = true;
+                BlendingBurst = true;
                 return 1;
             }
-            if (Spreading)
+            // Stop restricting packet work after 200 ms. A slower decoder
+            // may need longer to catch up. Keep blending the last confirmed
+            // step in that case, with no further delay to receipts.
+            if (BlendingBurst && now - spreadAt <= 200)
             {
                 // Allow for ticks still arriving at normal speed. If a TCP
                 // burst was split over two paints, use the larger depth.

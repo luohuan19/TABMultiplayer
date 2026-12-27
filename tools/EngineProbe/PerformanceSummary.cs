@@ -100,6 +100,8 @@ internal static class PerformanceSummary
     static readonly Regex Window = new Regex(@" nativeActive=[01] nativeWindowMs=([0-9]{1,8}\.[0-9])(?: |\z)");
     static readonly Regex NetworkPeak = new Regex(
         @" sessionRttPeak=([0-9]{1,7}[.,][0-9])/([0-9]{1,8}[.,][0-9])/([0-9]{1,6})(?: |\z)");
+    static readonly Regex Repair = new Regex(
+        @"\AEDGE REPAIR (?:ended=[a-zA-Z]{1,48} )?notices=[0-9]{1,12} recoveredBytes=([0-9]{1,16})\z");
     static readonly Regex Orders = new Regex(@" orderReplyMs=(?<count>[1-9][0-9]?|1[01][0-9]|12[0-8])/" +
         Fields(@"[0-9]{1,8}\.[0-9]", "average", "p95", "peak", "local") + @"(?: |\z)");
     static readonly Regex Mirror = new Regex(
@@ -136,7 +138,7 @@ internal static class PerformanceSummary
     {
         bool native = false, lostFocus = false;
         Match render = null, display = null, window = null, mirror = null, previous = null, slow = null, orders = null;
-        Match decode = null, priorDecode = null, spawn = null, network = null;
+        Match decode = null, priorDecode = null, spawn = null, network = null, repair = null;
         using var reader = new StringReader(tail);
         string line;
         while ((line = reader.ReadLine()) != null)
@@ -145,7 +147,12 @@ internal static class PerformanceSummary
             Match prefix = Line.Match(line);
             if (!prefix.Success) continue;
             string message = line.Substring(prefix.Length);
-            if (message.StartsWith("NATIVE RENDER ", StringComparison.Ordinal))
+            if (message.StartsWith("EDGE REPAIR ", StringComparison.Ordinal))
+            {
+                Match m = Repair.Match(message);
+                if (m.Success) repair = m;
+            }
+            else if (message.StartsWith("NATIVE RENDER ", StringComparison.Ordinal))
             {
                 native = true;
                 Match m = Render.Match(message);
@@ -189,7 +196,7 @@ internal static class PerformanceSummary
         if (!native) return null;
         if (render == null && display == null && mirror == null)
             throw new NoData("本局尚无可用的性能采样。请将游戏切到前台并继续运行几秒后再试。");
-        var result = new StringBuilder("TABMP v4.2 云端房间");
+        var result = new StringBuilder("TABMP v4.3 云端房间");
         if (render != null) result.Append(Format($" · {Number(render, 1):0} 人"));
         result.AppendLine();
         if (render != null && Number(render, 2) > 0 && Number(render, 3) > 0)
@@ -200,6 +207,8 @@ internal static class PerformanceSummary
         }
         else result.AppendLine("暂缺有效聚焦帧间隔，尚不能计算平均帧率和分位数。");
         result.AppendLine("聚焦统计排除了失焦、暂停、保存、投票和重连时段。");
+        if (repair != null)
+            result.AppendLine(Format($"最近一次分发连接通过补传提前收到 {Number(repair, 1) / 1024:F1} KiB 数据。"));
         if (orders?.Success == true)
         {
             string Value(string name) => orders.Groups[name].Value;

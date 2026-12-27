@@ -109,6 +109,12 @@ static partial class Program
                     stream.AuthenticateAsServer(direct ? primary : edge, false, SslProtocols.Tls12, false);
                     var token = new byte[32];
                     stream.ReadExactly(token);
+                    if (step == "legacy")
+                    {
+                        Require(!direct && Encoding.ASCII.GetString(token).TrimEnd('\0') == "TABMP-REPAIR-MAIN-1");
+                        stream.ShutdownAsync().GetAwaiter().GetResult();
+                        return;
+                    }
                     Require(token.AsSpan().SequenceEqual(direct ? primaryPass : pass));
                     if (step == "closed")
                     {
@@ -138,10 +144,12 @@ static partial class Program
             }
             try
             {
+                bool legacy = steps[0].Result == "legacy";
                 using var transport = RoomProbe.ConnectSeat(ref socket, gateway.Address, gateway.Port, timeout,
-                    gateway, out string selected, out var selectedEdge, previous, Stage, Dial, originFirst);
+                    gateway, out string selected, out var selectedEdge, previous, Stage, Dial, originFirst,
+                    legacy ? _ => throw new Exception("Unexpected repair grant") : null);
                 Require(selected == expectedRoute && attempts.Count == steps.Length);
-                Require(waits == (steps.Length > 1 && steps[1].Address.Equals(steps[0].Address) ? 1 : 0));
+                Require(waits == (!legacy && steps.Length > 1 && steps[1].Address.Equals(steps[0].Address) ? 1 : 0));
                 var last = steps[steps.Length - 1].Address;
                 Require(last.Equals(origin) ? selectedEdge == null : last.Equals(selectedEdge));
                 Require(ReferenceEquals(socket, attempts[steps.Length - 1]) && socket.Connected);
@@ -167,6 +175,7 @@ static partial class Program
         // A live seat can survive the pairing interval without moving every
         // player onto the original host's upload. Never wait for an unknown
         // address, retry a TLS failure or spend the reserved direct budget.
+        Exercise(null, 3000, "公网分发", (front, "legacy"), (front, "ready"));
         Exercise(front, 3000, "公网分发", (front, "refused"), (front, "ready"));
         Exercise(mesh, 3000, "NetBird 分发", (mesh, "refused"), (mesh, "ready"));
         Exercise(front, 3000, "公网分发", (front, "closed"), (front, "ready"));

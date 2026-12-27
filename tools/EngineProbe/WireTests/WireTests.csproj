@@ -15,6 +15,7 @@
     <Compile Include="../RoomTunnel.cs" />
     <Compile Include="../SeatDownload.cs" />
     <Compile Include="../SeatConnection.cs" />
+    <Compile Include="../EdgeRepairStream.cs" />
     <Compile Include="../SeatPacing.cs" />
     <Compile Include="../SeatFrameStats.cs" />
     <Compile Include="../FrozenStats.cs" />

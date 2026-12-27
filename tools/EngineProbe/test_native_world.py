@@ -803,6 +803,71 @@ static class Program
         Console.WriteLine($"Recovery traces with smaller first step: {improved}/{total}");
     }
 
+    // Drive the publisher and mirror through a three-second network outage.
+    // The clock may delay presentation only within the final confirmed step.
+    // The display must still consume every packet and event exactly once.
+    static void DesktopOutage()
+    {
+        foreach (int cost in new[]{0, 2, 4})
+        {
+            var source = new Scene(true, 1);
+            var live = new Scene(false, 1);
+            var service = new NativeCatchUp();
+            live.Read(0, source.Write());
+            var pending = new Queue<byte[]>();
+            int effects = NativeEffects.Spawned, events = NativeEvents.Seen;
+            int sent = 0, applied = 0, peak = 0;
+            double start = Driver.WallMs;
+            float previous = 10;
+            bool lateBlend = false;
+            for (int paint = 1; paint <= 720; paint++)
+            {
+                double now = Driver.WallMs = start + paint * 12.5;
+                if (paint < 240 || paint >= 480)
+                    while (sent < Math.Min(240, paint * 30 / 80))
+                    {
+                        source[10].Position = new PointF(10 + ++sent * .125f, 1);
+                        pending.Enqueue(source.Write());
+                    }
+                live.Use();
+                int depth = pending.Count, before = applied;
+                int budget = live.World.DesktopBudget(depth, now, true, service, true, out bool paced, false);
+                for (int i = 0; i < budget && pending.Count > 0; i++)
+                {
+                    if (i > 0 && !service.AllowExtra(i, Driver.WallMs - now)) break;
+                    live.World.CheckDisplayed(slice:true);
+                    live.World.Read(++applied, pending.Dequeue(), paced);
+                    Driver.WallMs += cost;
+                    Check(live.World.PublishedTick == applied &&
+                        (paced || live[10].Position.X == 10 + applied * .125f), "unconfirmed receipt");
+                }
+                service.End(Driver.WallMs);
+                live.World.Draw(!paced, allowCorrection:true);
+                float x = live[10].Position.X;
+                float behind = 10 + applied * .125f - x;
+                Check(x >= previous && behind >= 0 && behind <= .125f, "invalid outage correction");
+                if (paint == 480)
+                    Check(depth > 90 && x > previous && x < previous + .125f, "snapped at delivery");
+                if (paint >= 480)
+                {
+                    peak = Math.Max(peak, applied - before);
+                    if (paint > 496 && depth > 12)
+                    {
+                        Check(behind > 0 && (applied - before) * cost == 4,
+                              "late recovery snapped or delayed decoding");
+                        lateBlend = true;
+                    }
+                }
+                previous = x;
+            }
+            Check(peak <= 7 && (cost == 0 || lateBlend), "deep burst did not exercise smoothing");
+            Check(previous == 40 && sent == applied && applied == 240 &&
+                NativeEvents.Seen == events + sent && NativeEffects.Spawned == effects + sent,
+                "outage lost packets or repeated effects");
+            live.Match(source);
+        }
+    }
+
     static void DeferredPickup()
     {
         var source = new Scene(true);
@@ -1509,6 +1574,7 @@ static class Program
         PacedScene();
         DesktopRecovery();
         RecoveryTraces();
+        DesktopOutage();
         DeferredPickup();
         SparseCapture();
         DistributedLookups();

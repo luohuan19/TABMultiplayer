@@ -395,7 +395,7 @@ class Test
             var d = new Desktop();
             int through = 0, first = 0, peak = 0;
             double released = -1, drain = -1;
-            for (int i = 0; i < fps * 6; i++)
+            for (int i = 0; i < fps * 10; i++)
             {
                 double now = i * 1000.0 / fps;
                 if (now < 3000 || now >= 3000 + gap)
@@ -412,7 +412,8 @@ class Test
                 peak = Math.Max(peak, d.applied - before);
                 if (drain < 0 && now > released + 20 && through - d.applied <= 1)
                     drain = now + work - released;
-                if (now >= released + 1300) Check(through - d.applied <= 2, "long recovery stuck");
+                double deadline = Math.Max(1300, gap * 30.0 / (fps - 30) + 200);
+                if (now >= released + deadline) Check(through - d.applied <= 2, "long recovery stuck");
             }
             Check(drain >= 0, "undrained long burst");
             return (first, peak, drain);
@@ -423,10 +424,74 @@ class Test
         Check(after.drain <= before.drain + 210, "excess recovery delay");
         if (cost == 0)
         {
-            Check(after.peak <= 5 && after.peak < before.peak, "unbounded catch-up");
+            int bound = gap <= 1000 ? 5 : (int)Math.Ceiling((1000.0 / fps) * (1 / Fast + 96 / 180.0));
+            Check(after.peak <= bound && after.peak < before.peak, "unbounded catch-up");
             if (!split) Console.WriteLine("long burst fps={0} gap={1} peakTicks={2}->{3} drainMs={4:F1}->{5:F1}",
                 fps, gap, before.peak, after.peak, before.drain, after.drain);
         }
+    }
+
+    // Repeated delivery gaps while a focused client keeps
+    // painting. The first recovery resets the pose clock, and subsequent
+    // gaps arrive too soon for twelve new samples or a one-second timer.
+    static void RepeatedBursts()
+    {
+        foreach (int fps in new[] { 60, 80, 120 })
+        foreach (int cost in new[] { 0, 1, 2, 4 })
+        {
+            var d = new Desktop();
+            int through = 0, starts = 0, peak = 0;
+            for (int i = 0; i < fps * 7; i++)
+            {
+                double now = i * 1000.0 / fps;
+                double phase = (now - 2000) % 750;
+                if (now < 2000 || phase >= 450)
+                    through = i * 30 / fps;
+                int before = d.applied;
+                double work = d.Draw(now, through, cost);
+                Check(work <= 4, "repeated burst exceeded CPU budget");
+                if (now < 2000) continue;
+                if (phase == 450)
+                {
+                    Check(through - before >= 12 && d.applied == before + 1, "lost repeat protection");
+                    starts++;
+                }
+                peak = Math.Max(peak, d.applied - before);
+                // At 60 FPS a four millisecond decode fits only once per
+                // paint. Give the real CPU budget time to drain 23 updates.
+                if (phase >= 125 && phase < 450)
+                    Check(through == d.applied, "debt accumulated across bursts");
+            }
+            Check(starts == 7 && peak <= 3, "missed repeated delivery");
+        }
+    }
+
+    static void DeepBurstBoundaries()
+    {
+        Desktop Warm(bool interrupt = false)
+        {
+            var d = new Desktop();
+            for (int i = 0; i < 400; i++)
+                d.Draw(i * 12.5, Math.Min(89, i * 30 / 80), 0, playing:!interrupt || i != 345);
+            return d;
+        }
+        foreach (string reason in new[] { "pause", "unfocused", "interrupted", "draining", "renderer", "depth", "stale" })
+        {
+            var d = Warm(reason == "interrupted");
+            int before = d.applied;
+            if (reason == "stale")
+                for (int i = 400; i < 560; i++) d.Draw(i * 12.5, before, 0);
+            double now = reason == "renderer" ? 5050 : reason == "stale" ? 7000 : 5000;
+            d.Draw(now, before + (reason == "depth" ? 97 : 60), 0, reason != "pause",
+                reason != "unfocused", draining:reason == "draining");
+            Check(!d.Paced && d.applied - before == NativePacing.MaxBatch, "delayed hard recovery " + reason);
+        }
+        var split = Warm();
+        for (int i = 0; i < 5; i++)
+            split.Draw(5000 + i * 12.5, 91, 0);
+        int first = split.applied;
+        split.Draw(5062.5, 151, 0);
+        Check(split.applied == first + 1, "lost fragmented release");
     }
 
     static void BurstBoundaries()
@@ -641,6 +706,8 @@ class Test
         RepeatedLongRenders();
         FinalDraws();
         BurstBoundaries();
+        DeepBurstBoundaries();
+        RepeatedBursts();
         PresentationBoundaries();
         foreach (int cost in new[]{0, 1, 2, 4, 6, 9})
             foreach (int tps in new[]{30, 20, 10, 0})
@@ -652,6 +719,10 @@ class Test
         foreach (int fps in new[]{10, 30, 60, 80, 120})
             foreach (double cost in new[]{2, 4, 6.8, 13})
                 foreach (bool smooth in new[]{true, false}) CatchUp(fps, cost, smooth);
+        foreach (int fps in new[]{60, 80, 120})
+            foreach (int gap in new[]{1300, 2000, 3000})
+                foreach (int cost in new[]{0, 1, 2, 4})
+                    foreach (bool split in new[]{false, true}) LongBursts(fps, gap, cost, split);
         foreach (int fps in new[]{80, 120})
         {
             foreach (int gap in new[]{400, 700, 1000})

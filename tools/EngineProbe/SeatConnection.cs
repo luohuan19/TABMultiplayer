@@ -401,9 +401,19 @@ internal sealed class SeatConnection : IDisposable
             Interlocked.Exchange(ref socket, null)?.Close();
             throw new ObjectDisposedException(nameof(SeatConnection));
         }
-        return RoomProbe.ConnectSeat(ref socket, ticket.Address, ticket.Port, timeout,
+        byte[] grant = null;
+        bool repair = native && Environment.GetEnvironmentVariable("TABMP_EDGE_REPAIR") != "0";
+        var main = RoomProbe.ConnectSeat(ref socket, ticket.Address, ticket.Port, timeout,
             ticket.Gateway, out route, out selectedEdge, previousEdge,
-            originFirst: native && Environment.GetEnvironmentVariable("TABMP_SEAT_ORIGIN_FIRST") == "1");
+            originFirst: native && Environment.GetEnvironmentVariable("TABMP_SEAT_ORIGIN_FIRST") == "1",
+            grant: repair ? bytes => grant = bytes : null);
+        if (grant == null) return main;
+        return EdgeRepairStream.Open(main, selectedEdge, ticket.Gateway.Edge, grant, message =>
+        {
+#if !NET8_0_OR_GREATER
+            Log.Info(message);
+#endif
+        });
     }
 
     void Read(ulong seed, byte[] digest, bool recover, Action<Guid> retain,

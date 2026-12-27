@@ -45,7 +45,7 @@ def prepare(root):
     for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe',
                  'AuthorityWire', 'AuthorityBenchmark', 'ViewDelta', 'ViewTrace', 'ViewLive', 'SpectatorFeed', 'SpectatorStats', 'EntityChecks', 'OrderTrace', 'Extension',
                  'AuthorityPacing', 'SeatPacing', 'SeatFrameStats', 'SeatFrameLimiter',
-                 'DesktopSeat', 'SeatConnection', 'RoomProbe', 'MayorBallot', 'RoomMayors',
+                 'DesktopSeat', 'SeatConnection', 'EdgeRepairStream', 'RoomProbe', 'MayorBallot', 'RoomMayors',
                  'CloudImport', 'CloudSave', 'RoomPassword', 'ResumeStream', 'FrozenStats', 'FrozenDisplay',
                  'NativePacket', 'NativeColony', 'NativeVisual', 'NativeInfection', 'NativeGrid', 'NativeOrders', 'NativeOrderBinding', 'NativeSlot',
                  'NativeEvents', 'NativeEffects', 'NativeEnd', 'NativeReturns', 'NativeRecall',

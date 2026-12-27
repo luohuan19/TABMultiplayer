@@ -221,6 +221,8 @@ class Program {
         string actual = Log(2, Row(Ready) + Row(Mirror(12000, 1100) + " prefetched=20 inline=4 decodeMs=12,0") + Row(Display) +
             Row(Mirror(12300, 1700) + " prefetched=318 inline=6 decodeMs=161.0") +
             Row("NATIVE SPAWN count=2 totalMs=9.10 peakMs=8,05 tick=12299 model=" + Secret + " createMs=1.25 attachMs=6,25 bindMs=0.55") +
+            Row("EDGE REPAIR notices=301 recoveredBytes=12800") +
+            Row("EDGE REPAIR notices=302 recoveredBytes=2 " + Secret) +
             Row(render) + Row("chat " + render.Replace("players=5", "players=1")) +
             Row(Secret + " password=12345678 C:\\Users\\Private-Alice"));
         // More recent v3, nested backup, wrong file type, or hyperlink.
@@ -236,6 +238,7 @@ class Program {
             Directory.CreateSymbolicLink(Path.Combine(Root, 5.ToString("x32")), Path.Combine(Root, "archive"));
         }
         string summary = Read();
+        Check(summary.Contains("补传提前收到 12.5 KiB"));
         foreach (string sample in new[]{"5 人", "100 个帧间隔", "平均 80.0 FPS", "P95 12.5 ms", "P99 12.5 ms",
             "49.2 FPS", "30.0 TPS", "42.1 ms", "最长帧检测到失焦", "9419 行", "300 次更新平均耗时 2.00 ms",
             "后台预解码 298 次，平均 0.50 ms，主线程追帧解码 2 次", "新增 2 个实体，最慢一次 8.05 ms",
