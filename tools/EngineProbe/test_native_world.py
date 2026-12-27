@@ -15,7 +15,7 @@ class NativeWorldTests(TestCase):
     def test_publisher_to_native_scene(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            for source in ("NativeWorld.cs", "NativePacing.cs", "NativePacket.cs", "ViewDelta.cs"):
+            for source in ("NativeWorld.cs", "NativeDecode.cs", "NativePacing.cs", "NativePacket.cs", "ViewDelta.cs"):
                 shutil.copyfile(HERE / source, root / source)
             (root / "Program.cs").write_text(HARNESS, encoding="utf-8")
             (root / "Tests.csproj").write_text(
@@ -128,7 +128,14 @@ namespace TABMP
 namespace TABMP.Net { class NetCommand {} }
 namespace TABMP.Game
 {
-    static class Log { public static void Info(string value) {} }
+    static class Log
+    {
+        internal static readonly List<string> Births = new();
+        public static void Info(string value)
+        {
+            if (value.StartsWith("NATIVE SPAWN count=")) Births.Add(value);
+        }
+    }
     static class Hud { public static Type ZXEntityType => typeof(DXEntity); }
     static class Engine
     {
@@ -189,7 +196,7 @@ namespace TABMP.MP
 {
     static class AuthorityWire
     {
-        public const int MaxPlayers = 6;
+        public const int MaxPlayers = 6, NativeWindow = 1800;
         public static byte[] Complete(long t, ulong h, List<TABMP.Net.NetCommand> orders, byte[] offer)
             => throw new Exception("expected order-free transport");
     }
@@ -431,11 +438,12 @@ static class Program
             return wire ? World.Write(t, state.Hash, Prefix(t, state.Hash), receipts) : World.Write(t, state.Hash);
         }
         public byte[] Checkpoint() { Use(); return World.Checkpoint(); }
-        public void Read(long t, byte[] bytes, bool smooth = false, bool returning = false, int? worldBytes = null)
+        public void Read(long t, byte[] bytes, bool smooth = false, bool returning = false, int? worldBytes = null,
+                         bool more = false)
         {
             Use();
             Driver.WallMs += 33;
-            World.Read(t, bytes, smooth, returning, worldBytes);
+            World.Read(t, bytes, smooth, returning, worldBytes, more);
             Check(World.PublishedTick == t && game.IAIteration == t + 1 && game.IAIterationInt == t + 1 &&
                 game.GameTime == t * 33.25 && SimContext.Tick == t && SimContext.NextId == t + 100000, "clock");
         }
@@ -480,6 +488,7 @@ static class Program
 
     static void LifetimeAndReturn()
     {
+        Log.Births.Clear();
         var source = new Scene(true);
         var live = new Scene();
         var original = live[10];
@@ -530,6 +539,7 @@ static class Program
         live.Read(3, source.Write());
         live.Match(source);
         Check(old30.Disposed && live[30] == null && oldType.Disposed && live[20] is Tower, "remove or retype");
+        Check(Log.Births.Count == 0, "logged in the middle of spawning");
 
         for (long t = 4; t <= 1200; t++)
         {
@@ -539,6 +549,9 @@ static class Program
             live.Read(t, source.Write());
         }
         live.Match(source);
+        Check(Log.Births.Count == 1 && Log.Births[0].StartsWith("NATIVE SPAWN count=4 ") &&
+            new[] { "peakMs=", "createMs=", "attachMs=", "bindMs=" }.All(Log.Births[0].Contains),
+            "expected exactly one window with a pooled actor and three births on the mirror");
         Mayors.RoundForCheckpoint = 7;
         Mayors.RoomRound = 1;
         var checkpoint = Unpack(Pack(source, source.Checkpoint(), true), true);
@@ -1212,6 +1225,102 @@ static class Program
         Check(live.World.PublishedTick == 0, "published failed frame");
     }
 
+    static void PrefetchedFrames()
+    {
+        var source = new Scene(true);
+        var live = new Scene();
+        var push = live.World.StartPrefetch();
+        Check(!live.World.DecodeReady(0, false), "empty lookahead");
+        var packets = new List<byte[]>();
+        var checkpoint = Array.Empty<byte>();
+        NativeGrid.Extra = new byte[160 * 1024];
+        int previous = Mayors.Restored;
+        Mayors.RoundForCheckpoint = 15;
+        Mayors.RoomRound = 1;
+        for (int i = 0; i < 36; i++)
+        {
+            source[10].Position = new PointF(10 + i, 1 + i);
+            if (i == 5) source.Add(7);
+            if (i == 11) source.Remove(20);
+            NativeGrid.Extra[0] = (byte)i;
+            var frame = source.Write().Append((byte)0xd0).ToArray();
+            packets.Add(frame);
+            if (i == 13) checkpoint = source.Checkpoint();
+            push(i, frame, frame.Length - 1, false);
+        }
+        void Ready(Scene s, bool catchUp)
+        {
+            for (int tries = 0; tries < 100; tries++)
+                if (s.World.DecodeReady(25, catchUp)) return;
+            throw new Exception("native decode stalled");
+        }
+        void Apply(Scene s, int t, bool more = false, bool direct = false)
+        {
+            if (direct)
+            {
+                Check(!s.World.DecodeReady(0, false), "background stole the next catch-up packet");
+                Check(s.World.DecodeReady(0, true), "desktop lost a catch-up step");
+            }
+            else Ready(s, false);
+            s.Use();
+            // The reader has moved on and may already be holding a much
+            // larger compressed delta. The visible array must still be valid.
+            if (t > 0) s.World.CheckDisplayed();
+            NativeGrid.Extra[0] = (byte)t;
+            var frame = packets[t];
+            s.Read(t, frame, worldBytes:frame.Length - 1, more:more);
+            Check(s[10].Position == new PointF(10 + t, 1 + t), "wrong prefetched position");
+        }
+        Ready(live, false);
+        Check(live.World.PublishedTick == -1, "worker advanced display");
+        Reject(() => live.Read(0, packets[0].ToArray(), worldBytes:packets[0].Length - 1), "wrong packet");
+        Reject(() => live.Read(0, packets[0]), "receipt treated as world");
+        // 10 draws per second consuming a 30 TPS backlog. Do not wait
+        // between steps. Alternate exhausting the batch and ending early.
+        for (int i = 0; i < packets.Count; i += 3)
+        {
+            Apply(live, i, more:true);
+            Apply(live, i + 1, more:true, direct:true);
+            Apply(live, i + 2, more:i % 6 == 0, direct:true);
+            live.World.EndDecodeBatch();
+        }
+        Check(live.World.Summary.Contains("prefetched=12 inline=24 "), "inaccurate catch-up sample");
+        live.Match(source);
+        live.World.StopPrefetch();
+        live.World.StopPrefetch();
+        push(36, packets[0], 1, false);
+        Check(!live.World.DecodeReady(0, false), "late packet after shutdown");
+
+        var returning = new Scene();
+        push = returning.World.StartPrefetch();
+        push(13, checkpoint, checkpoint.Length, true);
+        for (int i = 14; i < packets.Count; i++) push(i, packets[i], packets[i].Length - 1, false);
+        Ready(returning, false);
+        Check(Mayors.Restored == previous, "worker restored the vote");
+        NativeGrid.Extra[0] = 13;
+        returning.Read(13, checkpoint, returning:true);
+        Check(Mayors.Restored == 14, "missing checkpoint vote");
+        for (int i = 14; i < packets.Count; i++) Apply(returning, i);
+        returning.Match(source);
+        returning.World.StopPrefetch();
+        var bad = new Scene();
+        push = bad.World.StartPrefetch();
+        push(0, packets[0], 4, false);
+        push(1, packets[1], packets[1].Length - 1, false);
+        Reject(() => Ready(bad, false), "truncated prefetch");
+        Reject(() => Ready(bad, true), "continuation after decode error");
+        Check(bad.World.PublishedTick == -1, "acknowledged malformed prefetch");
+        bad.World.StopPrefetch();
+        var abandoned = new Scene();
+        push = abandoned.World.StartPrefetch();
+        push(0, packets[0], packets[0].Length - 1, false);
+        Ready(abandoned, false);
+        abandoned.World.StopPrefetch();
+        Check(!abandoned.World.DecodeReady(0, false), "unconsumed lookahead after shutdown");
+        NativeGrid.Extra = Array.Empty<byte>();
+        Mayors.Restored = previous;
+    }
+
     static void Main()
     {
         LifetimeAndReturn();
@@ -1228,6 +1337,7 @@ static class Program
         CompressedFrames();
         AllocationBudget();
         LargeFrames();
+        PrefetchedFrames();
         Corruption();
         Console.WriteLine("NativeWorld publisher, mirror, checkpoint and rejection cases passed");
     }

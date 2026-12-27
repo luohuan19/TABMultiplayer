@@ -347,7 +347,8 @@ internal sealed class SeatConnection : IDisposable
     }
 
     internal SeatConnection(SeatTicket ticket, ulong seed, byte[] start, bool recover = false, bool native = false,
-                            bool rejoin = false, Action<Guid> retain = null)
+                            bool rejoin = false, Action<Guid> retain = null,
+                            Action<long, byte[], int, bool> prefetch = null)
     {
         this.ticket = ticket ?? throw new ArgumentNullException(nameof(ticket));
         if (start == null || start.Length != 32) throw new InvalidDataException("Invalid starting world digest");
@@ -368,7 +369,7 @@ internal sealed class SeatConnection : IDisposable
             social = new NativeSocial.Inbox(ticket.Slot, ticket.Players);
         }
         byte[] digest = (byte[])start.Clone();
-        Start(() => Read(seed, digest, recover, retain));
+        Start(() => Read(seed, digest, recover, retain, prefetch));
     }
 
     void Start(Action work)
@@ -394,7 +395,8 @@ internal sealed class SeatConnection : IDisposable
             ticket.Gateway, out route, out selectedEdge, previousEdge);
     }
 
-    void Read(ulong seed, byte[] digest, bool recover, Action<Guid> retain)
+    void Read(ulong seed, byte[] digest, bool recover, Action<Guid> retain,
+              Action<long, byte[], int, bool> prefetch)
     {
         // Only this reader dials. A candidate may fail even after the room
         // accepts its proof, so keep the last working edge until replay commits.
@@ -542,6 +544,9 @@ internal sealed class SeatConnection : IDisposable
             last = now;
             if (!frames.TryAdd((tick, hash, orders, payload, pendingOffer, checkpoint && voted, wireBytes, now)))
                 throw new InvalidDataException("Seat frame queue full");
+            // Only the verified, immutable world prefix is eligible. The
+            // game thread still consumes all receipts and votes in TryReceive.
+            if (native) prefetch?.Invoke(tick, payload, payload.Length - orders.Count, checkpoint);
             pendingOffer = null;
         }
         if (native && !Closed)

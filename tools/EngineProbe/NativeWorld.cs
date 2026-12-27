@@ -18,7 +18,7 @@ namespace TABMP.MP;
 // The authenticated room owns one publisher. Each desktop owns a disposable
 // native scene, seeded with the exact same five files. No save can be created
 // from the scene. The separate browser reader never receives this stream.
-internal sealed class NativeWorld
+internal sealed partial class NativeWorld
 {
     internal const int Version = 0x45564154; // TAV revision 14, optional TMV4 motion residuals
     const int Lifetime = 1, Shape = 2, Appearance = 4, Queue = 8;
@@ -42,7 +42,6 @@ internal sealed class NativeWorld
     readonly NativeGarrison garrison = new NativeGarrison();
     readonly NativeEvents events;
     readonly NativeEffects effects;
-    readonly ViewDelta.Reader reader = new ViewDelta.Reader();
     readonly ViewDelta.MotionHistory motion = new ViewDelta.MotionHistory();
     byte[] unpackBuffer = Array.Empty<byte>();
     readonly MemoryStream output = new MemoryStream(65536);
@@ -60,6 +59,7 @@ internal sealed class NativeWorld
     int count, changed, created, removed, maxSize;
     long last = -1, totalBytes, work, interpolations;
     long poseWork, modelWork, mapWork, packWork, mergeWork, captureWork, emitWork;
+    SpawnTimings spawnTimings;
     long rowBytes, colonyBytes, modelBytes, gridBytes;
     static readonly bool serialCapture = Environment.GetEnvironmentVariable("TABMP_PROBE_MODEL_SERIAL") == "1";
     internal long PublishedTick => last;
@@ -317,7 +317,7 @@ internal sealed class NativeWorld
         $"maxBytes={maxSize} workMs={Millis(work):F1} positionsMs={Millis(poseWork):F1} " +
         $"modelsMs={Millis(modelWork):F1} worldMs={Millis(mapWork):F1} packMs={Millis(packWork):F1}" +
         (source ? $" mergeMs={Millis(mergeWork):F1} captureMs={Millis(captureWork):F1} emitMs={Millis(emitWork):F1}" : "") +
-        $" rowBytes={rowBytes} colonyBytes={colonyBytes} modelBytes={modelBytes} gridBytes={gridBytes}";
+        $" rowBytes={rowBytes} colonyBytes={colonyBytes} modelBytes={modelBytes} gridBytes={gridBytes}" + ahead?.Stats;
 
     // Measure the four uncompressed sections, including the clock in rows.
     // A peer that starts with a return checkpoint has its own byte baseline.
@@ -349,7 +349,11 @@ internal sealed class NativeWorld
         totalBytes += bytes;
         maxSize = Math.Max(maxSize, bytes);
         work += Stopwatch.GetTimestamp() - since;
-        if (tick == 0 || tick % 300 == 299) Log.Info("NATIVE " + (source ? "PUBLISH " : "MIRROR ") + Summary);
+        if (tick == 0 || tick % 300 == 299)
+        {
+            Log.Info("NATIVE " + (source ? "PUBLISH " : "MIRROR ") + Summary);
+            if (!source) spawnTimings.Report();
+        }
     }
 
     // A change record is addressed by the number of unchanged rows since
@@ -599,6 +603,37 @@ internal sealed class NativeWorld
         return point;
     }
 
+    // Only time births, never the full actor scan. Keep one slowest sample
+    // per summary window and format it outside the scene mutation path.
+    struct SpawnTimings
+    {
+        int count;
+        long total, peak, tick, create, attach, bind;
+        Type type;
+
+        internal void Sample(Type model, long start, long createdAt, long attachedAt, long end)
+        {
+            count++;
+            total += end - start;
+            if (count > 1 && end - start <= peak) return;
+            peak = end - start;
+            tick = SimContext.Tick;
+            type = model;
+            create = createdAt - start;
+            attach = attachedAt - createdAt;
+            bind = end - attachedAt;
+        }
+
+        internal void Report()
+        {
+            if (count == 0) return;
+            Log.Info($"NATIVE SPAWN count={count} totalMs={Millis(total):F2} peakMs={Millis(peak):F2} " +
+                $"tick={tick} model={G.NeutralTypeName(type)} createMs={Millis(create):F2} " +
+                $"attachMs={Millis(attach):F2} bindMs={Millis(bind):F2}");
+            this = default;
+        }
+    }
+
     Actor Spawn(in Checksum.Row row, ulong templateId, PointF position, SizeF size)
     {
         // A template is resolved only in the local, installed game. A remote
@@ -609,15 +644,20 @@ internal sealed class NativeWorld
         var occupant = game.GetEntityByID(row.Id);
         if (occupant != null)
             throw new InvalidDataException($"Native actor {row.Id:X} still occupied by {occupant.GetType().Name}");
+        long start = Stopwatch.GetTimestamp();
         DXEntity e = model.CreateInstance();
+        long createdAt = Stopwatch.GetTimestamp();
         e.ID = row.Id;
         e.Size = size;
         e.Position = position;
         e.AddToScene();
+        long attachedAt = Stopwatch.GetTimestamp();
         if (!ReferenceEquals(game.GetEntityByID(row.Id), e))
             throw new InvalidDataException("Scene refused native identity");
         created++;
-        return Bind(e, row.Id, row.Type);
+        var actor = Bind(e, row.Id, row.Type);
+        spawnTimings.Sample(e.GetType(), start, createdAt, attachedAt, Stopwatch.GetTimestamp());
+        return actor;
     }
 
     void Retire(Actor actor)
@@ -639,35 +679,22 @@ internal sealed class NativeWorld
         return size;
     }
 
-    internal void Read(long tick, byte[] payload, bool smooth, bool returning = false, int? worldBytes = null)
+    internal void Read(long tick, byte[] payload, bool smooth, bool returning = false, int? worldBytes = null,
+                       bool more = false)
     {
         long since = Stopwatch.GetTimestamp();
         if (source || (returning ? last != -1 || tick < 0 : tick != last + 1) || PhysicsStep.Pending || Driver.TicksRun != 0 ||
             DXPhysicWorld.Iteration != physics || SimContext.InSim)
             throw new InvalidDataException("Local simulation or discontinuous native data");
         int encodedLength = worldBytes ?? payload?.Length ?? 0;
-        int length = encodedLength;
-        byte[] plain = Unpack(payload, ref length);
-        using var stream = new MemoryStream(plain, 0, length, false);
+        var input = new Input(tick, payload, encodedLength, returning);
+        var frame = ahead == null ? Decode(input) : ahead.Get(input);
+        using var stream = new MemoryStream(frame.Plain, 0, frame.Length, false);
         using var r = new BinaryReader(stream);
-        if (r.ReadInt32() != Version) throw new InvalidDataException("Unknown native packet version");
-        double time = r.ReadDouble();
-        long ia = r.ReadInt64(), nextId = r.ReadInt64();
-        if (!(time >= 0 && time <= int.MaxValue) || ia != tick + 1 || nextId < 0)
-            throw new InvalidDataException($"Invalid remote clock at {tick} time={time} ia={ia} id={nextId}");
-        if (returning)
-        {
-            int rounds = r.ReadInt32();
-            if (rounds < 0 || rounds > 100000) throw new InvalidDataException("Invalid mayor history");
-            Mayors.RestoreRound(rounds);
-        }
-        int bytes = r.ReadInt32();
-        if (bytes < 40 || bytes > ViewDelta.MaxBytes || bytes > stream.Length - stream.Position)
-            throw new InvalidDataException("Invalid native row length");
-        reader.ApplyMotion(plain, checked((int)stream.Position), bytes);
-        stream.Position += bytes;
-        if (reader.Tick != tick || reader.IsKeyframe != (tick == 0 || returning))
-            throw new InvalidDataException("Invalid native baseline");
+        stream.Position = frame.Offset;
+        if (returning) Mayors.RestoreRound(frame.Rounds);
+        double time = frame.Time;
+        long ia = frame.IA, nextId = frame.NextId;
         Begin(tick, reader.Count, false, returning);
         long rowEnd = stream.Position, afterRows = Stopwatch.GetTimestamp();
         poseWork += afterRows - since;
@@ -766,7 +793,9 @@ internal sealed class NativeWorld
         mapWork += Stopwatch.GetTimestamp() - afterModels;
         pacing.Applied(tick, Driver.WallMs, smooth && !returning);
         finishedPose = !smooth || (moving.Count == 0 && !effects.Moving);
+        displayed = reader.Rows;
         Finish(tick, reader.Count, reader.EntityHash, encodedLength, since);
+        ahead?.Release(more);
     }
 
     // The disposable scene drives both picking and drawing. Sample only
@@ -849,7 +878,7 @@ internal sealed class NativeWorld
                 while (start < hi)
                 {
                     int mid = (start + hi) >> 1;
-                    if (reader.Rows[mid].Id <= previous) start = mid + 1;
+                    if (displayed[mid].Id <= previous) start = mid + 1;
                     else hi = mid;
                 }
                 if (start == count) start = 0;
@@ -860,9 +889,9 @@ internal sealed class NativeWorld
         {
             var a = active[i];
             if (a.Entity.Disposed || a.Entity.ID != a.Id || !ReferenceEquals(game.GetEntityByID(a.Id), a.Entity) ||
-                a.Entity.Position != a.To || a.To != Target(reader.Rows[i]))
+                a.Entity.Position != a.To || a.To != Target(displayed[i]))
                 throw new InvalidDataException($"Display mismatch tick={last} id={a.Id:X} type={a.Entity.GetType().Name}");
         }
-        checkedThrough = end == count ? null : (ulong?)reader.Rows[end - 1].Id;
+        checkedThrough = end == count ? null : (ulong?)displayed[end - 1].Id;
     }
 }

@@ -160,6 +160,7 @@ public sealed partial class Session
                 // Only a display-less test process may wait on the first
                 // packet. Never put the desktop's camera/input loop to sleep.
                 int wait = ReplayClock.TestSeat && i == 0 ? 25 : 0;
+                if (!nativeWorld.DecodeReady(wait, catchUp: i > 0)) break;
                 if (!seat.TryReceive(out long tick, out ulong hash, out var orders, out byte[] data, wait)) break;
                 bool returning = tick == seat.RejoinTick;
                 if (returning ? checkedTick != -1 || !NativeRecall.IsReturn || orders.Count != 0 :
@@ -180,7 +181,8 @@ public sealed partial class Session
                 long poses = nativeWorld.ReadPoseTicks, models = nativeWorld.ReadModelTicks, map = nativeWorld.ReadWorldTicks;
                 int changed = nativeWorld.ChangedActors;
                 using (SeatStats.Measure(SeatFrameStats.Part.NativeRead))
-                    nativeWorld.Read(tick, data, paced && !returning, returning, worldBytes);
+                    nativeWorld.Read(tick, data, paced && !returning, returning, worldBytes,
+                        more: i + 1 < budget && i + 1 < buffered);
                 SeatStats.NativeApplied(nativeWorld.ReadPoseTicks - poses, nativeWorld.ReadModelTicks - models,
                     nativeWorld.ReadWorldTicks - map, unchecked(nativeWorld.ChangedActors - changed), nativeWorld.MovingActors);
                 queue.Present(tick, returning);
@@ -208,6 +210,7 @@ public sealed partial class Session
                 if (testOrders && !testBallotOnly && tick == 35 && ticket.Slot == 1 && AcceptSeatOrders) Bot.ProbeSharedActions();
                 if (checkedTick == _lastTick) break;
             }
+            if (budget > 1) nativeWorld.EndDecodeBatch();
             if (!ReplayClock.TestSeat) nativeCatchUp.End(Driver.WallMs);
             bool paused = seat.HostPaused || Mayors.RoomRound > 0;
             if (checkedTick >= 0 && game.Paused != paused) SetLocalPaused(paused);

@@ -183,8 +183,10 @@ class Program {
         focused.Frame(3000, false);
         focused.Frame(4000, true);
         string render = "NATIVE RENDER players=5 through=12299 " + focused.Report();
-        string actual = Log(2, Row(Ready) + Row(Mirror(12000, 1100)) + Row(Display) +
-            Row(Mirror(12300, 1700)) + Row(render) + Row("chat " + render.Replace("players=5", "players=1")) +
+        string actual = Log(2, Row(Ready) + Row(Mirror(12000, 1100) + " prefetched=20 inline=4 decodeMs=12,0") + Row(Display) +
+            Row(Mirror(12300, 1700) + " prefetched=318 inline=6 decodeMs=161.0") +
+            Row("NATIVE SPAWN count=2 totalMs=9.10 peakMs=8,05 tick=12299 model=" + Secret + " createMs=1.25 attachMs=6,25 bindMs=0.55") +
+            Row(render) + Row("chat " + render.Replace("players=5", "players=1")) +
             Row(Secret + " password=12345678 C:\\Users\\Private-Alice"));
         // More recent v3, nested backup, wrong file type, or hyperlink.
         string old = Log(3, Row(Display));
@@ -200,7 +202,9 @@ class Program {
         }
         string summary = Read();
         foreach (string sample in new[]{"5 人", "100 个帧间隔", "平均 80.0 FPS", "P95 12.5 ms", "P99 12.5 ms",
-            "49.2 FPS", "30.0 TPS", "42.1 ms", "最长帧检测到失焦", "9419 行", "300 次更新平均耗时 2.00 ms"})
+            "49.2 FPS", "30.0 TPS", "42.1 ms", "最长帧检测到失焦", "9419 行", "300 次更新平均耗时 2.00 ms",
+            "后台预解码 298 次，平均 0.50 ms，主线程追帧解码 2 次", "新增 2 个实体，最慢一次 8.05 ms",
+            "创建 1.25 ms，挂载 6.25 ms，绑定 0.55 ms"})
             Check(summary.Contains(sample));
         Missing(DateTime.UtcNow); // starting the game must not select a previous session
         using (var open = new FileStream(actual, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) {
@@ -225,6 +229,12 @@ class Program {
               summary.Contains("RTT 测量中") && summary.Contains("可能在暂停") && !summary.Contains("平均耗时"));
         Log(8, Row(render));
         Check(Read().Contains("暂无最近窗口"));
+        foreach (string broken in new[]{"", " prefetched=30 inline=1 decodeMs=10.0",
+            " prefetched=30 inline=2 decodeMs=1.0", " prefetched=30 inline=2 decodeMs=NaN"}) {
+            Log(8, Row(Mirror(100, 150) + " prefetched=10 inline=2 decodeMs=5.0") +
+                Row(Mirror(120, 200) + broken));
+            Check(!Read().Contains("后台预解码"));
+        }
         ForegroundWindows(render);
         for (int i=9; i<=24; i++) Log(i, Row(Display));
         Missing(); // 16 live log candidates max

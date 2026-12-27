@@ -358,15 +358,19 @@ public sealed partial class Session
         if (fpsLimit != 0) limiter = new SeatFrameLimiter(fpsLimit);
         var loaded = Checksum.Take(-1);
         File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
+        Action<long, byte[], int, bool> prefetch = null;
         if (ReplayClock.NativeSeat)
         {
             nativeWorld = new NativeWorld(DXGame.Current, loaded, false);
+            if (Environment.GetEnvironmentVariable("TABMP_NATIVE_PREFETCH") != "0")
+                prefetch = nativeWorld.StartPrefetch();
             if (ReplayClock.MeasureNative) frozen = new FrozenWorld(DXGame.Current, loaded);
             nativeSmooth = ReplayClock.SmoothSeat && !ReplayClock.PerformanceSeat;
         }
         seat = new SeatConnection(ticket, SimContext.SessionSeed, StartingWorld(loaded), recover: true,
             native: ReplayClock.NativeSeat, rejoin: ReplayClock.NativeSeat && NativeRecall.IsReturn,
-            retain: ReplayClock.NativeSeat ? key => NativeRecall.Remember(_recDir, key) : (Action<Guid>)null);
+            retain: ReplayClock.NativeSeat ? key => NativeRecall.Remember(_recDir, key) : (Action<Guid>)null,
+            prefetch: prefetch);
         ProbeSubmit = (kind, data) => SubmitSeatOrder(kind, data);
         seatClock.Start();
         WatchNativeFocus();
@@ -447,6 +451,7 @@ public sealed partial class Session
         limiter?.Dispose();
         limiter = null;
         SeatStats.Stop();
+        nativeWorld?.StopPrefetch();
         if (seat == null) return;
         if (ReplayClock.NativeSeat && seat.Unsent + seat.InFlight != 0)
             Log.Warn($"NATIVE ORDERS closing unsent={seat.Unsent} inFlight={seat.InFlight}");

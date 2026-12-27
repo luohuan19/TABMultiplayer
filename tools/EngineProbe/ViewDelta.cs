@@ -529,7 +529,9 @@ internal static class ViewDelta
         internal bool IsKeyframe { get; private set; }
         internal ulong EntityHash { get; private set; }
         internal int Count { get; private set; }
-        // Consumers may borrow the current prefix only until the next Apply.
+        // Apply reads the old Rows and writes exclusively to scratch.
+        // One subsequent Apply is safe while a display borrows this array.
+        // Release the borrow before starting a second subsequent Apply.
         internal Row[] Rows { get; private set; } = Array.Empty<Row>();
         Row[] scratch = Array.Empty<Row>();
 

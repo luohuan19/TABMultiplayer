@@ -165,6 +165,7 @@ internal static class OrderWarmup
                 Include(typeof(NativeGarrison), "Read");
                 Include(typeof(NativeMayors), "Read");
                 Include(typeof(NativeWarnings), "Read");
+                count += SpawnWarmup.Prepare();
             }
         }
         Include(typeof(ProbeRecording), "Dispatched");
@@ -192,5 +193,75 @@ internal static class OrderWarmup
         if (nextId != SimContext.NextId || Driver.TicksRun != 0)
             throw new InvalidOperationException("Unexpected state change during order preparation");
         Log.Info($"ORDER PREP enabled=1 methods={count} elapsedUs={watch.ElapsedTicks * 1000000 / Stopwatch.Frequency}");
+    }
+}
+
+// A loaded colony may never have instantiated a particular building or troop.
+// Compile only the local instance methods used when attaching its display.
+// No template lookup, object creation, callbacks, static constructors or ticks.
+internal static class SpawnWarmup
+{
+    internal static int Prepare(int budgetMs = 100)
+    {
+        if (Environment.GetEnvironmentVariable("TABMP_PROBE_SPAWN_PREP") == "0") return 0;
+        var watch = Stopwatch.StartNew();
+        const BindingFlags instance = G.All & ~BindingFlags.Static;
+        int prepared = 0, skipped = 0;
+        bool limited = false;
+
+        // Bound the extra loading work between JIT requests. An individual
+        // compilation cannot be interrupted. Allow a different game build
+        // or runtime to fall back to the ordinary first-use JIT.
+        bool Stop() => limited || (limited = watch.ElapsedMilliseconds >= budgetMs);
+        void Compile(MethodBase method)
+        {
+            if (method == null || method.IsAbstract || method.ContainsGenericParameters) { skipped++; return; }
+            if (Stop()) return;
+            RuntimeHelpers.PrepareMethod(method.MethodHandle);
+            prepared++;
+        }
+        void Warm(string name, params string[] callbacks)
+        {
+            if (Stop()) return;
+            try
+            {
+                var type = G.T(name);
+                Compile(type.GetConstructor(instance, null, Type.EmptyTypes, null));
+                foreach (var callback in callbacks)
+                {
+                    if (Stop()) return;
+                    Compile(type.GetMethod(G.OrigMethodName(name, callback), instance));
+                }
+            }
+            catch (Exception e) when (e is MemberAccessException || e is AmbiguousMatchException ||
+                e is TypeLoadException || e is NotSupportedException || e is InvalidProgramException ||
+                e is ArgumentException)
+            {
+                skipped++;
+            }
+        }
+
+        // The first fishing hut in the recorded opening exercises these
+        // shared construction components. Prioritize them on slow machines.
+        Warm("ZX.Components.CBuildable", "OnEntityAttached", "OnInitInstance", "OnSceneAdded");
+        Warm("ZX.Entities.FishermanCottage", "OnCreateSceneObject");
+        Warm("ZX.Entities.CottageHouse");
+        Warm("ZX.Entities.Building", "OnSceneAdded");
+        Warm("ZX.Entities.Structure", "OnCreateSceneObject", "get_DefaultComponents");
+        Warm("ZX.Components.CResourceGenerator", "OnEntityAttached", "OnSceneAdded", "OnCreateSceneObject");
+        Warm("ZX.Components.CFloorUndeBuilding", "OnEntityAttached", "OnSceneAdded", "OnCreateSceneObject");
+        Warm("ZX.Entities.Unit", "OnCreateSceneObject", "get_DefaultComponents");
+        Warm("ZX.Entities.Colonist", "OnSceneAdded", "get_DefaultComponents");
+        Warm("ZX.Entities.Ranger");
+        Warm("ZX.Entities.SoldierRegular");
+        Warm("ZX.Entities.Sniper");
+        Warm("ZX.Entities.Dwelling", "OnInitInstance");
+        Warm("ZX.Entities.TentHouse");
+        Warm("ZX.Entities.Wall", "OnSceneAdded");
+        Warm("ZX.Components.CWall", "OnEntityAttached", "OnSceneAdded");
+        Warm("ZX.Components.CEnergyTransferer", "OnEntityAttached", "OnSceneAdded", "OnCreateSceneObject");
+        watch.Stop();
+        Log.Info($"NATIVE SPAWN PREP methods={prepared} skipped={skipped} limited={limited} elapsedUs={watch.ElapsedTicks * 1000000 / Stopwatch.Frequency}");
+        return prepared;
     }
 }

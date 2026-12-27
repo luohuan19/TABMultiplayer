@@ -60,7 +60,7 @@ internal static class PerformanceSummary
             if (summary != null) return summary;
         }
         throw new NoData(since == DateTime.MinValue
-            ? "未在最近的对局中找到 v4.0 性能记录。请进入游戏运行几秒后重试。"
+            ? "未在最近的对局中找到云端房间性能记录。请进入游戏运行几秒后重试。"
             : "本次游戏还没有性能记录。请等画面开始更新后再试。");
     }
 
@@ -105,6 +105,12 @@ internal static class PerformanceSummary
         @"colony=[A-F0-9]{16} grid=[A-F0-9]{16} updates=[0-9]{1,16} created=[0-9]{1,12} " +
         @"removed=[0-9]{1,12} poses=[0-9]{1,16} bytes=[0-9]{1,18} maxBytes=[0-9]{1,8} " +
         @"workMs=([0-9]{1,12}[.,][0-9])(?: |\z)");
+    static readonly Regex Decode = new Regex(
+        @" prefetched=([0-9]{1,12}) inline=([0-9]{1,12}) decodeMs=([0-9]{1,12}[.,][0-9])\z");
+    static readonly Regex Spawn = new Regex(
+        @"\ANATIVE SPAWN count=([1-9][0-9]{0,8}) totalMs=[0-9]{1,10}[.,][0-9]{2} peakMs=([0-9]{1,8}[.,][0-9]{2}) " +
+        @"tick=[0-9]{1,12} model=\S{1,256} createMs=([0-9]{1,8}[.,][0-9]{2}) " +
+        @"attachMs=([0-9]{1,8}[.,][0-9]{2}) bindMs=([0-9]{1,8}[.,][0-9]{2})\z");
 
     // SeatFrameStats.NativeWindow repeats the complete lowest-FPS sample
     // in each display record. Never splice timings from different windows.
@@ -128,6 +134,7 @@ internal static class PerformanceSummary
     {
         bool native = false, lostFocus = false;
         Match render = null, display = null, window = null, mirror = null, previous = null, slow = null, orders = null;
+        Match decode = null, priorDecode = null, spawn = null;
         using var reader = new StringReader(tail);
         string line;
         while ((line = reader.ReadLine()) != null)
@@ -146,7 +153,18 @@ internal static class PerformanceSummary
             {
                 native = true;
                 Match m = Mirror.Match(message);
-                if (m.Success) { previous = mirror; mirror = m; }
+                if (m.Success)
+                {
+                    previous = mirror;
+                    mirror = m;
+                    priorDecode = decode;
+                    decode = Decode.Match(message);
+                }
+            }
+            else if (message.StartsWith("NATIVE SPAWN count=", StringComparison.Ordinal))
+            {
+                Match m = Spawn.Match(message);
+                if (m.Success) spawn = m;
             }
             else if (message.StartsWith("SEAT DISPLAY ", StringComparison.Ordinal))
             {
@@ -168,7 +186,7 @@ internal static class PerformanceSummary
         if (!native) return null;
         if (render == null && display == null && mirror == null)
             throw new NoData("本局尚无可用的性能采样。请将游戏切到前台并继续运行几秒后再试。");
-        var result = new StringBuilder("TABMP v4.0.1 云端房间");
+        var result = new StringBuilder("TABMP v4.1 云端房间");
         if (render != null) result.Append(Format($" · {Number(render, 1):0} 人"));
         result.AppendLine();
         if (render != null && Number(render, 2) > 0 && Number(render, 3) > 0)
@@ -207,7 +225,24 @@ internal static class PerformanceSummary
                 double ticks = Number(mirror, 1) - Number(previous, 1);
                 double cost = (Number(mirror, 3) - Number(previous, 3)) / ticks;
                 result.Append(Format($"，两次采样间 {ticks:0} 次更新平均耗时 {cost:F2} ms"));
+                if (priorDecode?.Success == true && decode.Success)
+                {
+                    double background = Number(decode, 1) - Number(priorDecode, 1);
+                    double inline = Number(decode, 2) - Number(priorDecode, 2);
+                    double elapsed = Number(decode, 3) - Number(priorDecode, 3);
+                    if (background > 0 && inline >= 0 && background + inline == ticks && elapsed >= 0)
+                    {
+                        result.AppendLine();
+                        result.Append(Format($"后台预解码 {background:0} 次，平均 {elapsed / background:F2} ms，主线程追帧解码 {inline:0} 次"));
+                    }
+                }
             }
+        }
+        if (spawn != null)
+        {
+            result.AppendLine();
+            result.AppendLine(Format($"最近一批新增 {Number(spawn, 1):0} 个实体，最慢一次 {Number(spawn, 2):F2} ms"));
+            result.Append(Format($"其中创建 {Number(spawn, 3):F2} ms，挂载 {Number(spawn, 4):F2} ms，绑定 {Number(spawn, 5):F2} ms"));
         }
         return result.ToString().TrimEnd();
     }

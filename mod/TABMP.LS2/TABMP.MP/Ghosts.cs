@@ -46,6 +46,11 @@ public static class Ghosts
 		public DXObject Foot;
 
 		public DXObject[,] Tiles;
+
+		// The last successful draw on this layer. Keep-alives only refresh S and At.
+		public State Applied;
+
+		public object Layer;
 	}
 
 	/// <summary>The last state sent and when (for change detection and the keep-alive).</summary>
@@ -228,10 +233,11 @@ public static class Ghosts
 		DXIsometricGridObject current = DXIsometricGridObject.Current;
 		lock (_lock)
 		{
+			double now = Now;
 			foreach (KeyValuePair<int, Remote> item in _remote)
 			{
 				Remote value = item.Value;
-				if (!Shown(s) || current == null || !value.S.On || !(Now - value.At < 1500.0) || item.Key == s.Me)
+				if (!Shown(s) || current == null || !value.S.On || now - value.At >= 1500.0 || item.Key == s.Me)
 				{
 					Hide(value);
 					continue;
@@ -240,28 +246,76 @@ public static class Ghosts
 				{
 					value.Foot = NativeGhost(out value.Tiles);
 				}
-				if (value.Foot.Scene == null)
+				var layer = current.IsometricMiddle;
+				if (value.Foot.Scene == null || !ReferenceEquals(value.Layer, layer))
 				{
-					current.IsometricMiddle.AddObject(value.Foot);
-				}
-				value.Foot.Area = value.S.Area;
-				int num = Math.Min(10, (int)Math.Round(value.S.Area.Width));
-				int num2 = Math.Min(10, (int)Math.Round(value.S.Area.Height));
-				for (int i = 0; i < 10; i++)
-				{
-					for (int j = 0; j < 10; j++)
+					value.Applied.On = false;
+					if (value.Foot.Scene != null)
 					{
-						DXObject dXObject = value.Tiles[i, j];
-						if (dXObject.Visible = i < num && j < num2)
-						{
-							// The same red tint the game uses for a blocked cell.
-							dXObject.HueRotation = ((value.S.Valid && !IsBad(value.S, i * 10 + j)) ? 0f : (-80f));
-						}
+						value.Foot.RemoveFromParent();
 					}
+					layer.AddObject(value.Foot);
+					value.Layer = layer;
 				}
-				value.Foot.Visible = true;
+				Apply(value);
 			}
 		}
+	}
+
+	private static void Apply(Remote ghost)
+	{
+		State previous = ghost.Applied;
+		State next = ghost.S;
+		bool refresh = !previous.On || !ghost.Foot.Visible;
+		bool areaChanged = refresh || previous.Area != next.Area;
+		bool cellsChanged = refresh || previous.Area.Size != next.Area.Size || previous.Valid != next.Valid
+			|| previous.Bad0 != next.Bad0 || previous.Bad1 != next.Bad1;
+		if (!areaChanged && !cellsChanged)
+		{
+			return;
+		}
+		// A failed engine setter must force a full repaint on the next frame.
+		ghost.Applied.On = false;
+		if (areaChanged)
+		{
+			ghost.Foot.Area = next.Area;
+		}
+		if (cellsChanged)
+		{
+			int width = Math.Min(10, (int)Math.Round(next.Area.Width));
+			int height = Math.Min(10, (int)Math.Round(next.Area.Height));
+			int oldWidth = refresh ? 10 : Math.Min(10, (int)Math.Round(previous.Area.Width));
+			int oldHeight = refresh ? 10 : Math.Min(10, (int)Math.Round(previous.Area.Height));
+			int columns = Math.Max(width, oldWidth);
+			int rows = Math.Max(height, oldHeight);
+			for (int x = 0; x < columns; x++)
+			{
+				for (int y = 0; y < rows; y++)
+				{
+					bool visible = x < width && y < height;
+					bool wasVisible = x < oldWidth && y < oldHeight;
+					if (refresh || visible != wasVisible)
+					{
+						ghost.Tiles[x, y].Visible = visible;
+					}
+					if (!visible)
+					{
+						continue;
+					}
+					int index = x * 10 + y;
+					bool blocked = IsBad(next, index);
+					if (refresh || !wasVisible || blocked != IsBad(previous, index))
+					{
+						ghost.Tiles[x, y].HueRotation = blocked ? -80f : 0f;
+					}
+				}
+			}
+		}
+		if (refresh)
+		{
+			ghost.Foot.Visible = true;
+		}
+		ghost.Applied = next;
 	}
 
 	/// <summary>The game's cursor tile image, taken from the HUD's cursor; null (plain green tiles) if it can't be found.</summary>
@@ -352,9 +406,13 @@ public static class Ghosts
 		}
 	}
 
-	/// <summary>True if cell k is blocked.</summary>
-	private static bool IsBad(State s, int k)
+	/// <summary>Invalid placements tint all cells red, otherwise only blocked cells are red.</summary>
+	private static bool IsBad(in State s, int k)
 	{
+		if (!s.Valid)
+		{
+			return true;
+		}
 		if (k >= 64)
 		{
 			return (s.Bad1 & (ulong)(1L << k - 64)) != 0;
@@ -364,7 +422,8 @@ public static class Ghosts
 
 	private static void Hide(Remote r)
 	{
-		if (r.Foot != null)
+		r.Applied.On = false;
+		if (r.Foot != null && r.Foot.Visible)
 		{
 			r.Foot.Visible = false;
 		}
