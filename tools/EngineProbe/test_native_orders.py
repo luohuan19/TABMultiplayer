@@ -20,6 +20,8 @@ class NativeOrdersTests(TestCase):
             'ZX.Entities.TheInn': 'int_3 int_4 list_5',
             'ZX.Components.CBuilder': 'float_0 int_0 int_1 style_0',
             'ZX.Components.CRallyPoint': 'list_0 tmode_0',
+            'ZX.GUI.OMeter+Style': ('dximage_0 dximage_1 dximage_2 int_0 int_1 int_2 int_3 '
+                                    'color_0 color_1 color_2 color_3 dxshaderEffect_Border_0'),
             'Class42': ' '.join(f'style_{i}' for i in range(13))
         }
         for suffix in ('', '.steam'):
@@ -38,8 +40,7 @@ class NativeOrdersTests(TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copyfile(HERE / 'NativeOrders.cs', root / 'NativeOrders.cs')
-            meters = '\n'.join(f'public static readonly object style_{i} = new();' for i in range(13))
-            (root / 'Program.cs').write_text(HARNESS.replace('/* styles */', meters))
+            (root / 'Program.cs').write_text(HARNESS)
             (root / 'Tests.csproj').write_text(
                 '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
                 '<OutputType>Exe</OutputType><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
@@ -59,6 +60,7 @@ using ZX;
 using ZX.Commands;
 using ZX.Components;
 using ZX.Entities;
+using MeterStyle = ZX.GUI.OMeter.Style;
 
 static class Class42 { /* styles */ }
 class Class54
@@ -70,6 +72,10 @@ class Class54
 }
 namespace DXVision
 {
+    class DXImage {}
+    class DXImageColor : DXImage {}
+    class DXImageBitmap : DXImage {}
+    class DXShaderEffect_Border {}
     class DXEntityTemplate { public ulong ID; }
     class DXProject
     {
@@ -82,6 +88,33 @@ namespace DXVision
         public readonly List<DXComponent> Components = new();
         public void AddComponent(DXComponent c) => Components.Add(c);
         public void RemoveComponent(DXComponent c) => Components.Remove(c);
+    }
+}
+namespace ZX.GUI
+{
+    class OMeter
+    {
+        public class Style
+        {
+            static readonly DXImage sharedImage = new();
+            static readonly DXShaderEffect_Border sharedBorder = new();
+            public DXImage dximage_0 = sharedImage, dximage_1 = sharedImage, dximage_2;
+            public int int_0, int_1 = 4, int_2 = 17, int_3 = 20;
+            public Color color_0 = Color.Red, color_1 = Color.Empty, color_2 = Color.Blue, color_3 = Color.White;
+            public DXShaderEffect_Border dxshaderEffect_Border_0 = sharedBorder;
+            public Style(int index)
+            {
+                int_0 = index;
+                if (index != 3 && index != 8) return;
+                int_0 = 1; int_1 = 5; int_2 = 1; int_3 = 1;
+                color_0 = Color.Black; color_1 = Color.Yellow; color_2 = Color.DarkOrange; color_3 = Color.Empty;
+                dxshaderEffect_Border_0 = null;
+                dximage_0 = index == 3 ? new DXImageColor() : null;
+                dximage_1 = index == 3 ? new DXImageColor() : null;
+                dximage_2 = index == 3 ? new DXImageBitmap() : null;
+            }
+            public Style Copy() => (Style)MemberwiseClone();
+        }
     }
 }
 namespace ZX {
@@ -144,7 +177,7 @@ namespace ZX.Components
     {
         public float float_0;
         public int int_0, int_1;
-        public object style_0;
+        public MeterStyle style_0;
     }
     enum Rally { Normal, Patrol = 6 }
     class CRallyPoint : DXComponent { public List<PointF> list_0 = new(); public Rally tmode_0; }
@@ -330,8 +363,125 @@ class Program
         Check(GC.GetAllocatedBytesForCurrentThread() - before < 1024 && slots == view.list_5 &&
             hud.Refreshes == 9);
     }
+    static void SavedMeters()
+    {
+        var owner = new Building();
+        var job = new CBuilder { float_0 = .31f, int_0 = 3, int_1 = 1, style_0 = Class42.style_9 };
+        owner.AddComponent(job);
+        byte[] known = Write(new NativeOrders(owner), true);
+        var clone = Class42.style_9.Copy();
+        clone.color_0 = Color.FromArgb(Color.Red.ToArgb());
+        job.style_0 = clone;
+        var source = new NativeOrders(owner);
+        var view = new Building();
+        var replica = new NativeOrders(view);
+        byte[] initial = Write(source, true);
+        Check(job.style_0 == clone && initial.SequenceEqual(known) && Checkpoint(source).SequenceEqual(known));
+        Read(replica, initial);
+        var meter = view.Components.OfType<CBuilder>().Single();
+        Check(meter.style_0 == Class42.style_9 && meter.float_0 == job.float_0);
+
+        // Reuse the same saved object. The checkpoint still represents
+        // the last captured meter until the next progress delta arrives.
+        clone.int_0 = 12;
+        Check(Checkpoint(source).SequenceEqual(known));
+        var delta = Write(source);
+        Check(delta.Length == 15 && delta[0] == 4 && delta[^1] == 12);
+        foreach (byte index in new byte[] { 13, 14, 254 })
+        {
+            var bad = (byte[])delta.Clone();
+            bad[^1] = index;
+            Reject(replica, bad);
+            Check(meter.style_0 == Class42.style_9);
+        }
+        Read(replica, delta);
+        var returning = new Building();
+        Read(new NativeOrders(returning), Checkpoint(source));
+        Check(meter.style_0 == Class42.style_12 &&
+              returning.Components.OfType<CBuilder>().Single().style_0 == Class42.style_12);
+        job.style_0 = null;
+        delta = Write(source);
+        Check(delta.Length == 15 && delta[^1] == 255);
+        Read(replica, delta);
+        Check(meter.style_0 == null);
+
+        void Unknown(Action<MeterStyle> mutate)
+        {
+            job.style_0 = Class42.style_9.Copy();
+            mutate(job.style_0);
+            try { new NativeOrders(owner).Capture(true); }
+            catch (InvalidDataException) { return; }
+            throw new Exception("Unrecognized saved meter accepted");
+        }
+        Unknown(s => s.int_0 = 99);
+        Unknown(s => s.int_3++);
+        Unknown(s => s.color_1 = Color.FromArgb(0));
+        Unknown(s => s.color_3 = Color.Red);
+        Unknown(s => s.dximage_0 = new DXImage());
+        Unknown(s => s.dximage_1 = null);
+        Unknown(s => s.dximage_2 = new DXImage());
+        Unknown(s => s.dxshaderEffect_Border_0 = new DXShaderEffect_Border());
+        Class42.style_7.int_0 = 9;
+        try
+        {
+            Unknown(s => {});
+            job.style_0 = Class42.style_9;
+            Check(Write(new NativeOrders(owner), true).SequenceEqual(known));
+        }
+        finally { Class42.style_7.int_0 = 7; }
+    }
+
+    static void ScaledMeter()
+    {
+        // Reproduce a saved GOG construction meter. At 2x scale its
+        // dimensions and local image instances differ from Class42's.
+        var owner = new Building();
+        var job = new CBuilder { style_0 = Class42.style_3, float_0 = .27f, int_0 = 11, int_1 = 2 };
+        owner.AddComponent(job);
+        var expected = Write(new NativeOrders(owner), true);
+        job.style_0 = Class42.style_8.Copy();
+        var empty = Write(new NativeOrders(owner), true);
+        Check(!empty.SequenceEqual(expected));
+        var saved = new MeterStyle(3) { int_0 = 3, int_1 = 16, int_2 = 6, int_3 = 1,
+                                       color_3 = Color.FromArgb(0) };
+        Check(!saved.color_3.IsEmpty && Class42.style_3.color_3.IsEmpty);
+        job.style_0 = saved;
+        var src = new NativeOrders(owner);
+        Check(Write(src, true).SequenceEqual(expected) && Checkpoint(src).SequenceEqual(expected));
+        var view = new Building();
+        Read(new NativeOrders(view), Checkpoint(src));
+        var meter = view.Components.OfType<CBuilder>().Single();
+        Check(meter.style_0 == Class42.style_3 && meter.float_0 == .27f && job.style_0 == saved);
+
+        for (int i = 0; i < 100; i++) Check(!src.Capture(false));
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 2000; i++) Check(!src.Capture(false));
+        Check(GC.GetAllocatedBytesForCurrentThread() - before < 1024);
+
+        void Unknown(Action<MeterStyle> mutate)
+        {
+            job.style_0 = saved.Copy();
+            mutate(job.style_0);
+            try { new NativeOrders(owner).Capture(true); }
+            catch (InvalidDataException) { return; }
+            throw new Exception("Accepted an unrecognized scaled meter");
+        }
+        Unknown(s => s.dximage_2 = new DXImageColor());
+        Unknown(s => s.dximage_1 = null);
+        Unknown(s => s.int_2 = 8);
+        Unknown(s => s.dxshaderEffect_Border_0 = new DXShaderEffect_Border());
+        Unknown(s => s.color_3 = Color.FromArgb(1));
+        Unknown(s => s.color_3 = Color.Transparent);
+        saved.dximage_0 = saved.dximage_1 = saved.dximage_2 = null;
+        job.style_0 = saved;
+        var delta = Write(src);
+        Check(delta.Length == 15 && delta[^1] == 8 && Checkpoint(src).SequenceEqual(empty));
+    }
+
     static void Main()
     {
+        SavedMeters();
+        ScaledMeter();
         Inn();
         var zombie = new NativeOrders(new Zombie());
         var neutral = new NativeOrders(new Building { zxteamType_0 = ZXTeamType.Neutral });
@@ -488,4 +638,5 @@ class Program
         Check(mirror.zxcommand_0 == ZXCommand.Mine);
     }
 }
-'''
+'''.replace('/* styles */', '\n'.join(
+    f'public static readonly MeterStyle style_{i} = new({i});' for i in range(13)))

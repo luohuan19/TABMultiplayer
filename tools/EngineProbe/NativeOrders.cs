@@ -514,7 +514,7 @@ internal sealed class NativeOrders
                 Validate(factor, max, repaired);
                 int index = reader.ReadByte();
                 Check(index < Styles.Length || index == byte.MaxValue, "unknown progress meter");
-                if (index < Styles.Length) style = Styles[index].GetValue(null);
+                if (index < Styles.Length) style = Styles[index]();
             }
         }
         if ((changes & Rally) != 0)
@@ -614,7 +614,7 @@ internal sealed class NativeOrders
         ModeField = G.F(Route + "::tmode_0"), PathField = G.F(Route + "::list_0"),
         ExtraField = G.F(Entity + "::bool_1"), PriorityField = G.F(Entity + "::zxtargetPriorityType_0"),
         RangeField = G.F(Entity + "::int_1");
-    static readonly FieldInfo[] Styles = MeterStyles();
+    static readonly Func<object>[] Styles = MeterStyles();
     static readonly Func<object, bool> Controllable = Filter();
     static readonly Func<object, int> Team = Get<int>(G.F(Entity + "::zxteamType_0"));
     static readonly int PlayerId = Convert.ToInt32(Enum.Parse(G.T("ZX.ZXTeamType"), "Player"));
@@ -765,17 +765,18 @@ internal sealed class NativeOrders
         return Expression.Lambda<Action<object, object, bool, Hud.Target>>(set, obj, cmd, active, t).Compile();
     }
 
-    static FieldInfo[] MeterStyles()
+    static Func<object>[] MeterStyles()
     {
         Check(OrderType.IsValueType && QueueField.FieldType == typeof(List<>).MakeGenericType(OrderType) &&
               ModeField.FieldType.IsEnum && typeof(DXComponent).IsAssignableFrom(BuilderType) &&
               typeof(DXComponent).IsAssignableFrom(RallyType), "unsupported game component layout");
-        var fields = new FieldInfo[13];
+        var fields = new Func<object>[13];
         for (int i = 0; i < fields.Length; i++)
         {
             var f = G.F("Class42::style_" + i);
             Check(f.IsStatic && f.FieldType == StyleField.FieldType, "invalid meter type");
-            fields[i] = f;
+            // The engine replaces the table when UI scale changes.
+            fields[i] = Expression.Lambda<Func<object>>(Expression.Field(null, f)).Compile();
         }
         return fields;
     }
@@ -784,7 +785,82 @@ internal sealed class NativeOrders
     {
         if (style == null) return byte.MaxValue;
         for (byte i = 0; i < Styles.Length; i++)
-            if (Equals(Styles[i].GetValue(null), style)) return i;
+            if (ReferenceEquals(Styles[i](), style)) return i;
+        if (style.GetType() == StyleField.FieldType) return SavedMeter.Resolve(style);
         throw new InvalidDataException("Native orders: unknown progress meter");
+    }
+
+    // A loaded CBuilder can retain the original desktop's generated images
+    // and pixel sizes. Only the local preset number belongs on the wire.
+    // Read the fields directly, without invoking any game UI constructors.
+    static class SavedMeter
+    {
+        static Func<object, T> Field<T>(string name) => Get<T>(G.F("ZX.GUI.OMeter+Style::" + name));
+        static readonly Func<object, int> Margin = Field<int>("int_0"), Height = Field<int>("int_1"),
+            Tile = Field<int>("int_2"), Gap = Field<int>("int_3");
+        static readonly Func<object, Color> Back = Field<Color>("color_0"), First = Field<Color>("color_1"),
+            Second = Field<Color>("color_2"), End = Field<Color>("color_3");
+        static readonly Func<object, object> Image = Field<object>("dximage_0"),
+            Cap = Field<object>("dximage_1"), Fill = Field<object>("dximage_2"),
+            Border = Field<object>("dxshaderEffect_Border_0");
+
+        static bool Same(Color a, Color b) => a.IsEmpty == b.IsEmpty && a.ToArgb() == b.ToArgb();
+        static bool Palette(object a, object b) =>
+            Same(Back(a), Back(b)) && Same(First(a), First(b)) && Same(Second(a), Second(b));
+
+        static bool Exact(object a, object b) =>
+            Margin(a) == Margin(b) && Height(a) == Height(b) && Tile(a) == Tile(b) && Gap(a) == Gap(b) &&
+            ReferenceEquals(Image(a), Image(b)) && ReferenceEquals(Cap(a), Cap(b)) &&
+            ReferenceEquals(Fill(a), Fill(b)) && ReferenceEquals(Border(a), Border(b)) &&
+            Palette(a, b) && Same(End(a), End(b));
+
+        // The game's unbordered job meters use floor(8 * unit) pixels
+        // in height, floor(1.6 * unit) margin and floor(3 * unit) tiles
+        // (both at least one). Allow any common scale within that pixel.
+        static bool JobLayout(object a)
+        {
+            int h = Height(a), tile = Tile(a);
+            // The save round-trip turns the unused Color.Empty end cap
+            // into ARGB zero. Only these borderless presets omit the cap.
+            return h > 0 && Gap(a) == 1 && Border(a) == null && End(a).ToArgb() == 0 &&
+                   Margin(a) == Math.Max(1, h / 5) &&
+                   tile >= Math.Max(1, 3L * h / 8) && tile <= Math.Max(1, (3L * h + 2) / 8);
+        }
+
+        internal static byte Resolve(object a)
+        {
+            byte match = byte.MaxValue;
+            for (byte i = 0; i < Styles.Length; i++)
+            {
+                object b = Styles[i]();
+                if (b == null || !Exact(a, b)) continue;
+                Check(match == byte.MaxValue, "ambiguous progress meter");
+                match = i;
+            }
+            if (match != byte.MaxValue) return match;
+            if (JobLayout(a))
+            {
+                // Presets 3 and 8 share their entire color ramp. The game
+                // generates image caches lazily. Choose the command preset
+                // for a populated image set and the construction one otherwise.
+                bool empty = Image(a) == null && Cap(a) == null && Fill(a) == null;
+                bool generated = Image(a)?.GetType().FullName == "DXVision.DXImageColor" &&
+                    Cap(a)?.GetType().FullName == "DXVision.DXImageColor" &&
+                    Fill(a)?.GetType().FullName == "DXVision.DXImageBitmap";
+                if (empty || generated)
+                {
+                    for (byte i = 0; i < Styles.Length; i++)
+                    {
+                        if (i != (empty ? 8 : 3) && i != 5 && i != 9 && i != 10) continue;
+                        object b = Styles[i]();
+                        if (b == null || !JobLayout(b) || !Palette(a, b)) continue;
+                        Check(match == byte.MaxValue, "ambiguous progress meter");
+                        match = i;
+                    }
+                }
+            }
+            Check(match != byte.MaxValue, "unknown progress meter");
+            return match;
+        }
     }
 }
