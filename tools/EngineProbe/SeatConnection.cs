@@ -157,6 +157,50 @@ internal sealed class SeatConnection : IDisposable
         }
     }
 
+    // One monotonic clock on this computer, from local queue admission to
+    // applying the server's reply. Replies include refusals. Do not confuse
+    // this with a successful action, a network ping or monitor latency.
+    internal sealed class OrderTimings
+    {
+        const int Limit = 128;
+        readonly (double Total, double Local)[] recent = new (double, double)[Limit];
+        readonly double[] sorted = new double[Limit];
+        int count, next, epoch;
+        string report = "";
+
+        // The reader may observe an entire pause or reconnect between two
+        // draws. Only the generation crosses threads. The game thread owns
+        // all samples, including the one currently being applied.
+        internal void Interrupt() => Interlocked.Increment(ref epoch);
+        internal int Epoch => Volatile.Read(ref epoch);
+
+        internal void Applied(long start, int generation, long arrived, long end)
+        {
+            if (start <= 0 || generation != Epoch || arrived < start || end < arrived) return;
+            double ms = 1000.0 / Stopwatch.Frequency;
+            recent[next] = ((end - start) * ms, (end - arrived) * ms);
+            next = (next + 1) % Limit;
+            if (count < Limit) count++;
+            report = null;
+        }
+
+        // Calculate exact nearest-rank P95 only at display report time.
+        internal string Report()
+        {
+            if (report != null) return report;
+            double sum = 0, local = 0;
+            for (int i = 0; i < count; i++)
+            {
+                sorted[i] = recent[i].Total;
+                sum += recent[i].Total;
+                local += recent[i].Local;
+            }
+            Array.Sort(sorted, 0, count);
+            return report = FormattableString.Invariant(
+                $" orderReplyMs={count}/{sum/count:F1}/{sorted[count-1-count/20]:F1}/{sorted[count-1]:F1}/{local/count:F1}");
+        }
+    }
+
     // Immutable status snapshots cross from the socket reader to the UI.
     // They contain participation only, never the candidates or ballots.
     sealed class VoteStatus
@@ -192,7 +236,7 @@ internal sealed class SeatConnection : IDisposable
     TcpClient socket;
     Stream transport;
     readonly BlockingCollection<(long Tick, ulong Hash, List<NetCommand> Orders, byte[] Payload, byte[] Offer,
-                                 bool Voted, int WireBytes)> frames;
+                                 bool Voted, int WireBytes, long Arrived)> frames;
     int nativeBytes;
     readonly BlockingCollection<(long Tick, ulong Hash, uint Request, CmdKind Kind, byte[] Data)> outgoing;
     long received = -1, verified = -1;
@@ -205,8 +249,12 @@ internal sealed class SeatConnection : IDisposable
     // transport. A reconnect replays that transport, never this FIFO.
     internal const int PauseOrderLimit = 256, PauseByteLimit = 1024 * 1024;
     const int InputHeader = sizeof(byte) + sizeof(uint) + sizeof(ushort) + sizeof(int);
-    readonly Queue<(CmdKind Kind, byte[] Data)> waiting;
-    readonly Queue<int> sentSizes;
+    readonly Queue<(CmdKind Kind, byte[] Data, long Start, int Epoch)> waiting;
+    readonly Queue<(int Bytes, long Start, int Epoch)> sent;
+    readonly OrderTimings timings;
+    (long Start, int Epoch, long Arrived) applying;
+    internal void InterruptOrders() => timings?.Interrupt();
+    internal string OrderReport() => timings?.Report() ?? "";
     int pendingBytes, pauseRemaining;
     bool playingFeedback;
     internal int Unsent => waiting?.Count ?? 0;
@@ -291,6 +339,7 @@ internal sealed class SeatConnection : IDisposable
     void ReplyToPause(uint serial)
     {
         if (serial == 0 || serial != heartbeatSerial + 1) throw new InvalidDataException("Invalid pause sequence");
+        InterruptOrders();
         heartbeatSerial = serial;
         if (Interlocked.Increment(ref queuedVoteReplies) > (native ? AuthorityWire.NativeVoteWindow : AuthorityWire.VoteWindow) ||
             !outgoing.TryAdd((VoteReplyMessage, 0, serial, default, null)))
@@ -307,13 +356,14 @@ internal sealed class SeatConnection : IDisposable
         this.native = native;
         this.rejoin = rejoin;
         int window = native ? AuthorityWire.NativeWindow : AuthorityWire.Window;
-        frames = new BlockingCollection<(long, ulong, List<NetCommand>, byte[], byte[], bool, int)>(window);
+        frames = new BlockingCollection<(long, ulong, List<NetCommand>, byte[], byte[], bool, int, long)>(window);
         outgoing = new BlockingCollection<(long, ulong, uint, CmdKind, byte[])>(
             window + AuthorityWire.PendingLimit + 1 + (native ? AuthorityWire.NativeVoteWindow + 1 : AuthorityWire.VoteWindow));
         if (native)
         {
-            waiting = new Queue<(CmdKind, byte[])>();
-            sentSizes = new Queue<int>(AuthorityWire.PendingLimit);
+            waiting = new Queue<(CmdKind, byte[], long, int)>();
+            sent = new Queue<(int, long, int)>(AuthorityWire.PendingLimit);
+            timings = new OrderTimings();
             publish = new NativeSocial.Outbox(ScheduleSocial);
             social = new NativeSocial.Inbox(ticket.Slot, ticket.Players);
         }
@@ -352,6 +402,7 @@ internal sealed class SeatConnection : IDisposable
         var stream = OpenTransport(10000, out var route, out var candidateEdge);
         void CommitRoute()
         {
+            InterruptOrders();
             lastEdge = candidateEdge;
 #if !NET8_0_OR_GREATER
             Log.Info("SEAT ROUTE " + route);
@@ -443,6 +494,7 @@ internal sealed class SeatConnection : IDisposable
                 // matching decision, even when no vote heartbeat was due.
                 if (!AuthorityWire.ValidMayor(pair, out int round))
                     throw new InvalidDataException("Invalid native election");
+                InterruptOrders();
                 Volatile.Write(ref offeredMayorRound, round);
                 pendingOffer = pair;
             }
@@ -488,7 +540,7 @@ internal sealed class SeatConnection : IDisposable
             if (tick >= 2 && last != 0 && now - last > Interlocked.Read(ref maxReceiveGap))
                 Interlocked.Exchange(ref maxReceiveGap, now - last);
             last = now;
-            if (!frames.TryAdd((tick, hash, orders, payload, pendingOffer, checkpoint && voted, wireBytes)))
+            if (!frames.TryAdd((tick, hash, orders, payload, pendingOffer, checkpoint && voted, wireBytes, now)))
                 throw new InvalidDataException("Seat frame queue full");
             pendingOffer = null;
         }
@@ -599,7 +651,12 @@ internal sealed class SeatConnection : IDisposable
                 outstanding--;
                 if (native)
                 {
-                    pendingBytes -= sentSizes.Dequeue();
+                    // Receive validates at most one order per seat per
+                    // frame. The authority consumes each seat's FIFO in
+                    // order, assigning its own global sequence numbers.
+                    var input = sent.Dequeue();
+                    pendingBytes -= input.Bytes;
+                    applying = (input.Start, input.Epoch, frame.Arrived);
                     if (pauseRemaining > 0) pauseRemaining--;
                 }
             }
@@ -625,6 +682,11 @@ internal sealed class SeatConnection : IDisposable
         }
         catch (InvalidOperationException) when (Closed) { return false; }
         Interlocked.Exchange(ref verified, tick);
+        if (applying.Start != 0)
+        {
+            timings.Applied(applying.Start, applying.Epoch, applying.Arrived, Stopwatch.GetTimestamp());
+            applying = default;
+        }
         TryFinish();
         // Never advance the sending window from unverified frames, timers
         // or vote heartbeats. Keep the ACK ahead of its replacement input.
@@ -646,7 +708,7 @@ internal sealed class SeatConnection : IDisposable
             waiting.Dequeue();
             request++;
             outstanding++;
-            sentSizes.Enqueue(InputHeader + next.Data.Length);
+            sent.Enqueue((InputHeader + next.Data.Length, next.Start, next.Epoch));
         }
     }
 
@@ -658,8 +720,10 @@ internal sealed class SeatConnection : IDisposable
         int bytes = InputHeader + data.Length;
         // Keep ordinary live play at its prior limit. While draining a
         // pause, new clicks join the tail and never overtake earlier ones.
+        int epoch = timings.Epoch;
         bool paused = hold == Hold.Manual;
-        int limit = paused || PauseBacklog ? PauseOrderLimit : AuthorityWire.PendingLimit;
+        bool backlog = paused || PauseBacklog;
+        int limit = backlog ? PauseOrderLimit : AuthorityWire.PendingLimit;
         if (waiting.Count + outstanding >= limit || bytes > PauseByteLimit - pendingBytes ||
             uint.MaxValue - request <= waiting.Count)
         {
@@ -667,7 +731,7 @@ internal sealed class SeatConnection : IDisposable
             return false;
         }
         byte[] copy = (byte[])data.Clone();
-        waiting.Enqueue((kind, copy));
+        waiting.Enqueue((kind, copy, backlog ? 0 : Stopwatch.GetTimestamp(), epoch));
         pendingBytes += bytes;
         // The final paused orders may all be in flight. Keep the enlarged
         // FIFO until those orders have appeared in authoritative frames.

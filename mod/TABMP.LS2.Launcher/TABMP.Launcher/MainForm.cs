@@ -1345,7 +1345,8 @@ internal sealed partial class MainForm : Form
 			{
 				var version = FileVersionInfo.GetVersionInfo(room);
 				if (version.ProductName == "TABMP Cloud Room" && version.FileMajorPart >= 4)
-					Text += $" · {Txt.CloudRoom} v{version.FileMajorPart}.{version.FileMinorPart}";
+					Text += $" · {Txt.CloudRoom} v{version.FileMajorPart}.{version.FileMinorPart}" +
+						(version.FileBuildPart > 0 ? $".{version.FileBuildPart}" : "");
 			}
 		}
 		catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||

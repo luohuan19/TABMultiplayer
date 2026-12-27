@@ -178,7 +178,7 @@ public sealed partial class Session
         if (!toggle) return;
         bool enabled = ReplayClock.NativeSeat ? nativeSmooth = !nativeSmooth : (Cfg.Smooth = !Cfg.Smooth);
         Log.Info($"SEAT interpolation={enabled} tick={checkedTick}");
-        ShowNotice(enabled ? "单位插值已开启" : "单位插值已关闭", 2000);
+        ShowNotice((ReplayClock.NativeSeat ? "单位和镜头平滑" : "单位插值") + (enabled ? "已开启" : "已关闭"), 2000);
         // Start a fresh measurement window to keep the two modes comparable.
         sampleAt = -1;
     }
@@ -263,7 +263,7 @@ public sealed partial class Session
                 $"maxReceiveGapMs={seat.TakeReceiveGap():F1} rttMs={rtt:F1} fpsLimit={fpsLimit} interpolation={(ReplayClock.NativeSeat ? nativeSmooth : Cfg.Smooth)} posePeriodMs={(nativeWorld?.PeriodMs ?? displayClock.PosePeriodMs):F1} " +
                 $"seatInputs={submitted} paintRequests={paintRequests} paintsServiced={paintsServiced} verified={checkedTick + 1}/{ticket.Ticks} " +
                 SeatStats.ViewAverages() +
-                (ReplayClock.NativeSeat ? SeatStats.NativeWindow(fps, tps, rtt, fpsLimit, nativeSmooth) : "") +
+                (ReplayClock.NativeSeat ? SeatStats.NativeWindow(fps, tps, rtt, fpsLimit, nativeSmooth) + seat.OrderReport() : "") +
                 (peak.Gap > 33 ? " " + peak.Detail() : ""));
             if (nativeFrames != null && seatClock.ElapsedMilliseconds >= nextFrameReport)
             {

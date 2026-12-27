@@ -98,6 +98,8 @@ internal static class PerformanceSummary
         @"maxQueue=[0-9]{1,6} maxFrameMs=[0-9]{1,8}[.,][0-9] over50ms=[0-9]{1,8} " +
         @"maxReceiveGapMs=[0-9]{1,8}[.,][0-9] rttMs=(-1[.,]0|[0-9]{1,7}[.,][0-9])(?: |\z)");
     static readonly Regex Window = new Regex(@" nativeActive=[01] nativeWindowMs=([0-9]{1,8}\.[0-9])(?: |\z)");
+    static readonly Regex Orders = new Regex(@" orderReplyMs=(?<count>[1-9][0-9]?|1[01][0-9]|12[0-8])/" +
+        Fields(@"[0-9]{1,8}\.[0-9]", "average", "p95", "peak", "local") + @"(?: |\z)");
     static readonly Regex Mirror = new Regex(
         @"\ANATIVE MIRROR ticks=([0-9]{1,12}) rows=([0-9]{1,7}) hash=[A-F0-9]{16} " +
         @"colony=[A-F0-9]{16} grid=[A-F0-9]{16} updates=[0-9]{1,16} created=[0-9]{1,12} " +
@@ -125,7 +127,7 @@ internal static class PerformanceSummary
     static string Parse(string tail)
     {
         bool native = false, lostFocus = false;
-        Match render = null, display = null, window = null, mirror = null, previous = null, slow = null;
+        Match render = null, display = null, window = null, mirror = null, previous = null, slow = null, orders = null;
         using var reader = new StringReader(tail);
         string line;
         while ((line = reader.ReadLine()) != null)
@@ -153,6 +155,7 @@ internal static class PerformanceSummary
                 {
                     display = m;
                     window = Window.Match(message);
+                    orders = Orders.Match(message);
                     Match low = Foreground.Match(message);
                     if (low.Success) slow = low;
                     // Only the longest frame carries a focus observation.
@@ -165,7 +168,7 @@ internal static class PerformanceSummary
         if (!native) return null;
         if (render == null && display == null && mirror == null)
             throw new NoData("本局尚无可用的性能采样。请将游戏切到前台并继续运行几秒后再试。");
-        var result = new StringBuilder("TABMP v4.0 云端房间");
+        var result = new StringBuilder("TABMP v4.0.1 云端房间");
         if (render != null) result.Append(Format($" · {Number(render, 1):0} 人"));
         result.AppendLine();
         if (render != null && Number(render, 2) > 0 && Number(render, 3) > 0)
@@ -176,6 +179,12 @@ internal static class PerformanceSummary
         }
         else result.AppendLine("暂缺有效聚焦帧间隔，尚不能计算平均帧率和分位数。");
         result.AppendLine("聚焦统计排除了失焦、暂停、保存、投票和重连时段。");
+        if (orders?.Success == true)
+        {
+            string Value(string name) => orders.Groups[name].Value;
+            result.AppendLine($"本机指令入队到应用云端回执（最近 {Value("count")} 条，含拒绝）");
+            result.AppendLine($"平均 {Value("average")} ms，P95 {Value("p95")} ms，最长 {Value("peak")} ms，其中收包后本机平均耗时 {Value("local")} ms");
+        }
         if (slow != null) DescribeForeground(result, slow);
         if (display != null)
         {

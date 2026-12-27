@@ -49,7 +49,7 @@ def prepare(root):
                  'CloudImport', 'CloudSave', 'RoomPassword', 'ResumeStream', 'FrozenStats', 'FrozenDisplay',
                  'NativePacket', 'NativeColony', 'NativeVisual', 'NativeGrid', 'NativeOrders', 'NativeOrderBinding', 'NativeSlot',
                  'NativeEvents', 'NativeEffects', 'NativeEnd', 'NativeReturns', 'NativeRecall',
-                 'NativeAnimation', 'NativePlayTest', 'NativeMayors', 'NativeWorld', 'NativePacing', 'NativeSeat', 'NativeRecovery',
+                 'NativeAnimation', 'NativeCamera', 'NativePlayTest', 'NativeMayors', 'NativeWorld', 'NativePacing', 'NativeSeat', 'NativeRecovery',
                  'NativeSelection', 'NativeSupply', 'NativeMinimap', 'NativeSocial', 'NativeParticipants', 'NativePreferences',
                  'NativeFanout', 'NativeWarnings', 'NativeFire', 'NativePower', 'NativeGarrison', 'CloudSnapshot'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')

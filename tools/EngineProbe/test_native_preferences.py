@@ -28,9 +28,9 @@ class NativePreferencesTests(TestCase):
         self.assertIn('info.EnvironmentVariables["TABMP_NATIVE_ROOM"] = NativeRecall.Enabled ? "1" : "0";', JOIN)
         self.assertIn('if (request.Classic) info.EnvironmentVariables["TABMP_SEAT_CLASSIC"] = "1";', JOIN)
         self.assertIn('画面兼容模式', JOIN)
-        self.assertIn('无法加入 v3.9.5 房间', JOIN)
+        self.assertIn('无法加入 v4.0 房间', JOIN)
         self.assertIn('AssemblyProduct("TABMP Cloud Room")', JOIN)
-        self.assertIn('AssemblyFileVersion("4.0.0.0")', JOIN)
+        self.assertIn('AssemblyFileVersion("4.0.1.0")', JOIN)
         self.assertIn('version.ProductName == "TABMP Cloud Room"', FORM)
         self.assertIn('{Txt.CloudRoom} v{version.FileMajorPart}.{version.FileMinorPart}', FORM)
         for key in ('Ctrl+Shift+I', 'Ctrl+Shift+J', 'Ctrl+Shift+P', 'Shift+中键', '按住 ~', '空格'):

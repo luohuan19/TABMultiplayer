@@ -1,4 +1,4 @@
-# 云端房间 v4.0 和引擎验证工具
+# 云端房间 v4.0.1 和引擎验证工具
 
 本页适用于 `0.20.2-catchup.7` 的云端房间和 GOG 64 位 1.1.4。玩家请看[中文启动器开房](#v40-中文启动器开房)与[队友如何加入](#队友如何加入)。后半部分为维护和复测步骤。游戏文件由各玩家自行安装，服务端使用房主提供的独立副本。
 
@@ -31,7 +31,7 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 
 这份副本面向无显示测试。常规 Windows 玩家仍需使用完整安装。工具不会检查每张地图是否能成功加载，遇到资源缺失时保留原 ZIP 和报错，按具体路径补齐测试副本。不要把游戏文件、存档或个人日志提交到仓库。
 
-## v4.0 中文启动器开房
+## v4.0.1 中文启动器开房
 
 此版本适用于 1～6 人共享基地。云端节点和所有玩家都须使用 GOG 64 位 1.1.4。所有人使用同一整合包，解压到新文件夹，打开根目录的 `They Are Billions Unofficial Multiplayer Mod.exe`。直连、中继、独立基地和 Steam 混联仍使用原联机大厅。保留完整的 `CloudRoom` 子目录。
 
@@ -98,7 +98,7 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 房主先在管理窗口输入原存档 ID，点「取回最近存档」。若恢复失败但云端还有可用备份，下载会明确提示末帧未确认。仅在进一步排查时，管理员可在服务器上运行下列命令。把占位文字换成该局的 32 位存档 ID。
 
 ```bash
-bash ~/tabmp-check/tools/cloud-host-v400.sh recover 这里换成本局存档ID
+bash ~/tabmp-check/tools/cloud-host-v401.sh recover 这里换成本局存档ID
 ```
 
 只处理标记为待恢复的本局。命令会核对房间目录、容器 ID 及标签，然后直接从容器读取对应版本的两个文件。不会启动引擎。只有正常结束、引擎末帧记录和下载版本三者一致时才输出 `finished`。非正常退出时最多恢复已经写好的版本，不能保证最后几秒的进度。相同版本文件内容不一致时会保留原件并报错。若服务器磁盘已满，请先腾出空间。未确认取回之前不要删除该房间数据。
@@ -118,7 +118,7 @@ bash ~/tabmp-check/tools/cloud-host-v400.sh recover 这里换成本局存档ID
 
 `try-room.sh` 依赖本项目的预置 Wine 镜像、`tools/runtime-10/image.id`、`runtime/gog-lq`、`logs` 目录及 Docker 权限。该脚本针对已有的单房间验证机，无法自行安装游戏或配置全新主机。服务器还需要 Python 3.9+ 和 OpenSSL。节点上的安装和初始化使用开房账户。
 
-1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v400.sh`、`try-room-v400.sh`、`cloud_archive.py`、`init-room-identity.sh`。
+1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v401.sh`、`try-room-v401.sh`、`cloud_archive.py`、`init-room-identity.sh`。
 2. 原有 v3.9 的房间号配置和证书可以继续使用。首次启用房间号邀请时，在节点上执行下列命令一次。把 `PUBLIC_IPV4` 换成玩家可达的公网 IPv4。只用 ZIP 邀请可以跳过这一步。
 
    ```bash
@@ -138,12 +138,12 @@ bash ~/tabmp-check/tools/cloud-host-v400.sh recover 这里换成本局存档ID
    ./build.sh --with-cloud-room
    ```
 
-4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。原服务器配置只进入客户端的 `CloudRoom/RoomServer.txt`。若按[分发节点说明](../../docs/cloud-v4-edge.zh-CN.md#让队友通过分发机领取席位)设置了 `TABMP_ROOM_ENTRY_PUBLIC`，客户端还会包含 `CloudRoom/RoomEntry.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v400.zip`。若已有同一次构建的 v4.0 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
-5. 在服务器私有的 `try-room-v400.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
+4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。原服务器配置只进入客户端的 `CloudRoom/RoomServer.txt`。若按[分发节点说明](../../docs/cloud-v4-edge.zh-CN.md#让队友通过分发机领取席位)设置了 `TABMP_ROOM_ENTRY_PUBLIC`，客户端还会包含 `CloudRoom/RoomEntry.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v401.zip`。若已有同一次构建的 v4.0.1 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
+5. 在服务器私有的 `try-room-v401.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
 
-保留 v3.9 的脚本、房间包和独立客户端目录，便于回退。每台验证机一次只开一间房，切换版本需先结束当前房间，所有人使用配套的客户端。服务器的 `~/tabmp-check/cloud/<存档ID>/saves/` 保留每个已归档版本，目前没有自动清理。托管房间检测到容器可用磁盘不足 1.5 GiB 时会请求保存并结束。请定期检查空间，提前备份。
+保留 v4.0 的脚本、房间包和独立客户端目录，便于回退。每台验证机一次只开一间房，切换版本需先结束当前房间，所有人使用配套的客户端。服务器的 `~/tabmp-check/cloud/<存档ID>/saves/` 保留每个已归档版本，目前没有自动清理。托管房间检测到容器可用磁盘不足 1.5 GiB 时会请求保存并结束。请定期检查空间，提前备份。
 
-新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。已有主题锁定或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v400.sh` 仍使用旧测试开局，不启用云存档。
+新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。已有主题锁定或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v401.sh` 仍使用旧测试开局，不启用云存档。
 
 ## 从 Windows 加入临时权威房间
 
@@ -207,9 +207,17 @@ NetBird 模式用 `--netbird` 指定游戏节点的地址，再用 `--seat` 选�
 
 在 `SEAT DISPLAY` 中查看 `posePeriodMs` 可了解本机估计的显示周期，只有开启插值时才会使用它。每约两秒统计一次画面间隔。`p95FrameMs` 和 `p99FrameMs` 对应该段较慢的那部分画面。相同视角下这些数值越小，慢帧通常越短。样本少时请连续观察多段。
 
-**五人局出现明显掉帧时**，可在加入窗口勾选「性能优先」，或在桌面命令行使用 `--performance`。本次启动使用 1280×720 窗口，关闭单位移动插值。默认保持原有画面设置。此选项与 800×600 小窗口、兼容模式互斥，不改变存档、地图、云端模拟速度、逐帧校验或其他玩家的显示设置。镜头和输入仍能在两次逻辑更新之间刷新，单位移动在低 TPS 时可能更明显地分步显示。
+**五人局出现明显掉帧时**，可在加入窗口勾选「性能优先」，或在桌面命令行使用 `--performance`。本次启动使用 1280×720 窗口，关闭单位移动插值与镜头平移补偿。默认保持原有画面设置。此选项与 800×600 小窗口、兼容模式互斥，不改变存档、地图、云端模拟速度、逐帧校验或其他玩家的显示设置。镜头和输入仍能在两次逻辑更新之间刷新，单位移动在低 TPS 时可能更明显地分步显示。
 
-开局后按 `Ctrl+Shift+J` 可随时开关本机单位插值，窗口尺寸保持不变。默认模式和性能优先都支持切换。可在相同视角各观察 10 秒，用 `Ctrl+Shift+I` 查看 FPS、TPS 和延迟。切换后会重新开始计量本段画面，`SEAT DISPLAY` 中的 `interpolation` 记录当前开关状态。兼容模式仍沿用旧绘制方式。
+开局后按 `Ctrl+Shift+J` 可随时同时开关本机单位插值和镜头平移补偿，窗口尺寸保持不变。默认模式和性能优先都支持切换。可在相同视角各观察 10 秒，用 `Ctrl+Shift+I` 查看 FPS、TPS 和延迟。切换后会重新开始计量本段画面，`SEAT DISPLAY` 中的 `interpolation` 记录当前开关状态。兼容模式仍沿用旧绘制方式。
+
+### v4.0.1 桌面平滑与指令耗时
+
+普通画面模式默认开启，`Ctrl+Shift+J` 可以在同一局切换。兼容模式保留原始镜头，性能优先模式可按热键开启平滑。
+
+- GOG 版平移距离按场景耗时和镜头宽度计算。仅在本机处于前台、游戏正常进行时，将平移每帧上限由 0.7 放宽到 1.4。未超过原上限时保持原速度。没有累积补偿，松键即停。只匹配关卡镜头中唯一的平移计算，保持缩放、跳转、边界和时钟原样。启动日志显示 `NATIVE CAMERA bounded pan installed` 表示已匹配。未知版本保留原处理。
+- 短时积压时，客户端可能在一次绘制前处理多次更新。对可见、已存在、最后一步不超过 0.25 格的移动单位，在最后两次已确认位置间衔接。这段衔接最长约 33 毫秒，由下一次更新或中断提前结束。重返、长时间积压、暂停、投票等情形直接落到确认位置。云端模拟和消息确认照常推进。
+- “复制性能摘要”会显示最近最多 128 条本机普通指令从入队到本机应用云端回执的平均值、P95、最长时间，以及收包到应用回执的平均耗时。计入被拒绝的指令，排除投票和跨暂停、重连等中断的样本。它反映指令往返、云端处理和本机排队等开销。显示器刷新时间和单位完成移动的时间不在其中。日志字段 `orderReplyMs` 依次记录样本数和以上四个数值，尚无样本时省略。
 
 ### v3.x 的画面调度历史
 

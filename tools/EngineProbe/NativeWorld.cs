@@ -76,6 +76,12 @@ internal sealed class NativeWorld
     readonly NativePacing pacing = new NativePacing();
     long physics;
     bool finishedPose = true;
+    // Recovery can apply several updates without a paint between them.
+    // Only the last confirmed step is eligible for a short visual blend.
+    const double CorrectionMs = 1000.0 / 30;
+    const float MaxCorrection = 0.25f;
+    long correctionFromTick = long.MaxValue;
+    double lastDrawAt = double.NegativeInfinity, correctionStart = double.NegativeInfinity;
     // Reuse the simulator's idle workers only at a completed, immutable
     // tick boundary. No model construction, command inspection, ID assignment
     // or stream writes happen on those workers.
@@ -681,6 +687,7 @@ internal sealed class NativeWorld
         int births = created, deaths = removed;
         long colonyEnd = stream.Position, afterWorld = Stopwatch.GetTimestamp();
         mapWork += afterWorld - afterRows;
+        bool correcting = !smooth && !returning && tick >= correctionFromTick;
         int changeAt = -1, flags = Change(r, ref changeAt), old = 0;
         for (int i = 0; i < reader.Count; i++)
         {
@@ -696,6 +703,7 @@ internal sealed class NativeWorld
                     throw new InvalidDataException("Incomplete native actor");
                 if (a != null) Retire(a);
                 a = Spawn(row, r.ReadUInt64(), position, Size(r));
+                a.BornAt = tick;
             }
             else if (a == null || a.Tag != row.Type || a.Entity.Disposed || a.Id != a.Entity.ID)
                 throw new InvalidDataException($"Missing display actor at tick={tick} id={row.Id:X} tag={row.Type:X8}");
@@ -728,7 +736,19 @@ internal sealed class NativeWorld
             if (smooth && !born && tick > 0 && a.From != a.To &&
                 Math.Abs(position.X - a.From.X) < 128 && Math.Abs(position.Y - a.From.Y) < 128)
                 moving.Add(a);
-            else if (a.Entity.Position != position) a.Entity.Position = position;
+            else
+            {
+                if (a.Entity.Position != position) a.Entity.Position = position;
+                // Apply the exact pose before selection, grid and ACK. Keep
+                // only visible survivors from before this batch. A later
+                // Read in this draw replaces the list, never replays it.
+                if (correcting && a.From != a.To && a.BornAt < correctionFromTick - 1 &&
+                    a.Entity.PhysicalType == DXBodyType.Dynamic && a.Entity.SceneObject?.Visible == true)
+                {
+                    float dx = position.X - a.From.X, dy = position.Y - a.From.Y;
+                    if (dx * dx + dy * dy <= MaxCorrection * MaxCorrection) moving.Add(a);
+                }
+            }
         }
         while (old < count) Retire(active[old++]);
         if (flags != 0 || changeAt != int.MaxValue)
@@ -745,7 +765,7 @@ internal sealed class NativeWorld
         Sections(rowEnd, colonyEnd, modelEnd, stream.Position);
         mapWork += Stopwatch.GetTimestamp() - afterModels;
         pacing.Applied(tick, Driver.WallMs, smooth && !returning);
-        finishedPose = moving.Count == 0 && !(smooth && effects.Moving);
+        finishedPose = !smooth || (moving.Count == 0 && !effects.Moving);
         Finish(tick, reader.Count, reader.EntityHash, encodedLength, since);
     }
 
@@ -758,7 +778,10 @@ internal sealed class NativeWorld
             a.Entity.Position = t >= 1 ? a.To : new PointF(a.From.X + (a.To.X - a.From.X) * t,
                                                           a.From.Y + (a.To.Y - a.From.Y) * t);
         }
-        effects.Present(t);
+        // A correction is confined to units. Do not rewind projectiles,
+        // particles or event clocks that have already reached this tick.
+        if (double.IsNegativeInfinity(correctionStart)) effects.Present(t);
+        else if (t >= 1) correctionStart = double.NegativeInfinity;
         finishedPose = t >= 1;
         interpolations++;
     }
@@ -767,15 +790,37 @@ internal sealed class NativeWorld
         pacing.Budget(last, buffered, now, smooth);
 
     internal int DesktopBudget(int buffered, double now, bool smooth, NativeCatchUp service,
-                               bool playing, out bool paced, bool draining) =>
-        pacing.DesktopBudget(last, buffered, now, smooth, service, playing, out paced, draining);
+                               bool playing, out bool paced, bool draining)
+    {
+        int budget = pacing.DesktopBudget(last, buffered, now, smooth, service, playing, out paced, draining);
+        correctionFromTick = !paced && smooth && playing && !draining && last > 0 &&
+            budget >= 2 && buffered <= NativePacing.MaxBatch && now - lastDrawAt < CorrectionMs
+            ? last + 2 : long.MaxValue;
+        return budget;
+    }
 
-    internal void Draw(bool snap)
+    internal void Draw(bool snap, bool allowCorrection = false)
     {
         if (source || last < 0) return;
         // Keep time even while every unit is idle. Only Present changes the
         // visible pose. Effects and events are consumed once by Read.
-        float progress = pacing.Sample(Driver.WallMs, snap, DXScene.VSyncEnabled);
+        double now = Driver.WallMs;
+        float progress = pacing.Sample(now, snap, DXScene.VSyncEnabled);
+        if (allowCorrection && snap && last >= correctionFromTick && moving.Count > 0)
+        {
+            correctionStart = lastDrawAt;
+            finishedPose = false;
+        }
+        correctionFromTick = long.MaxValue;
+        lastDrawAt = now;
+        if (!double.IsNegativeInfinity(correctionStart))
+        {
+            // Count decode time as elapsed. A slow draw, pause, vote,
+            // disconnect or next packet finishes the pose immediately.
+            double elapsed = now - correctionStart;
+            progress = allowCorrection && elapsed > 0 && elapsed < CorrectionMs
+                ? (float)(elapsed / CorrectionMs) : 1;
+        }
         if (!finishedPose) Present(progress);
         effects.Draw();
         // Supported builds already sample each visible sprite in the

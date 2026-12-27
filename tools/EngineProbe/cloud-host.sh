@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installed as tools/cloud-host-v400.sh on the host. SSH stdout is either a
+# Installed as tools/cloud-host-v401.sh on the host. SSH stdout is either a
 # single archive or status markers, never Docker or room logs.
 set -euo pipefail
 umask 077
@@ -148,7 +148,7 @@ with open(sys.argv[1], "xb") as stream:
         setsid --wait bash -c '
             cleanup() { rm -f -- "cloud/$TABMP_CLOUD_ID/password"; }
             trap cleanup EXIT
-            bash tools/try-room-v400.sh "$@"
+            bash tools/try-room-v401.sh "$@"
         ' cloud-room "$3" "$4" --public </dev/null >"$output" 2>&1 &
     worker=$!
     trap 'rm -f -- "$output"' EXIT

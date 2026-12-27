@@ -18,9 +18,9 @@ using TABMP.MP;
 
 [assembly: AssemblyTitle("TABMP 云端房间")]
 [assembly: AssemblyProduct("TABMP Cloud Room")]
-[assembly: AssemblyVersion("4.0.0.0")]
-[assembly: AssemblyFileVersion("4.0.0.0")]
-[assembly: AssemblyInformationalVersion("4.0.0")]
+[assembly: AssemblyVersion("4.0.1.0")]
+[assembly: AssemblyFileVersion("4.0.1.0")]
+[assembly: AssemblyInformationalVersion("4.0.1")]
 
 internal static class JoinRoom
 {
@@ -276,7 +276,7 @@ internal static class JoinRoom
             else if (!inspectedImage.SequenceEqual(image))
                 throw new InvalidDataException("云端联机组件已更换，请关闭并重新打开加入程序。");
             if (inspectedModule == Guid.Empty)
-                throw new InvalidDataException("云端组件与 v4.0 不匹配。请将房主提供的同一份完整安装包解压到新目录。");
+                throw new InvalidDataException("云端组件与 v4.0.1 不匹配。请将房主提供的同一份完整安装包解压到新目录。");
             return inspectedModule;
         }
     }
@@ -827,7 +827,7 @@ internal static class JoinRoom
         internal Window(string gameDirectory)
         {
             game.Text = gameDirectory;
-            Text = "TABMP 云端房间 v4.0";
+            Text = "TABMP 云端房间 v4.0.1";
             Font = RoomFont;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
@@ -852,8 +852,8 @@ internal static class JoinRoom
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             var protocol = Paragraph();
             protocol.Text = NativeRecall.Enabled
-                ? "v4.0 云端同步 · 全员须使用与服务器相同的安装包，无法加入 v3.9.5 房间。"
-                : "诊断模式 · 云端同步已停用。仅限配套诊断房间，请从主启动器进入 v4.0。";
+                ? "v4.0.1 云端同步 · 全员须使用与服务器相同的安装包，无法加入 v4.0 房间。"
+                : "诊断模式 · 云端同步已停用。仅限配套诊断房间，请从主启动器进入 v4.0.1。";
             Wide(protocol);
             Wide(new Label { Text = "加入前请关闭其他游戏实例。只加入可信房主的房间。", AutoSize = true });
             Row("游戏目录", game, new Button { Text = "选择目录", AutoSize = true }, PickGame);
@@ -881,7 +881,7 @@ internal static class JoinRoom
             fps.SelectedIndex = 0;
             Row("画面帧率上限", fps);
             var keys = Paragraph();
-            keys.Text = "Ctrl+Shift+I 显示帧率和延迟 · Ctrl+Shift+J 切换单位插值（画面兼容模式下不可用）" +
+            keys.Text = "Ctrl+Shift+I 显示帧率和延迟 · Ctrl+Shift+J 切换单位和镜头平滑（画面兼容模式下不可用）" +
                 (NativeRecall.Enabled ? "\r\n空格暂停或继续 · 按住 ~ 查看玩家 · Shift+中键标记 · Ctrl+Shift+P 跳到标记" +
                     "\r\n保存和关房请使用房主窗口。" : "");
             Wide(keys);

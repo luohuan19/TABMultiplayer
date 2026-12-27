@@ -83,7 +83,8 @@ namespace DXVision
             { [1] = new(1, typeof(Soldier)), [2] = new(2, typeof(Tower)) };
     }
     class DXComponent {}
-    class SceneObject { public bool Visible => true; }
+    class SceneObject { public bool Visible = true; }
+    enum DXBodyType { Dynamic, Static }
     class DXPhysicBody { public DXEntity GameEntity { get; set; } }
     static class DXPhysicWorld { public static long Iteration = 17; }
     class DXEntity
@@ -95,6 +96,7 @@ namespace DXVision
         public bool InScene, Disposed;
         public int Skin, Order;
         public readonly SceneObject SceneObject = new();
+        public DXBodyType PhysicalType = DXBodyType.Dynamic;
         public DXPhysicBody Body { get; set; }
         public readonly List<DXComponent> Components = new();
         public void AddComponent(DXComponent c) => Components.Add(c);
@@ -324,8 +326,8 @@ namespace TABMP.MP
         public NativeEffects(bool source) {}
         internal void Draw() {}
         public bool Moving => false;
-        public static int Spawned;
-        public void Present(float t) {}
+        public static int Spawned, Presentations;
+        public void Present(float t) => Presentations++;
         public void Write(BinaryWriter w, long tick) => w.Write(1);
         public void WriteCheckpoint(BinaryWriter w, long tick) => w.Write(0);
         public void Read(BinaryReader r, long tick) => Spawned += r.ReadInt32();
@@ -662,6 +664,129 @@ static class Program
         Check(returned[10].Position.X > 10 + sent && returned[10].Position.X < 11 + sent, "return pose");
         returned.World.Draw(true);
         returned.Match(source);
+    }
+
+    static void DesktopRecovery()
+    {
+        var source = new Scene(true, 4);
+        var live = new Scene(false, 4);
+        var service = new NativeCatchUp();
+        live.Read(0, source.Write());
+        live.Read(1, source.Write());
+        live[30].SceneObject.Visible = false;
+        live[40].PhysicalType = DXBodyType.Static;
+        live.World.Draw(false, allowCorrection:true);
+        int effects = NativeEffects.Spawned, events = NativeEvents.Seen, presentations = NativeEffects.Presentations;
+        long tick = 1;
+        float Burst(bool allow = true, bool smooth = true, bool playing = true, bool draining = false,
+                    int reads = 2, int depth = 6, double elapsed = 10)
+        {
+            Driver.WallMs += elapsed;
+            int budget = live.World.DesktopBudget(depth, Driver.WallMs, smooth, service, playing, out bool paced, draining);
+            Check(!paced && budget >= reads, "expected recovery budget");
+            for (int i = 0; i < reads; i++)
+            {
+                if (tick == 1) source.Add(50);
+                foreach (ulong id in new ulong[] { 10, 20, 30, 40, 50 })
+                {
+                    var e = source[id];
+                    e.Position = new PointF(e.Position.X + (id == 20 ? 2 : .125f), 1);
+                }
+                var packet = source.Write();
+                live.Use();
+                live.World.CheckDisplayed(slice:true);
+                live.World.Read(++tick, packet, smooth:false);
+                Check(live[10].Position == source[10].Position && live.World.PublishedTick == tick,
+                    "correction changed applied state");
+            }
+            service.End(Driver.WallMs);
+            live.World.Draw(true, allowCorrection:allow);
+            Check(live[20].Position == source[20].Position && live[30].Position == source[30].Position &&
+                  live[40].Position == source[40].Position, "blended teleport, hidden or static actor");
+            if (tick == 3) Check(live[50].Position == source[50].Position, "blended new actor");
+            return source[10].Position.X - live[10].Position.X;
+        }
+
+        float offset = Burst();
+        Check(Math.Abs(offset - .0875f) < .00001f, "expected a bounded final segment");
+        Driver.WallMs += 10;
+        live.World.DesktopBudget(0, Driver.WallMs, true, service, true, out _, false);
+        live.World.Draw(false, allowCorrection:true);
+        float residual = source[10].Position.X - live[10].Position.X;
+        Check(residual > 0 && residual < offset, "empty draw skipped or rewound the correction");
+        Driver.WallMs += 14;
+        live.World.Draw(false, allowCorrection:true);
+        Check(live[10].Position == source[10].Position, "outstanding correction after one tick");
+        Check(Burst() > 0, "recovery correction missing before pause");
+        live.World.Draw(true);
+        Check(live[10].Position == source[10].Position, "pause did not finish correction");
+        Check(Burst() > 0 && Burst() > 0, "next packet did not finish and replace correction");
+        Check(Burst(allow:false) == 0 && Burst(smooth:false) == 0 && Burst(playing:false) == 0 &&
+              Burst(draining:true) == 0 && Burst(reads:1) == 0 && Burst(depth:30) == 0 &&
+              Burst(elapsed:55) == 0, "unexpected recovery blend");
+        Check(NativeEffects.Presentations == presentations && NativeEffects.Spawned == effects + tick - 1 &&
+              NativeEvents.Seen == events + tick - 1, "correction changed effects or events");
+        live.Match(source);
+    }
+
+    static void RecoveryTraces()
+    {
+        // Feed a cold desktop a batch. Decode cost is additional to the
+        // simulated draw interval, so 80 Hz here is an input, not an FPS result.
+        (float first, float peak, long allocated) Run(bool blend, int hz, int depth, int decode)
+        {
+            var source = new Scene(true, 1);
+            var live = new Scene(false, 1);
+            var service = new NativeCatchUp();
+            live.Read(0, source.Write());
+            live.Read(1, source.Write());
+            live.World.Draw(false, allowCorrection:blend);
+            float first = 0, peak = 0, previous = live[10].Position.X;
+            int consumed = 0;
+            long allocated = 0;
+            for (int paint = 0; paint < 30; paint++)
+            {
+                double start = Driver.WallMs += 1000.0 / hz;
+                int budget = live.World.DesktopBudget(depth - consumed, start, true, service, true, out bool paced, false);
+                for (int i = 0; i < budget && consumed < depth; i++)
+                {
+                    if (i > 0 && !service.AllowExtra(i, Driver.WallMs - start)) break;
+                    source[10].Position = new PointF(10 + ++consumed * .125f, 1);
+                    var packet = source.Write();
+                    live.Use();
+                    live.World.CheckDisplayed(slice:true);
+                    live.World.Read(consumed + 1, packet, paced);
+                    Driver.WallMs += decode;
+                }
+                service.End(Driver.WallMs);
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                live.World.Draw(!paced, allowCorrection:blend);
+                allocated += GC.GetAllocatedBytesForCurrentThread() - before;
+                float x = live[10].Position.X;
+                Check(x >= previous && x <= source[10].Position.X && x >= source[10].Position.X - .125f,
+                    "outside last confirmed segment");
+                if (paint == 0) first = x - previous;
+                peak = Math.Max(peak, x - previous);
+                previous = x;
+            }
+            Check(consumed == depth && previous == source[10].Position.X, "unfinished recovery trace");
+            live.Match(source);
+            return (first, peak, allocated);
+        }
+        int improved = 0, total = 0;
+        foreach (int hz in new[] { 60, 80, 120 })
+        foreach (int depth in new[] { 6, 7, 8, 10, 11, 12 })
+        foreach (int decode in new[] { 1, 2, 4 })
+        {
+            var before = Run(false, hz, depth, decode);
+            var after = Run(true, hz, depth, decode);
+            Check(after.first <= before.first && after.peak <= before.peak + .00001f, "larger recovery jump");
+            Check(after.allocated == 0, "unit correction allocated during paint");
+            if (after.first < before.first) improved++;
+            total++;
+        }
+        Check(improved > 0, "no visible correction");
+        Console.WriteLine($"Recovery traces with smaller first step: {improved}/{total}");
     }
 
     static void DeferredPickup()
@@ -1094,6 +1219,8 @@ static class Program
         PresentationClock(false);
         PresentationClock(true);
         PacedScene();
+        DesktopRecovery();
+        RecoveryTraces();
         DeferredPickup();
         SparseCapture();
         DistributedLookups();

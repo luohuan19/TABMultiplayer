@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -195,6 +196,23 @@ static partial class Program
                     result.AsSpan().SequenceEqual(payload));
         }
 
+        static void OrderTiming()
+        {
+            var timings = new SeatConnection.OrderTimings();
+            long ms = Stopwatch.Frequency / 1000;
+            int epoch = timings.Epoch;
+            timings.Interrupt();
+            timings.Applied(ms, epoch, ms * 3, ms * 4); // interrupted in flight
+            timings.Applied(0, timings.Epoch, ms * 3, ms * 4); // admitted under a pause
+            Require(timings.Report() == "");
+            void Sample(int n) => timings.Applied(ms, timings.Epoch, ms * n, ms * (n + 1));
+            for (int n = 20; n >= 1; n--) Sample(n);
+            Require(timings.Report() == " orderReplyMs=20/10.5/19.0/20.0/1.0");
+            for (int i = 0; i < 128; i++) Sample(100);
+            Require(timings.Report() == " orderReplyMs=128/100.0/100.0/100.0/1.0");
+            Require(ReferenceEquals(timings.Report(), timings.Report()));
+        }
+
         static void Session(bool native)
         {
             using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -221,11 +239,13 @@ static partial class Program
                     Require(seat.Draining == native && !peer.FinishReceived && !seat.FinalAckSent);
                 }
                 Wait(() => seat.Buffered == 1);
+                string before = seat.OrderReport();
                 Require(seat.TryReceive(out long index, out ulong hash, out var orders, out var payload));
                 Require(index == tick && hash == expected && orders.Count == (cmd == null ? 0 : 1));
                 if (cmd != null) Require(orders[0].Kind == cmd.Kind && orders[0].Data.AsSpan().SequenceEqual(cmd.Data));
                 Require(native ? payload != null && payload.AsSpan().SequenceEqual(data) : payload == null);
                 Require(!seat.TryReceive(out _, out _, out _, out var other) && other == null);
+                Require(seat.OrderReport() == before); // not applied yet
                 Require(seat.Ack(index, hash));
                 Wait(() => peer.VerifiedTick == tick);
             }
@@ -253,6 +273,7 @@ static partial class Program
             Require(seat.CanQueueOrders == !native && !seat.HostPaused);
             if (native) Require(!seat.Submit(CmdKind.RepairAll, Array.Empty<byte>()));
             Frame(3, Data(1234)); // The first normal frame clears the save hold.
+            Require(seat.OrderReport() == ""); // election is not an order sample
             Require(seat.Submit(CmdKind.RepairAll, Array.Empty<byte>()));
             NetCommand repair = null;
             Wait(() => (repair = peer.Take()) != null);
@@ -264,8 +285,10 @@ static partial class Program
             Wait(() => (move = peer.Take()) != null);
             Require(move.Seq == 3 && move.Data.AsSpan().SequenceEqual(group));
             Frame(5, Data(30000), move, finish: !native);
+            Require(native ? seat.OrderReport().StartsWith(" orderReplyMs=2/") : seat.OrderReport() == "");
             if (native)
             {
+                string live = seat.OrderReport();
                 peer.SaveHeartbeat(paused:true, manual:true);
                 Wait(() => seat.HostPaused && peer.PendingVoteReplies == 0);
                 Require(seat.CanQueueOrders && !seat.CanVote);
@@ -307,7 +330,7 @@ static partial class Program
                     Require(seat.Outstanding == burst - i - (i + 1 < burst - PendingLimit ? 1 : 0) &&
                             seat.InFlight <= PendingLimit);
                 }
-                Require(peer.Take() == null && !seat.PauseBacklog);
+                Require(peer.Take() == null && !seat.PauseBacklog && live == seat.OrderReport());
             }
             Wait(() => peer.FinishReceived && seat.FinalAckSent);
             Require(seat.Outstanding == 0 && peer.Failure == null && seat.Failure == null &&
@@ -405,6 +428,7 @@ static partial class Program
                 Require(seat.InFlight <= PendingLimit && seat.Outstanding == count - i);
             }
             Require(effects == count + 1 && seat.PendingBytes == 0 && peer.Duplicates == 0 && peer.Take() == null);
+            Require(seat.OrderReport() == "");
             Manual();
             byte[] group = Selection(NativeSelectionLimit);
             int size = group.Length + 11;
@@ -596,6 +620,7 @@ static partial class Program
 
         internal static void Run()
         {
+            OrderTiming();
             Codec();
             SlotIdentity();
             LargeSelection();

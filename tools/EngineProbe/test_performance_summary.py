@@ -111,6 +111,16 @@ class Program {
         var early = Sample(70, 30, -1);
         Log(9, Row(render) + Row(early));
         Check(Read().Contains("主机 RTT 测量中，指令 9 条"));
+        Check(!Read().Contains("应用云端回执"));
+        string replies = " orderReplyMs=128/152.1/230.5/246.9/25.0";
+        Log(9, Row(render) + Row(early + replies + " user=" + Secret));
+        Check(Read().Contains("最近 128 条，含拒绝") &&
+              Read().Contains("平均 152.1 ms，P95 230.5 ms，最长 246.9 ms，其中收包后本机平均耗时 25.0 ms"));
+        foreach (string invalid in new[] { replies.Replace("128", "129"), replies.Replace("128", "0"),
+            replies.Replace("152.1", Secret), replies.Replace("25.0", "NaN"), replies + Secret }) {
+            Log(9, Row(render) + Row(early + replies) + Row(early + invalid));
+            Check(!Read().Contains("应用云端回执"));
+        }
         var low = Sample(50, 29.9, 41.7);
         var fast = Sample(80, 30, 12.2);
         var inactive = Sample(20, 30, 120, true);

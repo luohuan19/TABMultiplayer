@@ -30,6 +30,7 @@ public sealed partial class Session
     NativeWorld nativeWorld;
     readonly NativeCatchUp nativeCatchUp = new NativeCatchUp();
     bool nativeSmooth;
+    internal bool SmoothPan => nativeSmooth && SeatRunning && !NativeInterrupted();
     static readonly bool testBallotOnly = Environment.GetEnvironmentVariable("TABMP_SEAT_BALLOT_ONLY") == "1";
 
     // Hud.CommandFromId tries the selected owners in order, then the global
@@ -137,7 +138,11 @@ public sealed partial class Session
             if (!ReplayClock.TestSeat && checkedTick >= 0)
             {
                 playing = !NativeInterrupted();
-                if (!playing) SeatStats.InterruptNative();
+                if (!playing)
+                {
+                    SeatStats.InterruptNative();
+                    seat.InterruptOrders();
+                }
                 MeasureDisplay(seat.Buffered);
                 if (ReplayClock.SmoothSeat) CheckInterpolationKey();
             }
@@ -208,7 +213,8 @@ public sealed partial class Session
             if (checkedTick >= 0 && game.Paused != paused) SetLocalPaused(paused);
             if (!ReplayClock.TestSeat)
                 using (SeatStats.Measure(SeatFrameStats.Part.NativePresent))
-                    nativeWorld.Draw(paused || !paced || checkedTick == _lastTick);
+                    nativeWorld.Draw(paused || !paced || checkedTick == _lastTick,
+                        allowCorrection: playing && smooth && !paused && checkedTick != _lastTick && !seat.Draining);
             using (SeatStats.Measure(SeatFrameStats.Part.NativeHud))
             {
                 if (checkedTick >= 0) NativeParticipantsFrame();
