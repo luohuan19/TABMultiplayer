@@ -12,6 +12,7 @@ internal static class ViewDelta
     const uint Magic = 0x31564d54; // TMV1, little endian
     const uint MotionMagic = 0x32564d54; // TMV2, native deltas only
     const uint CycleMagic = 0x33564d54; // TMV3, residual against motion five updates ago
+    const uint PhaseMagic = 0x34564d54; // TMV4, residual against a phase-specific estimate
     const int Header = 40;
     internal const int MaxRows = 262144;
     internal const int MaxBytes = 8 * 1024 * 1024;
@@ -109,11 +110,11 @@ internal static class ViewDelta
                             MotionHistory history = null)
     {
         Validate(previous, current);
-        bool cycle = history != null && previous != null && history.Prepare(previous, current);
+        uint format = !motion ? Magic : history?.Prepare(previous, current) ?? MotionMagic;
         var stream = w.BaseStream;
         long prefix = stream.Position;
         w.Write(0);
-        Write(w, previous, current, motion, cycle ? history : null);
+        Write(w, previous, current, format, history);
         long end = stream.Position;
         stream.Position = prefix;
         w.Write(checked((int)(end - prefix - sizeof(int))));
@@ -129,11 +130,11 @@ internal static class ViewDelta
                   Hash(previous.Buf, previous.Count) == previous.EntityHash);
     }
 
-    static void Write(BinaryWriter w, Snapshot previous, Snapshot current, bool motion = false,
-                      MotionHistory cycle = null)
+    static void Write(BinaryWriter w, Snapshot previous, Snapshot current, uint format = Magic,
+                      MotionHistory history = null)
     {
         long start = w.BaseStream.Position;
-        w.Write(cycle != null ? CycleMagic : motion ? MotionMagic : Magic);
+        w.Write(format);
         w.Write(current.Tick);
         w.Write(previous?.Tick ?? -1L);
         w.Write(previous?.EntityHash ?? 0UL);
@@ -143,8 +144,8 @@ internal static class ViewDelta
         {
             for (int i = 0; i < current.Count; i++) WriteRow(w, current.Buf[i]);
         }
-        else if (motion)
-            WriteMotion(w, previous, current, cycle);
+        else if (format != Magic)
+            WriteMotion(w, previous, current, history, format);
         else
         {
             int source = 0, target = 0;
@@ -272,13 +273,15 @@ internal static class ViewDelta
         internal bool ZeroPadding => pending == 0;
     }
 
-    // A physical update spans 2.5 world ticks. For many actors the exact
+    // A physics step spans 2.5 world ticks. For many actors the exact
     // change in the position bits repeats every five ticks. TMV3 uses that
     // change as a coding baseline only. No position is displayed or published
     // until its complete residual has been applied and the row hash verified.
+    const int Period = 5;
+    static bool ShortCodes(int phase) => phase == 0 || phase == 2 || phase == 4;
+
     internal sealed class MotionHistory
     {
-        const int Period = 5;
         struct Shift { internal uint X, Y; }
         struct Trail { internal Shift A, B, C, D, E; }
         Trail[] prior = Array.Empty<Trail>(), next = Array.Empty<Trail>();
@@ -292,12 +295,59 @@ internal static class ViewDelta
             int bits, copies;
             internal int Size => bits + Math.Min(copies, 25);
             internal void Break() { bits = Size; copies = 0; }
-            internal void Add(uint x, uint y)
+            internal void Add(uint x, uint y, bool compact = false)
             {
                 if ((x | y) == 0) { copies++; return; }
                 Break();
-                int code = Code(Zig(unchecked((int)x)) | Zig(unchecked((int)y)));
+                x = Zig(unchecked((int)x));
+                y = Zig(unchecked((int)y));
+                if (compact)
+                {
+                    if (x <= 4 && y <= 4)
+                    {
+                        bits += x <= 2 && y <= 2 ? 5 : 7;
+                        return;
+                    }
+                    bits += 4; // escape before the normal width
+                }
+                int code = Code(x | y);
                 bits += 5 + 2 * (code < 14 ? code : code == 14 ? 16 : 32);
+            }
+        }
+
+        // Two physics steps span five world updates. The interpolated
+        // coordinates have a different slope at each of those five points.
+        // Combine recent displacements A..E (oldest first) in bit space.
+        // These are only coding estimates. Both endpoints wrap at 32 bits
+        // and truncate signed division toward zero, including at a sign or
+        // exponent change. The receiver always applies the exact residual.
+        static Shift Estimate(ref Trail t, int phase)
+        {
+            unchecked
+            {
+                switch (phase)
+                {
+                    case 0:
+                        return new Shift { X = t.E.X + t.D.X - t.B.X, Y = t.E.Y + t.D.Y - t.B.Y };
+                    case 1:
+                        return new Shift
+                        {
+                            X = (uint)((int)(t.E.X + t.D.X + t.C.X - t.A.X) / 4),
+                            Y = (uint)((int)(t.E.Y + t.D.Y + t.C.Y - t.A.Y) / 4)
+                        };
+                    case 2:
+                        return new Shift { X = 2 * t.E.X, Y = 2 * t.E.Y };
+                    case 3:
+                        return new Shift
+                        {
+                            X = t.D.X + (uint)((int)(t.E.X + 2 * t.D.X) / 6),
+                            Y = t.D.Y + (uint)((int)(t.E.Y + 2 * t.D.Y) / 6)
+                        };
+                    case 4:
+                        return new Shift { X = 2 * (t.E.X - t.C.X), Y = 2 * (t.E.Y - t.C.Y) };
+                    default:
+                        return t.A; // TMV3
+                }
             }
         }
 
@@ -306,19 +356,21 @@ internal static class ViewDelta
 
         internal bool Ready => depth == Period;
 
-        internal bool Prepare(Snapshot previous, Snapshot current)
+        internal uint Prepare(Snapshot previous, Snapshot current)
         {
             if (tick != previous.Tick || hash != previous.EntityHash) depth = 0;
-            return Capture(previous.Buf, previous.Count, current.Buf, current.Count, Ready);
+            return Capture(previous.Buf, previous.Count, current.Buf, current.Count,
+                           Ready ? (int)(current.Tick % Period) : -1);
         }
 
         // Remap the trails in the same sorted order as the rows. Never keep
         // references to the game's pooled snapshots. A birth or type change
         // has zero history even if another actor formerly occupied this index.
-        internal bool Capture(Row[] before, int n, Row[] after, int m, bool compare)
+        internal uint Capture(Row[] before, int n, Row[] after, int m, int phase = -1)
         {
             if (next.Length < m) next = new Trail[Math.Min(MaxRows, Math.Max(m, next.Length * 2))];
-            Cost raw = default, residual = default;
+            Cost raw = default, residual = default, phased = default;
+            bool compact = ShortCodes(phase);
             int i = 0;
             for (int j = 0; j < m; j++)
             {
@@ -327,12 +379,14 @@ internal static class ViewDelta
                 {
                     raw.Break();
                     residual.Break();
+                    phased.Break();
                     do { i++; } while (i < n && before[i].Id < row.Id);
                 }
                 if (i == n || before[i].Id != row.Id || before[i].Type != row.Type)
                 {
                     raw.Break();
                     residual.Break();
+                    phased.Break();
                     next[j] = default;
                     continue;
                 }
@@ -347,18 +401,24 @@ internal static class ViewDelta
                     dest.B = p.C;
                     dest.C = p.D;
                     dest.D = p.E;
-                    if (compare)
+                    if (phase >= 0)
                     {
                         raw.Add(x, y);
                         residual.Add(unchecked(x - p.A.X), unchecked(y - p.A.Y));
+                        var estimate = Estimate(ref p, phase);
+                        phased.Add(unchecked(x - estimate.X), unchecked(y - estimate.Y), compact);
                     }
                 }
                 dest.E.X = x;
                 dest.E.Y = y;
                 i++;
             }
-            // Save at least one complete word regardless of final padding.
-            return compare && raw.Size - residual.Size >= 32;
+            // Keep the established format unless we save at least one whole
+            // word after padding. The reader only maintains the trail.
+            if (phase < 0) return MotionMagic;
+            bool cycle = raw.Size - residual.Size >= 32;
+            if ((cycle ? residual.Size : raw.Size) - phased.Size >= 32) return PhaseMagic;
+            return cycle ? CycleMagic : MotionMagic;
         }
 
         internal void Commit(long t, ulong h, bool key)
@@ -374,17 +434,37 @@ internal static class ViewDelta
             if (depth < Period) depth++;
         }
 
-        internal Row Predict(Row row, int i)
+        internal Row Predict(Row row, int i, int phase)
         {
-            row.X = unchecked(row.X + prior[i].A.X);
-            row.Y = unchecked(row.Y + prior[i].A.Y);
+            var shift = Estimate(ref prior[i], phase);
+            row.X = unchecked(row.X + shift.X);
+            row.Y = unchecked(row.Y + shift.Y);
             return row;
         }
     }
 
-    static void WriteMotion(BinaryWriter w, Snapshot previous, Snapshot current, MotionHistory cycle)
+    // After zigzag, the inner 3x3 square holds -1..1 and the 5x5 square
+    // holds -2..2 on each axis. Zero/zero is already a copy. Reserve tag 0
+    // for edits, 1..8 for the inner square, 9..12 plus two bits for the
+    // outer ring, and 13 plus four bits for a regular width. 14,15 are invalid.
+    const int Wide = 13;
+
+    static void WriteSmall(ref Bits bits, BinaryWriter w, uint x, uint y)
+    {
+        if (x <= 2 && y <= 2)
+        {
+            bits.Put(w, 1u | ((x + 3 * y) << 1), 5);
+            return;
+        }
+        uint index = x >= 3 ? (x - 3) * 5 + y : 10 + (y - 3) * 3 + x;
+        bits.Put(w, 1u | ((9 + (index >> 2)) << 1) | ((index & 3) << 5), 7);
+    }
+
+    static void WriteMotion(BinaryWriter w, Snapshot previous, Snapshot current, MotionHistory history, uint format)
     {
         Bits bits = default;
+        int phase = format == PhaseMagic ? (int)(current.Tick % Period) : -1;
+        bool compact = ShortCodes(phase);
         int source = 0, target = 0, copies = 0;
         while (source < previous.Count || target < current.Count)
         {
@@ -413,21 +493,27 @@ internal static class ViewDelta
                 continue;
             }
             Row old = previous.Buf[source];
-            if (cycle != null) old = cycle.Predict(old, source);
+            if (format != MotionMagic) old = history.Predict(old, source, phase);
             source++;
             uint x = Zig(unchecked((int)(row.X - old.X)));
             uint y = Zig(unchecked((int)(row.Y - old.Y)));
             if ((x | y) == 0) { copies++; continue; }
             bits.Copies(w, copies);
             copies = 0;
+            if (compact && x <= 4 && y <= 4)
+            {
+                WriteSmall(ref bits, w, x, y);
+                continue;
+            }
             int code = Code(x | y);
-            uint tag = 1u | ((uint)code << 1);
-            if (code <= 13)
-                bits.Put(w, tag | (x << 5) | (y << (5 + code)), 5 + 2 * code);
+            int prefix = compact ? 9 : 5;
+            uint tag = compact ? 1u | (Wide << 1) | ((uint)code << 5) : 1u | ((uint)code << 1);
+            if (prefix + 2 * code <= 32 && code <= 13)
+                bits.Put(w, tag | (x << prefix) | (y << (prefix + code)), prefix + 2 * code);
             else
             {
-                int width = code == 14 ? 16 : 32;
-                bits.Put(w, tag, 5);
+                int width = code < 14 ? code : code == 14 ? 16 : 32;
+                bits.Put(w, tag, prefix);
                 bits.Put(w, x, width);
                 bits.Put(w, y, width);
             }
@@ -478,7 +564,8 @@ internal static class ViewDelta
                 {
                     Check(Tick >= 0 && previous == Tick && previous == tick - 1 && basis == EntityHash);
                     if (motion)
-                        Check((magic == MotionMagic || (magic == CycleMagic && history.Ready)) && (length & 3) == 0 &&
+                        Check((magic == MotionMagic || ((magic == CycleMagic || magic == PhaseMagic) && history.Ready))
+                              && (length & 3) == 0 &&
                               count <= Count + (length - Header) * 8 / 167);
                     else
                         Check(magic == Magic && count <= Count + (length - Header) / 21);
@@ -489,14 +576,14 @@ internal static class ViewDelta
                 if (key)
                     for (int i = 0; i < count; i++) scratch[i] = ReadRow(r);
                 else if (motion)
-                    ReadMotion(r, count, magic == CycleMagic);
+                    ReadMotion(r, count, magic, tick);
                 else
                     ReadChanges(r, count);
                 Check(r.BaseStream.Position == length && Hash(scratch, count) == expected);
 
                 // Publish only a complete, verified buffer. A corrupt delta
                 // leaves both the current frame and its recovery point intact.
-                if (motion && !key) history.Capture(Rows, Count, scratch, count, false);
+                if (motion && !key) history.Capture(Rows, Count, scratch, count);
                 history.Commit(tick, expected, key || !motion);
                 var old = Rows;
                 Rows = scratch;
@@ -512,10 +599,11 @@ internal static class ViewDelta
             }
         }
 
-        Row Basis(int index, bool cycle) => cycle ? history.Predict(Rows[index], index) : Rows[index];
-
-        void ReadMotion(BinaryReader r, int count, bool cycle)
+        void ReadMotion(BinaryReader r, int count, uint format, long tick)
         {
+            int phase = format == PhaseMagic ? (int)(tick % Period) : -1;
+            bool compact = ShortCodes(phase), predicted = format != MotionMagic;
+            Row Basis(int i) => predicted ? history.Predict(Rows[i], i, phase) : Rows[i];
             Bits bits = default;
             int source = 0, target = 0;
             while (source < Count || target < count)
@@ -523,17 +611,42 @@ internal static class ViewDelta
                 if (bits.Get(r, 1) == 0)
                 {
                     Check(source < Count && target < count);
-                    scratch[target++] = Basis(source++, cycle);
+                    scratch[target++] = Basis(source++);
                     continue;
                 }
                 int code = (int)bits.Get(r, 4);
                 if (code != 0)
                 {
                     Check(source < Count && target < count);
-                    int width = code < 14 ? code : code == 14 ? 16 : 32;
-                    uint x = bits.Get(r, width), y = bits.Get(r, width);
-                    Check(Code(x | y) == code);
-                    var row = Basis(source++, cycle);
+                    uint x, y;
+                    if (compact && code < Wide)
+                    {
+                        if (code <= 8)
+                        {
+                            x = (uint)code % 3;
+                            y = (uint)code / 3;
+                        }
+                        else
+                        {
+                            uint index = (uint)(code - 9) * 4 + bits.Get(r, 2);
+                            x = index < 10 ? 3 + index / 5 : (index - 10) % 3;
+                            y = index < 10 ? index % 5 : 3 + (index - 10) / 3;
+                        }
+                    }
+                    else
+                    {
+                        if (compact)
+                        {
+                            Check(code == Wide);
+                            code = (int)bits.Get(r, 4);
+                            Check(code >= 3);
+                        }
+                        int width = code < 14 ? code : code == 14 ? 16 : 32;
+                        x = bits.Get(r, width);
+                        y = bits.Get(r, width);
+                        Check(Code(x | y) == code && (!compact || x > 4 || y > 4));
+                    }
+                    var row = Basis(source++);
                     row.X = unchecked(row.X + Unzig(x));
                     row.Y = unchecked(row.Y + Unzig(y));
                     scratch[target++] = row;
@@ -544,8 +657,8 @@ internal static class ViewDelta
                     case 0:
                         int n = (int)bits.Get(r, 18) + 1;
                         Check(n > 25 && n <= Count - source && n <= count - target);
-                        if (cycle)
-                            for (int k = 0; k < n; k++) scratch[target + k] = Basis(source + k, true);
+                        if (predicted)
+                            for (int k = 0; k < n; k++) scratch[target + k] = Basis(source + k);
                         else Array.Copy(Rows, source, scratch, target, n);
                         source += n;
                         target += n;

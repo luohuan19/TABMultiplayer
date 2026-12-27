@@ -108,6 +108,40 @@ class EdgeCodecTests(unittest.TestCase):
             # The new record still owns the old suffix, never the old prefix.
             self.assertGreater(len(self.send(first)), 64)
 
+    def test_rejoin_after_165_ticks_uses_the_negotiated_history(self):
+        frames = [self.rng.randbytes(7800) for _ in range(165)]
+        old = codec.Decoder()
+        self.encoder = codec.Encoder(extended_history=True)
+        self.decoder = codec.Decoder(extended_history=True)
+        for frame in frames:
+            self.assertEqual(old.decode(self.send(frame)), frame)
+        # More than 1 MiB old. Even a mismatched receiver must fail
+        # explicitly instead of interpreting this as a different frame.
+        reference = self.send(frames[0])
+        self.assertEqual(len(reference), 22)
+        with self.assertRaisesRegex(ValueError, 'Missing edge reference'):
+            old.decode(reference)
+        # A rejoining seat can start mid-frame, with different read sizes.
+        replay = b''.join(frames)[173:]
+        size = sum(len(self.send(replay[i:i + codec.MAX_RAW])) for i in range(0, len(replay), codec.MAX_RAW))
+        self.assertLess(size, len(replay) // 100)
+
+    def test_extended_history_remains_bounded_and_accepts_legacy_stream(self):
+        for size, count in [(640, 2048), (codec.MAX_RAW, 128)]:
+            self.encoder = codec.Encoder(extended_history=True)
+            self.decoder = codec.Decoder(extended_history=True)
+            legacy = codec.Encoder()
+            compatible = codec.Decoder(extended_history=True)
+            for _ in range(count + 1):
+                frame = self.rng.randbytes(size)
+                self.send(frame)
+                self.assertEqual(compatible.decode(legacy.encode(frame)), frame)
+            for history in (self.encoder, self.decoder, compatible):
+                self.assertNotIn(1, history._blocks)
+                self.assertEqual(len(history._blocks), count)
+                self.assertLessEqual(history._size, 4 * 1024 * 1024)
+            self.assertEqual(compatible.decode(legacy.encode(frame)), frame)
+
     def test_repeated_runs_and_many_fragments(self):
         self.send(bytes(32))
         for i in range(5):

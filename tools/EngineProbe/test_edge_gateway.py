@@ -184,6 +184,37 @@ class GatewayTest(unittest.TestCase):
     def test_room_and_recovery(self):
         self.network(self.room)
 
+    @unittest.skipUnless(ssl.HAS_ALPN, 'Requires TLS ALPN')
+    def test_history_requires_both_paired_nodes_and_excludes_player_tls(self):
+        async def negotiate(cfg):
+            player = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            player.load_verify_locations(cafile=str(self.server / 'cert.pem'))
+            player.set_alpn_protocols([edge.HISTORY_ALPN])
+            for legacy in ('engine', 'gateway', None):
+                gateway, service = await self.fixture(cfg)
+                engine = edge.Engine(edge.Identity(self.client, False), 3789)
+                link = None
+                try:
+                    if legacy:
+                        peer = engine if legacy == 'engine' else gateway
+                        peer.identity.context.set_alpn_protocols([])
+                    link = await engine.connect()
+                    for end in (link, gateway.current):
+                        tls = end.writer.get_extra_info('ssl_object')
+                        self.assertEqual(tls.selected_alpn_protocol(), None if legacy else edge.HISTORY_ALPN)
+                        self.assertEqual(end.codec._cache_bytes, (1 if legacy else 4) * 1024 * 1024)
+                    _, out = await self.open_player(LOCAL, cfg.game_port, player)
+                    try:
+                        self.assertIsNone(out.get_extra_info('ssl_object').selected_alpn_protocol())
+                    finally:
+                        await edge._close(out)
+                finally:
+                    if link is not None:
+                        await edge._close(link.writer)
+                    await edge._cancel([service])
+
+        self.network(negotiate)
+
     def test_only_authenticated_senders_get_congestion_preference(self):
         # Neither the original host connection, local bridge, invalid player
         # nor the gateway's reverse control stream is a downstream sender.
@@ -276,6 +307,8 @@ class GatewayTest(unittest.TestCase):
                 self.assertEqual(await upstream.readexactly(6), b'direct')
                 if gateway is None:
                     return
+                expected = (4 if ssl.HAS_ALPN else 1) * 1024 * 1024
+                self.assertEqual(gateway.current.codec._cache_bytes, expected)
                 peer = gateway.current.writer.get_extra_info('peername')
                 if reverse == 'enabled':
                     self.assertEqual(peer, (address, port))
@@ -323,6 +356,7 @@ class GatewayTest(unittest.TestCase):
                 # The data dictionary belongs to the old link. Invitations and
                 # the original game ticket survive a transport interruption.
                 self.assertEqual(gateway.current.writer.get_extra_info('peername')[0], cfg.engine)
+                self.assertEqual(gateway.current.codec._cache_bytes, expected)
                 after = await join(5)
                 after[3].write(shared)
                 self.assertEqual(await after[0].readexactly(len(shared)), shared)

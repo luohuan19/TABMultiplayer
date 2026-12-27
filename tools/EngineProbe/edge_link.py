@@ -31,6 +31,7 @@ MAX_QUEUE = 2 * 1024 * 1024
 HELLO = b'TABMP-EDGE-1\n'
 REVERSE = b'TABMP-EDGE-2\n'
 WITH_ENTRY = b'TABMP-EDGE-3\n'
+HISTORY_ALPN = 'tabmp-edge-4m-v1'
 ENTRY = b'TABMP-ENTRY-1\n'
 ENTRY_LIMIT = 6
 ENTRY_WINDOW = 8  # At most 8 x MAX_RAW bytes in flight per download.
@@ -110,6 +111,10 @@ class Identity:
         self.context.load_cert_chain(cert, key, password=b'')
         self.context.load_verify_locations(cafile=str(peer))
         self.context.verify_mode = ssl.CERT_REQUIRED
+        # Only the paired nodes negotiate the larger E1 history. Older
+        # nodes omit ALPN and keep using the original 1 MiB window.
+        if ssl.HAS_ALPN:
+            self.context.set_alpn_protocols([HISTORY_ALPN])
         if gateway:
             self.players = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             self.players.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -255,6 +260,8 @@ class Channel:
     def __init__(self, origin=None):
         self.queue = asyncio.Queue(384)
         self.queued = 0
+        self._tail = None
+        self.merged = 0
         self.origin = origin
         self.credits = asyncio.BoundedSemaphore(ENTRY_WINDOW) if origin is not None else None
         self.downstream = None
@@ -266,10 +273,26 @@ class Channel:
         if self.closed:
             return
         if self.queue.full() or self.queued + len(payload) > MAX_QUEUE:
+            if self.downstream is not None:
+                reason = 'bytes' if self.queued + len(payload) > MAX_QUEUE else 'records'
+                note(f'{self.downstream.hop} queue-drop={reason} queued={self.queued} '
+                     f'blocks={self.queue.qsize()} next={len(payload)} byteLimit={MAX_QUEUE} '
+                     f'blockLimit={self.queue.maxsize} merged={self.merged}')
             self.closed = True
             self.task.cancel()
             return
         self.queued += len(payload)
+        # Only a gateway's game downlink can combine already decoded bytes.
+        # Leave the ready marker, short queues and per-block invitation
+        # receipts alone. Never wait for a second fragment before sending.
+        if self.downstream is not None and payload:
+            if self._tail is not None and len(self._tail) + len(payload) <= MAX_RAW:
+                self._tail.extend(payload)
+                self.merged += 1
+                return
+            self._tail = None
+            if self.queue.qsize() >= 16 and len(payload) < MAX_RAW:
+                self._tail = payload = bytearray(payload)
         self.queue.put_nowait(payload)
         if not payload:
             self.closed = True
@@ -287,6 +310,10 @@ class Channel:
             payload = await self.queue.get()
             if not payload:
                 return
+            # TLS may retain the buffer after write(). Only a block still
+            # owned by this queue can be extended by a concurrent offer.
+            if payload is self._tail:
+                self._tail = None
             self.queued -= len(payload)
             writer.write(payload)
             await _bounded(writer.drain(), timeout)
@@ -306,7 +333,13 @@ class Link:
         self.reader, self.writer, self.target = reader, writer, target
         self.engine = target is not None
         self.entry = entry
-        self.codec = Encoder() if self.engine else Decoder()
+        # Check the actual data stream on every connection. A callback or
+        # a reconnect may have negotiated differently from the control hop.
+        tls = writer.get_extra_info('ssl_object')
+        extended = ssl.HAS_ALPN and tls is not None and tls.selected_alpn_protocol() == HISTORY_ALPN
+        self.codec = (Encoder if self.engine else Decoder)(extended_history=extended)
+        if self.engine:
+            note(f'historyMiB={4 if extended else 1}')
         self.channels = {}
         self.highest = 0
         self.raw = self.encoded = self.connections = 0
@@ -475,6 +508,7 @@ class Link:
         await self.run_channel(key, channel, reader, writer)
 
     async def receive(self):
+        shared_bytes = shared_records = 0
         while True:
             header = await _bounded(self.reader.readexactly(HEADER.size), LINK_DEAD)
             kind, key, size = HEADER.unpack(header)
@@ -527,6 +561,15 @@ class Link:
                 if not channel.opened:
                     raise ValueError('Unconfirmed edge channel')
                 channel.offer(block)
+            if kind == SHARED:
+                # readexactly() can run synchronously through a whole batch
+                # of references. Let writable players consume replay data
+                # before the decoded bytes exhaust their bounded queues.
+                shared_bytes += len(block)
+                shared_records += 1
+                if shared_bytes >= 256 * 1024 or shared_records >= 64:
+                    shared_bytes = shared_records = 0
+                    await asyncio.sleep(0)
 
     async def run(self, *, listeners_own_clients=False):
         jobs = [asyncio.create_task(self.receive()), asyncio.create_task(self.pulse())]

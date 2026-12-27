@@ -8,6 +8,7 @@ import shutil
 import socket
 import ssl
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -22,6 +23,98 @@ ENTRY = b'TABMP-ENTRY-1\n'
 PASSWORD = '测试房 #7'.encode()
 PLAYER = '127.0.0.5'
 OTHER = '127.0.0.6'
+
+
+class PlayerQueueTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the decoded game queue without a socket or a wall-clock stall."""
+
+    class Sink:
+        def __init__(self):
+            self.blocks = []
+
+        def write(self, data):
+            self.blocks.append(data)  # Retain the actual buffer as TLS can do.
+
+        async def drain(self):
+            pass
+
+    def game(self):
+        channel = edge.Channel()
+        channel.downstream = SimpleNamespace(hop='edge-to-player path=public channel=5')
+        channel.task = asyncio.get_running_loop().create_future()
+        return channel
+
+    async def test_fragmented_backlog_keeps_every_byte_and_ready_marker(self):
+        channel = self.game()
+        channel.offer(edge.ACCEPT)
+        frames = [bytes([i]) * 10240 for i in range(181)]
+        for frame in frames:
+            for pos in range(0, len(frame), 4096):
+                channel.offer(frame[pos:pos + 4096])
+        self.assertFalse(channel.closed)
+        self.assertEqual(channel.queued, 1 + 181 * 10240)
+        self.assertGreater(channel.merged, 0)
+        self.assertEqual(channel.queue.get_nowait(), edge.ACCEPT)
+        channel.queued -= 1
+        channel.offer(b'')
+        channel.offer(b'after close')
+        sink = self.Sink()
+        await asyncio.wait_for(channel.flush(sink), 2)
+        self.assertTrue(all(len(block) <= edge.MAX_RAW for block in sink.blocks))
+        self.assertTrue(b''.join(sink.blocks) == b''.join(frames))
+        self.assertEqual(channel.queued, 0)
+
+    async def test_new_bytes_cannot_extend_an_inflight_tls_write(self):
+        channel = self.game()
+        held, release = asyncio.Event(), asyncio.Event()
+
+        class Paused(self.Sink):
+            async def drain(self):
+                if not channel.queued and not held.is_set():
+                    held.set()
+                    await release.wait()
+
+        sink = Paused()
+        for i in range(48):
+            channel.offer(bytes([i]))
+        task = asyncio.create_task(channel.flush(sink))
+        try:
+            await asyncio.wait_for(held.wait(), 2)
+            for i in range(48, 96):
+                channel.offer(bytes([i]))
+            self.assertEqual(b''.join(sink.blocks), bytes(range(48)))
+        finally:
+            release.set()
+            channel.offer(b'')
+            await asyncio.wait_for(task, 2)
+        self.assertEqual(b''.join(sink.blocks), bytes(range(96)))
+        self.assertEqual(channel.queued, 0)
+
+    async def test_coalesced_byte_limit_cancels_only_the_slow_seat(self):
+        slow, fast = self.game(), self.game()
+        with patch.object(edge, 'MAX_QUEUE', 2048), patch.object(edge, 'note') as report:
+            for _ in range(32):
+                slow.offer(bytes(64))
+            report.assert_not_called()
+            slow.offer(b'private')
+            slow.offer(b'ignored')
+            fast.offer(b'new frame')
+            self.assertTrue(slow.task.cancelled() and slow.closed)
+            self.assertFalse(fast.task.cancelled() or fast.closed)
+            self.assertEqual(fast.queue.get_nowait(), b'new frame')
+            report.assert_called_once()
+            line = report.call_args.args[0]
+            self.assertIn('queue-drop=bytes queued=2048', line)
+            self.assertIn('next=7 byteLimit=2048', line)
+            self.assertNotIn('private', line)
+
+    async def test_invitation_receipts_and_upstream_blocks_remain_individual(self):
+        for channel in (edge.Channel(PLAYER), edge.Channel()):
+            for i in range(48):
+                channel.offer(bytes([i]))
+            self.assertEqual(channel.merged, 0)
+            self.assertEqual([channel.queue.get_nowait() for _ in range(48)],
+                             [bytes([i]) for i in range(48)])
 
 
 @unittest.skipUnless(os.name == 'posix' and shutil.which('openssl') and shutil.which('bash') and

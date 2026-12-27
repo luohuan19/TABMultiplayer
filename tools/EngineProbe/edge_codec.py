@@ -32,7 +32,13 @@ _PROBE_STEP = 8
 
 
 class _History:
-    def __init__(self):
+    def __init__(self, *, extended_history=False):
+        # E1 distances count committed records, independently of eviction.
+        # A larger decoder can still read the original window. Only issue
+        # longer references when both ends agreed on the same larger limits.
+        scale = 4 if extended_history else 1
+        self._cache_bytes = _CACHE_BYTES * scale
+        self._cache_blocks = _CACHE_BLOCKS * scale
         self._blocks = OrderedDict()
         self._size = 0
         self._last = 0
@@ -48,7 +54,7 @@ class _History:
         self._sequence += 1
         if literals < _MATCH:
             return
-        while len(self._blocks) >= _CACHE_BLOCKS or self._size + len(data) > _CACHE_BYTES:
+        while len(self._blocks) >= self._cache_blocks or self._size + len(data) > self._cache_bytes:
             number, old = self._blocks.popitem(last=False)
             self._size -= len(old)
             self._index(number, old, False)
@@ -61,8 +67,8 @@ class _History:
 class Encoder(_History):
     """Encode one arbitrary, nonempty read from a game socket without waiting."""
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, *, extended_history=False):
+        super().__init__(extended_history=extended_history)
         self._whole = {}
         self._anchors = {}
 

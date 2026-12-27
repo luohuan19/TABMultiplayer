@@ -18,6 +18,19 @@ TARGET = 31979
 
 
 class SenderTests(unittest.TestCase):
+    def test_smaller_history_without_explicit_alpn(self):
+        writer = Mock()
+        tls = writer.get_extra_info.return_value
+        for target in (TARGET, None):
+            for protocol in (None, 'other', edge.HISTORY_ALPN):
+                tls.selected_alpn_protocol.return_value = protocol
+                with patch.object(edge.ssl, 'HAS_ALPN', False):
+                    link = edge.Link(None, writer, target=target)
+                self.assertEqual(link.codec._cache_bytes, 1024 * 1024)
+                if protocol != edge.HISTORY_ALPN:
+                    link = edge.Link(None, writer, target=target)
+                    self.assertEqual(link.codec._cache_bytes, 1024 * 1024)
+
     def test_optional_local_preference(self):
         with TemporaryDirectory() as tmp, patch.object(edge, 'note') as report:
             d = Path(tmp)
@@ -312,6 +325,22 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(slow.task.cancelled())
         self.assertEqual(set(self.gateway.channels), {fast.key})
         await self.exchange(fast)
+
+    async def test_one_read_of_replay_references_can_exceed_player_queue(self):
+        await self.pair()
+        player = await self.admitted(self.client())
+        # A single TLS read may contain more than 2 MiB of *decoded*
+        # history. An immediately writable player must not be evicted.
+        frame = self.rng.randbytes(edge.MAX_RAW)
+        code = self.engine.codec
+        self.gateway.reader.feed_data(record(edge.SHARED, player.key, code.encode(frame)))
+        self.assertEqual(await player.writer.take(len(frame)), frame)
+        count = edge.MAX_QUEUE // len(frame) + 2
+        batch = b''.join(record(edge.SHARED, player.key, code.encode(frame)) for _ in range(count))
+        self.assertLess(len(batch), 4096)
+        self.gateway.reader.feed_data(batch)
+        self.assertEqual(await player.writer.take(len(frame) * count), frame * count)
+        await self.exchange(player)
 
     async def test_inflight_records_after_close_still_seed_other_seats(self):
         await self.pair()

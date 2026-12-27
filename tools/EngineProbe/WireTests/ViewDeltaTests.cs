@@ -178,6 +178,7 @@ internal static class ViewDeltaTests
     }
 
     const uint PredictedMagic = 0x33564d54u;
+    const uint PhaseMagic = 0x34564d54u;
 
     static byte[] Motion(Snapshot previous, Snapshot current, ViewDelta.MotionHistory history = null)
     {
@@ -194,7 +195,8 @@ internal static class ViewDeltaTests
         uint magic = BitConverter.ToUInt32(data, 5);
         Check(length >= 40 && (length & 3) == 0 &&
               (previous == null ? magic == 0x31564d54u :
-               magic == 0x32564d54u || (history != null && magic == PredictedMagic)), "motion header");
+               magic == 0x32564d54u || (history != null && (magic == PredictedMagic || magic == PhaseMagic))),
+              "motion header");
         var packet = data[5..^4];
         if (previous == null) Check(packet.SequenceEqual(ViewDelta.Encode(null, current)), "changed TMV1 keyframe");
         return packet;
@@ -401,6 +403,7 @@ internal static class ViewDeltaTests
             var original = ViewDelta.Encode(previous, next);
             var packet = Motion(previous, next);
             var selected = Motion(previous, next, history);
+            Check(selected.Length <= packet.Length, "motion history increased the packet size");
             legacy.Apply(original);
             live.ApplyMotion(packet, 0, packet.Length);
             adaptive.ApplyMotion(selected, 0, selected.Length);
@@ -475,7 +478,7 @@ internal static class ViewDeltaTests
     {
         // With zero displacements the same payload and hash are correct
         // under both magics. Only the history check can reject a premature
-        // TMV3. A later key must invalidate even a fully primed reader.
+        // TMV3 or TMV4. A later key must invalidate even a fully primed reader.
         var reader = new ViewDelta.Reader();
         foreach (int start in new[] { 42, 99 })
         {
@@ -486,9 +489,12 @@ internal static class ViewDeltaTests
             {
                 var next = Frame(previous.Tick + 1, Unit(1));
                 var packet = Motion(previous, next);
-                packet[3] = (byte)'3';
+                packet[3] = (byte)'4';
                 if (known < 5)
                 {
+                    Reject(() => reader.ApplyMotion(packet, 0, packet.Length));
+                    Match(reader, previous);
+                    packet[3] = (byte)'3';
                     Reject(() => reader.ApplyMotion(packet, 0, packet.Length));
                     Match(reader, previous);
                     packet[3] = (byte)'2';
@@ -497,6 +503,104 @@ internal static class ViewDeltaTests
                 Match(reader, next);
                 previous = next;
             }
+        }
+    }
+
+    static void MotionPhases()
+    {
+        // Fixed independent vectors include both signs of two non-integral
+        // divisions, every small pair, all escape widths and a long copy.
+        int[] displacements = { 17, 120, 301, 73, 480 };
+        int[] expected = { 433, 209, 960, 177, 358 };
+        for (int phase = 0; phase < 5; phase++)
+        {
+            long tick = 4294967300L + phase; // keep all 64 bits when taking the phase
+            int travel = 0;
+            const int copies = 64, count = 24 + 13 + copies;
+            Row At(int index, int dx = 0, int dy = 0) =>
+                Unit((ulong)index, 3, unchecked(0x42800000u + (uint)(travel + dx)),
+                                     unchecked(0xc2000000u + (uint)(dy - travel)));
+            var history = new ViewDelta.MotionHistory();
+            var reader = new ViewDelta.Reader();
+            Snapshot last = null;
+            for (int i = 0; i <= 5; i++)
+            {
+                if (i > 0) travel += displacements[i - 1];
+                var snapshot = Frame(tick - 6 + i, Enumerable.Range(0, count).Select(j => At(j)).ToArray());
+                var bytes = Motion(last, snapshot, history);
+                reader.ApplyMotion(bytes, 0, bytes.Length);
+                last = snapshot;
+            }
+            travel += expected[phase];
+            var rows = new List<Row>();
+            var fields = new List<(uint Value, int Width)>();
+            bool compact = phase == 0 || phase == 2 || phase == 4;
+            void Add(uint x, uint y, int tag, int extra = -1)
+            {
+                static int Signed(uint n) => (n & 1) == 0 ? (int)(n >> 1) : ~(int)(n >> 1);
+                rows.Add(At(rows.Count, Signed(x), Signed(y)));
+                if (compact && tag != 13)
+                {
+                    fields.Add(((uint)(1 | tag << 1), 5));
+                    if (extra >= 0) fields.Add(((uint)extra, 2));
+                    return;
+                }
+                int bits = 0;
+                for (uint n = x | y; n != 0; n >>= 1) bits++;
+                int code = bits <= 13 ? bits : bits <= 16 ? 14 : 15;
+                int width = code < 14 ? code : code == 14 ? 16 : 32;
+                if (compact) fields.Add((27, 5));
+                else fields.Add((1, 1));
+                fields.Add(((uint)code, 4));
+                fields.Add((x, width));
+                fields.Add((y, width));
+            }
+            for (int i = 1; i <= 8; i++) Add((uint)(i % 3), (uint)(i / 3), i);
+            int k = 0;
+            for (uint x = 3; x <= 4; x++)
+                for (uint y = 0; y <= 4; y++) Add(x, y, 9 + k / 4, k++ % 4);
+            for (uint y = 3; y <= 4; y++)
+                for (uint x = 0; x <= 2; x++) Add(x, y, 9 + k / 4, k++ % 4);
+            for (int width = 3; width <= 13; width++) Add((1u << width) - 1, 1, 13);
+            Add(0xffff, 1, 13);
+            Add(0xffffffff, 1, 13);
+            while (rows.Count < count) rows.Add(At(rows.Count));
+            fields.Add((1, 7));
+            fields.Add((copies - 1, 18));
+            var current = Frame(tick, rows.ToArray());
+            var reference = MotionBits(last, current, fields.ToArray());
+            reference[3] = (byte)'4';
+            var packet = Motion(last, current, history);
+            Check(packet.SequenceEqual(reference), "TMV4 phase " + phase);
+            if (compact)
+            {
+                foreach (var prefix in new (uint, int)[][]
+                {
+                    new (uint, int)[] { (29, 5) }, // reserved
+                    new (uint, int)[] { (31, 5) },
+                    new (uint, int)[] { (27, 5), (1, 4), (1, 1), (0, 1) }, // noncanonical width
+                })
+                {
+                    var invalid = MotionBits(last, current, prefix.Concat(fields.Skip(1)).ToArray());
+                    invalid[3] = (byte)'4';
+                    Reject(() => reader.ApplyMotion(invalid, 0, invalid.Length));
+                }
+                // An explicitly wide pair at the edge of the 5x5 square
+                // must be rejected even if the resulting row hash matches.
+                int at = 8 + 9 * 2; // (4,4) is the tenth pair in the outer ring.
+                var wide = new (uint, int)[] { (27, 5), (3, 4), (4, 3), (4, 3) };
+                var bad = MotionBits(last, current, fields.Take(at).Concat(wide).Concat(fields.Skip(at + 2)).ToArray());
+                bad[3] = (byte)'4';
+                Reject(() => reader.ApplyMotion(bad, 0, bad.Length));
+                Match(reader, last);
+            }
+            var damaged = (byte[])packet.Clone();
+            damaged[28] ^= 1;
+            Reject(() => reader.ApplyMotion(damaged, 0, damaged.Length));
+            Reject(() => reader.ApplyMotion(packet, 0, packet.Length - 4));
+            Match(reader, last);
+            reader.ApplyMotion(packet, 0, packet.Length);
+            Match(reader, current);
         }
     }
 
@@ -738,6 +842,7 @@ internal static class ViewDeltaTests
         MotionRuns();
         MotionTraffic();
         MotionHistoryGuard();
+        MotionPhases();
         MotionPrediction();
         Poses();
         Sequence();
