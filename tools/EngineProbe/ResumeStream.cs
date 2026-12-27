@@ -36,7 +36,7 @@ internal sealed class ResumeStream : Stream
     // per seat. Byte offsets still allow a cut anywhere in the first frame.
     sealed class PacketHistory
     {
-        const int Entries = AuthorityWire.NativeWindow * 2 + AuthorityWire.VoteWindow + AuthorityWire.EchoWindow;
+        const int Entries = AuthorityWire.NativeWindow * 2 + AuthorityWire.NativeVoteWindow + AuthorityWire.EchoWindow;
         readonly Queue<(byte[] Data, long End, long Through)> records = new(Entries);
         internal long Floor, Retired = -1;
         long through;

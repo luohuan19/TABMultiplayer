@@ -36,6 +36,7 @@ REPLY = struct.Struct('<BBI')
 CHECK, CLAIM, RELEASE = 1, 2, 3
 OK, DENIED, FULL, CLOSED, THROTTLED, RETRY = range(6)
 RESERVE_SECONDS = 180
+DOWNLOAD_SECONDS = 7 * 60  # A download in progress is distinct from a seat reservation.
 INVITE_SECONDS = 570  # The engine needs at least 30 seconds left for preflight.
 MAX_ZIP = 257 * 1024 * 1024
 
@@ -267,7 +268,7 @@ class Invitations:
                 outgoing.write(REPLY.pack(OK, slot, size))
                 # Avoid stalling active game traffic on disk I/O or a slow guest.
                 remaining = self.deadline - loop.time()
-                await _bounded(self.download(stream, outgoing, size), min(180, remaining))
+                await _bounded(self.download(stream, outgoing, size), min(DOWNLOAD_SECONDS, remaining))
             finally:
                 self.sending.discard(slot)
                 # The same client can retry a partial transfer; a crashed

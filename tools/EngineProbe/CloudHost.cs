@@ -757,7 +757,7 @@ internal sealed class CloudHost : Form
 
         internal Phase State;
         internal int Count, Ticks;
-        internal string Code, EmptyVote, MatchId;
+        internal string Code, EmptyVote, MatchId, EdgeStatus;
         internal bool FinishFailed, HostTaken, HostRecall, ArchiveUnconfirmed;
 
         internal void Read(string line)
@@ -787,6 +787,10 @@ internal sealed class CloudHost : Form
                 case "TABMP_ABANDONED": State = Phase.Abandoned; return;
                 case "TABMP_CLOSED": if (!Terminal(State)) State = Phase.Closed; return;
                 case "TABMP_HOST_TAKEN": HostTaken = true; return;
+                case "TABMP_EDGE_PUBLIC": EdgeStatus = "分发机与游戏主机通过公网连接。"; return;
+                case "TABMP_EDGE_NETBIRD": EdgeStatus = "分发机与游戏主机通过 NetBird 连接。"; return;
+                case "TABMP_EDGE_RECONNECTING": EdgeStatus = "分发机与游戏主机正在重新连接。"; return;
+                case "TABMP_EDGE_DIRECT": EdgeStatus = "分发机未接通，本局使用游戏主机直连。"; return;
                 case "TABMP_HOST_RECALL": HostRecall = State == Phase.Lobby; return;
                 case "TABMP_FINISH_FAILED": FinishFailed = true; return;
             }
@@ -875,6 +879,13 @@ internal sealed class CloudHost : Form
             Report(reply.State is Phase.Empty or Phase.EmptyPaused
                 ? "上次关房时未能保存，房间仍保留。全员离线满 10 分钟后云端会自动重试，也可重返或手动保存。"
                 : "上一次结束房间未能保存。");
+    }
+
+    void ReportEdge(Reply reply, ref string previous)
+    {
+        if (reply.EdgeStatus == null || previous == reply.EdgeStatus) return;
+        previous = reply.EdgeStatus;
+        Report(previous);
     }
 
     void ChangePhase(Phase next)
@@ -1024,6 +1035,7 @@ internal sealed class CloudHost : Form
         int failures = 0;
         // Keep this across temporary polling errors, but start fresh on attach.
         bool previouslyFailed = false;
+        string lastEdge = null;
         while (!closing.IsCancellationRequested)
         {
             // The long-running session notifies us immediately on clean
@@ -1075,6 +1087,7 @@ internal sealed class CloudHost : Form
                             RememberId(id);
                             Report("已接管本局的房主控制。");
                         }
+                        ReportEdge(reply, ref lastEdge);
                         ReportFinishFailure(reply, ref previouslyFailed);
                         bool canReclaim = reply.State == Phase.Lobby && !reply.HostTaken && JoinRoom.CanRecover(id);
                         if (reply.State == Phase.Lobby &&

@@ -12,6 +12,7 @@ import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import zipfile
 
 import public_room as room
@@ -49,6 +50,43 @@ class InvitationTests(unittest.TestCase):
         self.assertEqual(self.allocate(1, 670), (room.CLOSED, 0))
         with self.assertRaises(ValueError):
             room.Invitations(self.seats, 2, PASSWORD, 670)
+
+    def test_active_download_has_its_own_deadline_and_never_extends_lobby(self):
+        class Guest:
+            def write(self, data):
+                pass
+
+            async def drain(self):
+                pass
+
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            self.desk = room.Invitations(self.seats, 2, PASSWORD, loop.time())
+            self.desk.publish()
+            original = room._bounded
+            limits = []
+
+            async def observe(operation, seconds):
+                limits.append(seconds)
+                return await original(operation, seconds)
+
+            with patch.object(room, '_bounded', observe):
+                for left in (560, 35):
+                    self.desk.deadline = loop.time() + left
+                    incoming = asyncio.StreamReader()
+                    incoming.feed_data(room.REQUEST.pack(room.CLAIM, self.desk.code, b'a' * 16, len(PASSWORD)) + PASSWORD)
+                    limits.clear()
+                    await self.desk.respond(incoming, Guest(), 'local')
+                    self.assertEqual(limits[:2], [5, 5])
+                    self.assertLessEqual(limits[2], min(left, 420))
+                    self.assertGreater(limits[2], min(left, 420) - 2)
+                    self.assertTrue(limits[3:] and all(n == 15 for n in limits[3:]))
+                    self.assertFalse(self.desk.sending)
+                    self.assertAlmostEqual(self.desk.reserved[2][1] - loop.time(), 180, delta=2)
+            self.desk.close()
+
+        packages(self.seats, 1234)
+        asyncio.run(exercise())
 
     def test_failed_attempt_limits(self):
         for _ in range(6):

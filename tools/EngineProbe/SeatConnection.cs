@@ -292,7 +292,7 @@ internal sealed class SeatConnection : IDisposable
     {
         if (serial == 0 || serial != heartbeatSerial + 1) throw new InvalidDataException("Invalid pause sequence");
         heartbeatSerial = serial;
-        if (Interlocked.Increment(ref queuedVoteReplies) > AuthorityWire.VoteWindow ||
+        if (Interlocked.Increment(ref queuedVoteReplies) > (native ? AuthorityWire.NativeVoteWindow : AuthorityWire.VoteWindow) ||
             !outgoing.TryAdd((VoteReplyMessage, 0, serial, default, null)))
             throw new InvalidDataException("Voting reply queue full");
     }
@@ -309,7 +309,7 @@ internal sealed class SeatConnection : IDisposable
         int window = native ? AuthorityWire.NativeWindow : AuthorityWire.Window;
         frames = new BlockingCollection<(long, ulong, List<NetCommand>, byte[], byte[], bool, int)>(window);
         outgoing = new BlockingCollection<(long, ulong, uint, CmdKind, byte[])>(
-            window + AuthorityWire.PendingLimit + 1 + AuthorityWire.VoteWindow + (native ? 1 : 0));
+            window + AuthorityWire.PendingLimit + 1 + (native ? AuthorityWire.NativeVoteWindow + 1 : AuthorityWire.VoteWindow));
         if (native)
         {
             waiting = new Queue<(CmdKind, byte[])>();
@@ -330,7 +330,7 @@ internal sealed class SeatConnection : IDisposable
         }) { IsBackground = true }.Start();
     }
 
-    Stream OpenTransport(int timeout)
+    Stream OpenTransport(int timeout, out IPAddress selectedEdge, IPAddress previousEdge = null)
     {
         // Both the initial dial and a replacement belong to the sole reader.
         // Close must be able to stop whichever socket is currently in use.
@@ -341,7 +341,7 @@ internal sealed class SeatConnection : IDisposable
             throw new ObjectDisposedException(nameof(SeatConnection));
         }
         var stream = RoomProbe.ConnectSeat(ref socket, ticket.Address, ticket.Port, timeout,
-            ticket.Gateway, out string route);
+            ticket.Gateway, out string route, out selectedEdge, previousEdge);
 #if !NET8_0_OR_GREATER
         Log.Info("SEAT ROUTE " + route);
 #endif
@@ -350,7 +350,7 @@ internal sealed class SeatConnection : IDisposable
 
     void Read(ulong seed, byte[] digest, bool recover, Action<Guid> retain)
     {
-        var stream = OpenTransport(10000);
+        var stream = OpenTransport(10000, out var lastEdge);
         // Both threads must retain the same TLS stream through the final ACK,
         // which is sent after this reader has received the last frame.
         Interlocked.Exchange(ref transport, stream);
@@ -375,10 +375,11 @@ internal sealed class SeatConnection : IDisposable
                 try
                 {
                     var watch = Stopwatch.StartNew();
-                    connected = OpenTransport(timeout);
+                    connected = OpenTransport(timeout, out var candidateEdge, native ? lastEdge : null);
                     RoomProbe.Authenticate(connected, key, ticket.Slot, ticket.Players, ticket.Ticks,
                         typeof(AuthorityWire).Module.ModuleVersionId, seed, digest, RoomProbe.Remaining(watch, timeout),
                         nativeResume: native);
+                    lastEdge = candidateEdge;
                     return connected;
                 }
                 catch

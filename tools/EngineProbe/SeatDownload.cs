@@ -9,6 +9,7 @@ using System.Threading;
 // receive their own ZIP privately and do not need access to the SSH host.
 internal sealed class SeatDownload : IDisposable
 {
+    const int MaxTransferMs = 7 * 60_000;
     readonly string directory, file;
 
     SeatDownload()
@@ -39,6 +40,34 @@ internal sealed class SeatDownload : IDisposable
         }
     }
 
+    // The owner can be pulling a late-game save at the same time as five
+    // guests. Allow a minute without growth and leave about three minutes
+    // of a fresh lobby's ten-minute budget for game startup.
+    internal static bool WaitForCopy(Func<int, bool> waitForExit, Func<long> elapsedMs, Func<long> received)
+    {
+        const int stallMs = 60_000;
+        long highWater = 0, deadline = stallMs;
+        while (true)
+        {
+            long remaining = deadline - elapsedMs();
+            if (remaining <= 0) return waitForExit(0);
+            if (waitForExit((int)Math.Min(1000, remaining))) return true;
+            long size = received();
+            if (size <= highWater) continue;
+            highWater = size;
+            deadline = Math.Min(MaxTransferMs, elapsedMs() + stallMs);
+        }
+    }
+
+    long Received()
+    {
+        // scp creates the file after logging in. A missing file or a
+        // temporary sharing violation does not count as progress.
+        try { return new FileInfo(file).Length; }
+        catch (IOException) { return 0; }
+        catch (UnauthorizedAccessException) { return 0; }
+    }
+
     void Copy(string scp, string alias, int slot)
     {
         string remote = alias + ":tabmp-check/current/seat-" + slot.ToString(CultureInfo.InvariantCulture) + ".zip";
@@ -57,7 +86,8 @@ internal sealed class SeatDownload : IDisposable
                     if (errors.Length < 8192) errors.AppendLine(args.Data);
             };
             child.BeginErrorReadLine();
-            if (!child.WaitForExit(60000))
+            var clock = Stopwatch.StartNew();
+            if (!WaitForCopy(child.WaitForExit, () => clock.ElapsedMilliseconds, Received))
             {
                 try { child.Kill(); }
                 catch (InvalidOperationException) { }

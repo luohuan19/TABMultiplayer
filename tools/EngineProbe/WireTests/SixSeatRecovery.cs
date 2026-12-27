@@ -12,21 +12,116 @@ using static TABMP.MP.AuthorityWire;
 static partial class Program
 {
     static void ConnectSeats(TcpListener listener, Guid[] tokens, byte[] world, SeatConnection[] seats,
-                             TcpClient[] sockets, Peer[] peers)
+                             TcpClient[] sockets, Peer[] peers, bool native = false)
     {
         int count = peers.Length;
         for (int i = 0; i < count; i++)
         {
             tokens[i] = Guid.NewGuid();
             var ticket = LoopbackSeat(listener, tokens[i], i + 1, count);
-            seats[i] = new SeatConnection(ticket, 111, world, recover: true);
+            seats[i] = new SeatConnection(ticket, 111, world, recover: true, native: native);
             Require(SpinWait.SpinUntil(listener.Pending, 5000));
             sockets[i] = listener.AcceptTcpClient();
             var hello = new Greeting(sockets[i], 0);
             hello.Challenge(tokens, 111, world);
             Require(hello.Index == i && hello.Confirm(peers, 0, RoomMs));
-            peers[i] = new Peer(sockets[i], (byte)(i + 1), 0, true, count, hello.RecoveryKey);
+            peers[i] = new Peer(sockets[i], (byte)(i + 1), 0, true, count, hello.RecoveryKey, native: native);
             peers[i].Start();
+        }
+    }
+
+    static void NativeHeartbeatRecovery(bool voting)
+    {
+        const int last = MaxPlayers - 1, active = (1 << MaxPlayers) - 1;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var world = new byte[32];
+        var peers = new Peer[MaxPlayers];
+        var seats = new SeatConnection[MaxPlayers];
+        var sockets = new TcpClient[MaxPlayers];
+        void Wait(Func<bool> condition) => Require(SpinWait.SpinUntil(condition, 5000));
+        try
+        {
+            ConnectSeats(listener, new Guid[MaxPlayers], world, seats, sockets, peers, native: true);
+            void Frame(int index, NetCommand order = null)
+            {
+                var commands = new List<NetCommand>();
+                if (order != null)
+                {
+                    order.IssueTime = order.Seq = 1;
+                    commands.Add(order);
+                }
+                var frame = Complete(index, 42, commands, voting && index == 0 ? MayorPayload() : null);
+                var packet = NativePacket.Append(frame, index, 42, new byte[] { 1 });
+                foreach (var peer in peers) peer.Publish(index, 42, packet);
+                foreach (var seat in seats)
+                {
+                    Wait(() => seat.Buffered == 1);
+                    Require(seat.TryReceive(out long tick, out ulong hash, out var received) &&
+                            tick == index && hash == 42 && received.Count == commands.Count && seat.Ack(tick, hash));
+                }
+                Wait(() => peers.All(p => p.VerifiedTick == index));
+            }
+            Frame(0);
+            var ballot = new MayorBallot(MayorPayload(), MayorPayload(index: 1));
+            void Vote(int i)
+            {
+                Require(seats[i].Submit(CmdKind.ChooseMayor, MayorPayload()));
+                NetCommand vote = null;
+                Wait(() => (vote = peers[i].TakeVote()) != null);
+                Require(ballot.Cast(vote));
+            }
+            void Pulse()
+            {
+                foreach (var peer in peers)
+                    if (voting) peer.VoteHeartbeat(1, ballot.Voted, active);
+                    else peer.SaveHeartbeat(paused: true, manual: true);
+            }
+            Pulse();
+            Wait(() => peers.All(p => p.PendingVoteReplies == 0));
+
+            // Hold the replacement socket in the listener backlog. Produce
+            // the full heartbeat burst without a wall-clock timeout test.
+            sockets[last].Close();
+            Wait(() => peers[last].Reconnecting && seats[last].Reconnecting);
+            Require(NativeVoteWindow >= 15 + last);
+            for (int i = 0; i < NativeVoteWindow; ++i)
+            {
+                if (voting && i < last) Vote(i);
+                Pulse();
+                Wait(() => peers.Take(last).All(p => p.PendingVoteReplies == 0));
+            }
+            Require(peers[last].PendingVoteReplies == NativeVoteWindow &&
+                    peers.All(p => p.Failure == null && p.VerifiedTick == 0));
+            using var recovery = KeepListening(listener, peers, 111, world, 0, new NativeReturns());
+            Wait(() => peers[last].Recoveries == 1 && seats[last].Recoveries == 1 &&
+                       peers[last].PendingVoteReplies == 0);
+            // The next serial must follow the replayed replies exactly.
+            Pulse();
+            Wait(() => peers.All(p => p.PendingVoteReplies == 0));
+            Require(peers.All(p => p.VerifiedTick == 0 && p.Failure == null && p.TakeVote() == null) &&
+                    seats.All(s => s.Buffered == 0 && s.Failure == null));
+            if (voting)
+            {
+                Require(seats[last].MayorProgress(1) == "已投 5/6 票" && seats[last].CanVote);
+                Require(ballot.Decide(active, () => 0) == null);
+                Vote(last);
+                var decision = ballot.Decide(active, () => 0);
+                Require(decision != null && ballot.FirstCount == MaxPlayers);
+                Frame(1, decision);
+            }
+            else
+            {
+                Require(seats[last].HostPaused && seats[last].CanQueueOrders && !seats[last].CanVote);
+                Frame(1);
+            }
+            Require(seats.All(s => !s.HostPaused && !s.Voting && s.Outstanding == 0 && s.CanQueueOrders));
+        }
+        finally
+        {
+            foreach (var seat in seats) seat?.Dispose();
+            foreach (var peer in peers) peer?.Dispose();
+            foreach (var socket in sockets) socket?.Dispose();
         }
     }
 

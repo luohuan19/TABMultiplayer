@@ -32,9 +32,36 @@ static partial class Program
         catch (IOException error) { Require(ReferenceEquals(error, original)); }
     }
 
+    static void CheckSeatDownloadWait()
+    {
+        // Model the scp process and a monotonic clock without SSH or sleeps.
+        long now = 0;
+        bool Copy(long exitAt, Func<long, long> size)
+        {
+            now = 0;
+            bool Wait(int delay)
+            {
+                Require(delay >= 0 && delay <= 1000 && now + delay <= 420_000);
+                now = Math.Min(exitAt, now + delay);
+                return now == exitAt;
+            }
+            return SeatDownload.WaitForCopy(Wait, () => now, () => size(now));
+        }
+
+        // An early exit, including an scp error, goes straight to the usual
+        // exit code and diagnostic handling without needing a local file.
+        Require(Copy(130, _ => throw new Exception("Unexpected size check")) && now == 130);
+        Require(!Copy(long.MaxValue, _ => 0) && now == 60_000);
+        Require(Copy(203_500, t => t / 45_000) && now == 203_500);
+        // A transiently unreadable file followed by the same size is stale.
+        Require(!Copy(long.MaxValue, t => t == 40_000 ? 0 : Math.Min(t, 30_000)) && now == 90_000);
+        Require(!Copy(long.MaxValue, t => t) && now == 420_000);
+    }
+
     static void RoomChecks()
     {
         CheckRoomWaits();
+        CheckSeatDownloadWait();
         PublicRoomChecks();
         RecoveryChecks();
         Require(RoomMs == 600000 && LobbyMs == 180000);

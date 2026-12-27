@@ -39,6 +39,11 @@ internal static class AuthorityWire
     // During one 10 s read timeout, allow five 2 s heartbeats plus
     // immediate progress updates while the other five seats vote.
     internal const int VoteWindow = 5 + MaxPlayers - 1;
+    // Native pauses send a heartbeat every 1.5 s. The reader can take
+    // 10 s to notice a silent link and then has 12 s to restore it. Allow
+    // 15 periodic messages, five ballot changes and four boundary updates
+    // (pause/save transitions). These slots cannot advance the frame window.
+    internal const int NativeVoteWindow = 15 + (MaxPlayers - 1) + 4;
     const int EchoInterval = 30;
     internal const int EchoWindow = Window / EchoInterval + 1;
     internal static bool EchoDue(long tick, long limit) =>
@@ -610,7 +615,7 @@ internal static class AuthorityWire
         readonly BlockingCollection<(NetCommand Order, long Seen)> pending =
             new BlockingCollection<(NetCommand, long)>(PendingLimit);
         (NetCommand Order, long Seen) held;
-        readonly BlockingCollection<uint> heartbeats = new BlockingCollection<uint>(VoteWindow);
+        readonly BlockingCollection<uint> heartbeats;
         NetCommand pendingMayor;
         uint voteSerial;
         readonly ulong[] hashes;
@@ -673,9 +678,11 @@ internal static class AuthorityWire
             this.room = room;
             this.players = players;
             // Allow room for replies without extending the verification window.
+            int heartbeatWindow = native ? NativeVoteWindow : VoteWindow;
+            heartbeats = new BlockingCollection<uint>(heartbeatWindow);
             if (room && native) Social = new NativeSocial.Source();
             frames = new BlockingCollection<(byte[], bool, long)>(hashes.Length +
-                (room ? EchoWindow + VoteWindow + 1 : 0) + (Social != null ? 1 : 0));
+                (room ? EchoWindow + heartbeatWindow + 1 : 0) + (Social != null ? 1 : 0));
         }
 
         internal void Start()

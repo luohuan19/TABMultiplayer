@@ -668,6 +668,17 @@ if [[ $action == status ]]; then
     if [[ $basic == *_VOTE ]]; then echo TABMP_VOTING; fi
     if [[ -n $challenge ]]; then printf 'TABMP_VOTING_EMPTY %s\n' "$challenge"; fi
     if [[ -n $code ]]; then printf 'TABMP_CODE %s\n' "$code"; fi
+    # Report the server-to-server leg separately from each player's route.
+    # Never echo log text. Keep status usable on older rooms and during cleanup.
+    if [[ ${options%% *} != 1 ]] && regular "$room/public.log"; then
+        LC_ALL=C awk '
+            /^EDGE data path=public$/ {route="PUBLIC"}
+            /^EDGE data path=netbird$/ {route="NETBIRD"}
+            /^EDGE sessions=[0-9]+ raw=[0-9]+ encoded=[0-9]+$/ {route="RECONNECTING"}
+            /^EDGE unavailable, using direct connections$/ {route="DIRECT"}
+            END {if (route) print "TABMP_EDGE_" route}
+        ' "$room/public.log" 2>/dev/null || true
+    fi
     # The host may leave and reclaim seat 1 more than once before game start.
     if [[ $state == TABMP_LOBBY ]] && regular "$room/room.log"; then
         awk '/^TAKEN  1$/ {host="TABMP_HOST_TAKEN"}

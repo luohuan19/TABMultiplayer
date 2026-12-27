@@ -15,6 +15,7 @@ internal sealed class RoomInvite : IDisposable
 {
     enum Operation : byte { Check = 1, Claim = 2, Release = 3 }
     const int MiB = 1024 * 1024;
+    const int ClaimMs = 7 * 60_000; // A large save can share the uplink with four other guests.
     static readonly byte[] EntryHeader = Encoding.ASCII.GetBytes("TABMP-ENTRY-1\n");
     static readonly PublicRoom DefaultServer;
     static readonly IPAddress DefaultEntry;
@@ -221,7 +222,7 @@ internal sealed class RoomInvite : IDisposable
             int received = 0, percent = -1;
             while (received < length)
             {
-                stream.ReadTimeout = Math.Min(15000, RoomProbe.Remaining(watch, 180000));
+                stream.ReadTimeout = Math.Min(15000, RoomProbe.Remaining(watch, ClaimMs));
                 int count = stream.Read(buffer, 0, Math.Min(buffer.Length, length - received));
                 if (count == 0) throw new EndOfStreamException();
                 output.Write(buffer, 0, count);

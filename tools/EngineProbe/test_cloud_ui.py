@@ -264,6 +264,23 @@ class Program {
         Check(Preparation.Duration(TimeSpan.FromSeconds(59)) == "59 秒");
         Check(Preparation.Duration(TimeSpan.FromSeconds(63)) == "1 分 03 秒");
         Check(Preparation.Duration(TimeSpan.FromSeconds(3602)) == "60 分 02 秒");
+        var monitor = new Program();
+        string lastEdge = null;
+        foreach (var path in new[]{"PUBLIC", "RECONNECTING", "NETBIRD", "DIRECT", "PUBLIC"})
+        {
+            var status = new Reply();
+            status.Read("TABMP_RUNNING");
+            status.Read("TABMP_EDGE_" + path + " private");
+            Check(status.EdgeStatus == null);
+            status.Read("TABMP_EDGE_" + path);
+            Check(status.State == Phase.Playing && status.EdgeStatus.Contains("分发机"));
+            monitor.ReportEdge(status, ref lastEdge);
+            Check(monitor.report == status.EdgeStatus && lastEdge == monitor.report);
+            monitor.report = null;
+            monitor.ReportEdge(new Reply(), ref lastEdge);
+            monitor.ReportEdge(status, ref lastEdge);
+            Check(monitor.report == null);
+        }
         const string known = "云端生成地图或读取存档失败，请核对设置与存档。";
         Check(Reply.Failure("private\n" + known + "\r\n") == known);
         const string busy = "本次未开房。服务器已有房间。若是你开的，请点“查找本机活动房间”，再点“接管已有房间”。";

@@ -309,6 +309,24 @@ static partial class Program
             peer.VoteHeartbeat(1, 0, 1);
             Require(peer.Failure == "Voting reply timeout");
         });
+        foreach (bool voting in new[] { false, true })
+        {
+            NativeHeartbeatRecovery(voting);
+            Pair((host, client) =>
+            {
+                using var peer = new Peer(host, 1, 0, room: true, players: 1, native: true);
+                peer.Publish(0, 42, NativePacket.Append(Complete(0, 42, new List<NetCommand>()), 0, 42, new byte[] { 1 }));
+                void Pulse()
+                {
+                    if (voting) peer.VoteHeartbeat(1, 0, 1);
+                    else peer.SaveHeartbeat(paused: true);
+                }
+                for (int i = 0; i < NativeVoteWindow; ++i) Pulse();
+                Require(peer.PendingVoteReplies == NativeVoteWindow && peer.Failure == null && peer.VerifiedTick == -1);
+                Pulse();
+                Require(peer.Failure == (voting ? "Voting reply timeout" : "Save reply timeout"));
+            });
+        }
     }
 
     // Real transport, synthetic empty ticks. The last socket never consumes a

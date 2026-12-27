@@ -292,27 +292,41 @@ namespace TABMP.MP
         // must never be retried as a transport failure on a different route.
         internal static Stream ConnectSeat(ref TcpClient socket, IPAddress address, int port, int timeoutMs,
             PublicRoom gateway, out string route, Action<string> stage = null,
-            Func<TcpClient, IPAddress, int, Task> connect = null)
+            Func<TcpClient, IPAddress, int, Task> connect = null) =>
+            ConnectSeat(ref socket, address, port, timeoutMs, gateway, out route, out _, null, stage, connect);
+
+        // Only an automatic reconnect in a live native process passes its
+        // previously working edge. Always dial addresses from this ticket.
+        internal static Stream ConnectSeat(ref TcpClient socket, IPAddress address, int port, int timeoutMs,
+            PublicRoom gateway, out string route, out IPAddress selectedEdge, IPAddress previousEdge = null,
+            Action<string> stage = null, Func<TcpClient, IPAddress, int, Task> connect = null)
         {
             Validate(address, port, timeoutMs, gateway);
+            selectedEdge = null;
             route = gateway != null ? "公网直连" : IPAddress.Loopback.Equals(address) ? "本机隧道" : "NetBird";
             var edge = gateway?.Edge;
             if (edge == null) return Dial(socket, address, port, timeoutMs, gateway, stage, connect);
 
             var watch = Stopwatch.StartNew();
             int edgeMs = Math.Min(timeoutMs, 7500) * 3 / 5;
-            foreach (var target in new[] { edge.Address, edge.Overlay })
+            var first = edge.Overlay.Equals(previousEdge) ? edge.Overlay : edge.Address;
+            var second = first.Equals(edge.Address) ? edge.Overlay : edge.Address;
+            const int retryAtMs = 550;
+            bool canRetry = first.Equals(previousEdge) && edgeMs >= retryAtMs + 400;
+            int index = 0;
+            while (index < 2)
             {
                 // Reserve at least 40% of the caller's original deadline for
                 // direct access. In particular, ResumeStream dials for 3 s.
                 int left = edgeMs - (int)watch.ElapsedMilliseconds;
                 if (left < 200) break;
-                bool viaOverlay = target.Equals(edge.Overlay);
+                var target = index == 0 ? first : second;
                 var attempt = Volatile.Read(ref socket);
                 try
                 {
-                    var stream = Dial(attempt, target, edge.Port, viaOverlay ? left : left / 2, edge, stage, connect);
-                    route = viaOverlay ? "NetBird 分发" : "公网分发";
+                    var stream = Dial(attempt, target, edge.Port, index == 0 ? left / 2 : left, edge, stage, connect);
+                    selectedEdge = target;
+                    route = target.Equals(edge.Overlay) ? "NetBird 分发" : "公网分发";
                     return stream;
                 }
                 catch (Exception ex) when (ex is AuthenticationException || ex is SocketException ||
@@ -327,6 +341,23 @@ namespace TABMP.MP
                         throw new ObjectDisposedException(nameof(TcpClient));
                     }
                     attempt.Close();
+                    // A backhaul reconnect briefly closes both listeners.
+                    // Give the known route one chance after re-pairing, with
+                    // the wait and both dials charged to the same edge budget.
+                    if (index == 0 && canRetry && watch.ElapsedMilliseconds < 500 &&
+                        ex is SocketException refused && refused.SocketErrorCode == SocketError.ConnectionRefused)
+                    {
+                        canRetry = false;
+                        stage?.Invoke("等候分发节点恢复");
+                        while (true)
+                        {
+                            if (Volatile.Read(ref socket) != next) throw new ObjectDisposedException(nameof(TcpClient));
+                            int wait = retryAtMs - (int)watch.ElapsedMilliseconds;
+                            if (wait <= 0) break;
+                            Thread.Sleep(Math.Min(25, wait));
+                        }
+                    }
+                    else index++;
                 }
             }
             route = "公网直连（已回退）";

@@ -456,6 +456,26 @@ class CloudHostTest(TestCase):
         path.symlink_to(self.base / 'options')
         self.call('status', success=False)
 
+    def test_status_reports_only_known_server_route_transitions(self):
+        self.active()
+        path = self.root / ROOM / 'public.log'
+        status = b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\n'
+        for log, expected in (
+                ('EDGE data path=public extra\nprivate\n', b''),
+                ('EDGE data path=public\nEDGE link ready\n', b'PUBLIC'),
+                ('EDGE sessions=6 raw=65536 encoded=13142\n', b'RECONNECTING'),
+                ('EDGE data path=netbird\nEDGE other\n', b'NETBIRD'),
+                ('EDGE unavailable, using direct connections\n', b'DIRECT')):
+            with path.open('a') as output:
+                output.write(log)
+            self.assertEqual(self.call('status'), status + (b'TABMP_EDGE_' + expected + b'\n' if expected else b''))
+        (self.base / 'options').write_text('1 0')
+        self.assertEqual(self.call('status'), b'TABMP_RUNNING\nTABMP_OPTIONS 1 0\n')
+        (self.base / 'options').write_text('2 0')
+        path.rename(path.with_suffix('.bak'))
+        path.symlink_to(path.with_suffix('.bak'))
+        self.assertEqual(self.call('status'), status)
+
     def test_lobby_status_and_managed_control_guards(self):
         self.active()
         self.assertEqual(self.call('status'), b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\n')
