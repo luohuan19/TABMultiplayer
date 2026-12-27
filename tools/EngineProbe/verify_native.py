@@ -18,6 +18,7 @@ FINAL = re.compile(r'AUTH FINAL slot=([1-6]) ack=(\d+) duplicates=\d+ failure=no
 READY = re.compile(r'NATIVE READY authorityTick=0 authorityHash=([0-9A-F]{16}) localTicks=0')
 RETURN = re.compile(r'NATIVE RETURN slot=([1-6]) tick=(\d+) localTicks=0 retained=(?:True|False)')
 SEAT = re.compile(r'SEAT READY slot=([1-6]) players=([1-6]) start=([0-9A-F]{16})')
+BEGIN = re.compile(r'NATIVE BEGIN source=(True|False) count=([1-9]\d*) rows=([0-9A-F]{16})')
 END = re.compile(r'AUTH COMPLETE ticks=([1-9]\d*) slot=0')
 RENDER = re.compile(r'NATIVE RENDER players=([1-6]) through=(\d+) .* intervals=(\d+) .* '
                     r'fps=(\d+[.,]\d+) p95FrameMs=(\d+[.,]\d+) p99FrameMs=(\d+[.,]\d+) '
@@ -44,6 +45,7 @@ class Evidence:
         self.states = {}
         self.acks = {}
         self.render = None
+        self.bindings = []
         self.start = self.end = self.seat = self.origin = self.last = None
         for msg in messages(path):
             m = STATE.fullmatch(msg)
@@ -56,6 +58,8 @@ class Evidence:
                 else:
                     check(self.last is None, 'Duplicate final state')
                     self.last = m
+            elif msg.startswith('NATIVE BEGIN '):
+                self.bindings.append(BEGIN.fullmatch(msg))
             elif server:
                 if msg.startswith('AUTH START '):
                     check(self.start is None, 'Duplicate start')
@@ -83,7 +87,7 @@ class Evidence:
         check(self.last, 'Final state missing')
 
 
-def compare(server_path, clients, *, min_ticks=1, require_fps=None, max_p95_ms=None):
+def compare(server_path, clients, *, min_ticks=1, require_fps=None, max_p95_ms=None, published=False):
     """Return a numeric report or fail on missing evidence, divergence or an unmet FPS target."""
     for limit in (min_ticks, require_fps, max_p95_ms):
         check(limit is None or (math.isfinite(limit) and limit > 0), 'Thresholds must be finite and positive')
@@ -100,7 +104,14 @@ def compare(server_path, clients, *, min_ticks=1, require_fps=None, max_p95_ms=N
     expected = host.states.keys()
     check(1 in expected and len(expected) == 1 + ticks // 300 and
           all(t == 1 or t <= ticks and t % 300 == 0 for t in expected), 'Missing authority samples')
-    initial = None
+    # SEAT READY includes transient production totals from each load. The
+    # normal check includes them. A separate publication audit requires the
+    # authority and every original seat to show identical entity bindings,
+    # the verified first tick and all published samples, with no returns.
+    initial = set()
+    if published:
+        check(not offline and len(host.bindings) == 1 and host.bindings[0] and
+              host.bindings[0][1] == 'True', 'Missing authority binding or late admission')
     reports = {}
     for client in clients:
         peer = Evidence(client, False)
@@ -108,10 +119,15 @@ def compare(server_path, clients, *, min_ticks=1, require_fps=None, max_p95_ms=N
         slot = int(peer.seat[1])
         check(slot not in reports and peer.last[2] == str(slot) and int(peer.seat[2]) == seats,
               'Mismatched or duplicate seat')
-        if initial is None:
-            initial = peer.seat[3]
-        check(peer.seat[3] == initial, 'Different starting saves')
+        initial.add(peer.seat[3])
         returned = peer.origin.re is RETURN
+        if published:
+            check(not returned and len(peer.bindings) == 1 and peer.bindings[0] and
+                  peer.bindings[0][1] == 'False' and
+                  peer.bindings[0].groups()[1:] == host.bindings[0].groups()[1:],
+                  f'Seat {slot} missing or mismatched initial binding, or returned')
+        else:
+            check(len(initial) == 1, 'Different pre-tick load checksums')
         first = 1
         if returned:
             first = int(peer.origin[2]) + 1
@@ -144,7 +160,8 @@ def compare(server_path, clients, *, min_ticks=1, require_fps=None, max_p95_ms=N
             check(0 < float(render[5].replace(',', '.')) <= max_p95_ms,
                   f'Seat {slot} missed P95 frame time target')
         reports[slot] = report
-    return [f'MATCH players={seats} ticks={ticks} rows={host.last[5]} bytes={host.last[12]}'] + [
+    label = f'PUBLISHED MATCH loadChecksums={len(initial)}' if published else 'MATCH'
+    return [f'{label} players={seats} ticks={ticks} rows={host.last[5]} bytes={host.last[12]}'] + [
         reports[n] for n in sorted(reports)]
 
 
@@ -153,6 +170,9 @@ def main():
     parser.add_argument('authority', type=Path)
     parser.add_argument('clients', nargs='+', type=Path)
     parser.add_argument('--min-ticks', type=int, default=1)
+    parser.add_argument('--published', action='store_true',
+                        help='Audit initial entity bindings and published states for original seats only. '
+                             'Report distinct pre-tick checksums separately.')
     parser.add_argument('--require-fps', type=int, metavar='FPS',
                         help='Require this average over at least 300 focused render intervals per seat')
     parser.add_argument('--max-p95-ms', type=float, metavar='MS',
@@ -160,7 +180,7 @@ def main():
     args = parser.parse_args()
     try:
         print(*compare(args.authority, args.clients, min_ticks=args.min_ticks,
-                       require_fps=args.require_fps, max_p95_ms=args.max_p95_ms), sep='\n')
+                       require_fps=args.require_fps, max_p95_ms=args.max_p95_ms, published=args.published), sep='\n')
     except OSError:
         sys.exit('Cannot read an input log')
     except ValueError as error:

@@ -97,6 +97,7 @@ public sealed partial class Session
         if (Lock.NextTick != tick || !LockstepRunning || !ReferenceEquals(game, DXGame.Current))
             throw new InvalidOperationException("Authority engine stopped");
         Lock.Preload(new Dictionary<long, List<NetCommand>> { [tick] = orders }, tick);
+        long first = roomTiming?.Now ?? 0;
         Driver.OnFrame(game);
         Engine.WaitForGameLogic.Invoke(game, null);
         if (Driver.TicksRun != tick + 1 || Lock.NextTick != tick + 1 || Lock.CanRun(tick + 1))
@@ -104,8 +105,10 @@ public sealed partial class Session
 
         // Deferred work and the checksum are delivered on the following frame.
         // The next tick is still locked: it cannot start physics or take input.
+        long second = roomTiming?.Now ?? 0;
         Driver.OnFrame(game);
         Engine.WaitForGameLogic.Invoke(game, null);
+        roomTiming?.Frame(first, second, Driver.LastTickMs);
         var state = Checksum.Get(tick);
         if (state == null || Driver.TicksRun != tick + 1 || Driver.DeferredRanFor != tick + 1 ||
             _compared != tick + 1 || (EndGame.Active && nativeWorld == null))
@@ -314,6 +317,52 @@ public sealed partial class Session
         return ticks;
     }
 
+    // Only Serve owns a clock. Benchmarks, followers and extensions also
+    // call AuthorityStep, but have no live room window to account for.
+    AuthorityTiming roomTiming;
+
+    sealed class AuthorityTiming
+    {
+        const int Window = 300;
+        readonly Stopwatch clock;
+        long firstFrame, deferred, publish, total, peak;
+        double logic;
+
+        internal AuthorityTiming(Stopwatch clock) { this.clock = clock; }
+        internal long Now => clock.ElapsedTicks;
+
+        // The first frame runs exactly one tick synchronously. Its residual
+        // includes physics, command execution and the driver's housekeeping.
+        // The locked second frame only drains the completed tick's boundary.
+        internal void Frame(long first, long second, double logicMs)
+        {
+            firstFrame += second - first;
+            deferred += Now - second;
+            logic += logicMs;
+        }
+
+        internal void Publish(long start) => publish += Now - start;
+
+        static long MeanUs(long ticks) => (long)(ticks * 1000000.0 / Stopwatch.Frequency / Window);
+
+        internal void Finish(long ticks, long begin)
+        {
+            long work = Now - begin;
+            total += work;
+            peak = Math.Max(peak, work);
+            if (ticks % Window != 0) return;
+            long frameUs = MeanUs(firstFrame), deferredUs = MeanUs(deferred);
+            long logicUs = Math.Min(frameUs, (long)(logic * 1000 / Window));
+            long publishUs = MeanUs(publish), totalUs = MeanUs(total);
+            long otherUs = totalUs - frameUs - deferredUs - publishUs;
+            long maxUs = (long)(peak * 1000000.0 / Stopwatch.Frequency);
+            Log.Info($"AUTH TIMING ticks={ticks} logicUs={logicUs} physicsOrdersUs={frameUs - logicUs} " +
+                $"deferredUs={deferredUs} publishUs={publishUs} otherUs={otherUs} totalUs={totalUs} maxUs={maxUs}");
+            firstFrame = deferred = publish = total = peak = 0;
+            logic = 0;
+        }
+    }
+
     long Serve(DXGame game, string room, int players, byte[] initial, long limit)
     {
         int timer = CloudTimer(limit);
@@ -342,6 +391,7 @@ public sealed partial class Session
                 Log.Info($"AUTH OPTIONS delay={delay} workers={AuthorityBenchmark.Workers}");
             }
             var clock = Stopwatch.StartNew();
+            roomTiming = new AuthorityTiming(clock);
             double due = 0;
             var pacing = AuthorityBenchmark.Smooth ? new AuthorityPacing() : null;
             for (long tick = 0; tick < limit; tick++)
@@ -400,10 +450,12 @@ public sealed partial class Session
                 if (nativeWorld != null) NativeDispatch.Begin(tick, orders);
                 ulong hash = AuthorityStep(game, tick, orders);
                 if (timer > 0 && tick >= timer) Log.Info($"CLOUD TIMER decision tick={tick}");
+                long capture = clock.ElapsedTicks;
                 var packet = AuthorityWire.Complete(tick, hash, orders,
                     PlayerRoom && !EndGame.Active && Mayors.RoomRound > 0 ? Mayors.RoomChoice(0) : null);
                 if (nativeWorld != null)
                     packet = nativeWorld.Write(tick, hash, packet, NativeDispatch.Receipts(tick, orders));
+                roomTiming.Publish(capture);
                 pacing?.Observe(tick, physics, orders.Count != 0,
                     (clock.ElapsedTicks - begin) * 1000.0 / Stopwatch.Frequency);
                 if (journal != null && orders.Count != 0)
@@ -412,7 +464,9 @@ public sealed partial class Session
                     journal.Write((byte)0);
                     NetCommand.WriteList(journal, orders);
                 }
+                long fanout = clock.ElapsedTicks;
                 foreach (var peer in peers) peer.Publish(tick, hash, packet);
+                roomTiming.Publish(fanout);
                 lastSequence = sequence;
                 bool completedGame = nativeWorld?.Result != null;
                 if (!completedGame && EndGame.Active && nativeWorld != null)
@@ -422,6 +476,8 @@ public sealed partial class Session
                 // world until its receipt has been counted by VerifyRoomStart.
                 if (tick > 0 && !completedGame && !timedOut && Mayors.RoomRound == 0 && tick + 1 < limit) ApplyReturns();
                 csv?.WriteLine($"{tick},{clock.ElapsedMilliseconds}," + string.Join(",", peers.Select(p => p.VerifiedTick)));
+                // Exclude pacing, admission, manual pauses, elections and saves.
+                roomTiming.Finish(tick + 1, begin);
                 if (tick == 0)
                 {
                     // The lobby keeps its own deadline. Time spent waiting
@@ -523,6 +579,7 @@ public sealed partial class Session
         }
         finally
         {
+            roomTiming = null;
             foreach (var peer in peers) peer?.Dispose();
         }
     }

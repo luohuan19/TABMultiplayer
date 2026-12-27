@@ -63,7 +63,10 @@ class Session {
     class Returns { public void StopReturns() {} }
     class World {
         public string Result, Summary = "";
-        public byte[] Write(long tick, ulong hash, byte[] packet, int receipts) => packet;
+        public byte[] Write(long tick, ulong hash, byte[] packet, int receipts) {
+            Stopwatch.Time += 4;
+            return packet;
+        }
     }
     static class NativeDispatch {
         public static void Begin(long t, List<NetCommand> commands) {}
@@ -76,7 +79,12 @@ class Session {
     static class AuthorityBenchmark { public static int Workers => 1; public static bool Smooth => false; }
     static class Driver { public static bool AuthorityPhysicsDue(long tick) => false; }
     static class EndGame { public static bool Active => false; }
-    static class Log { public static void Info(string line) {} }
+    static class Log {
+        public static readonly List<string> Timings = new();
+        public static void Info(string line) {
+            if (line.StartsWith("AUTH TIMING ")) Timings.Add(line);
+        }
+    }
     static class Mayors { public static int RoomRound; public static byte[] RoomChoice(int i) => new byte[1]; }
     static class AuthorityWire {
         // WINDOW
@@ -89,10 +97,15 @@ class Session {
             public int Recoveries, Duplicates;
             public void Publish(long t, ulong h, byte[] offer) {
                 Check(t == VerifiedTick + 1 && (offer != null) == (Mayors.RoomRound > 0));
+                Stopwatch.Time += 2;
                 VerifiedTick = t;
                 if (t == 1 && repeatDisconnect) Failure = "gone";
             }
-            public NetCommand Take(long tick, int delay) { Check(tick < 240 && Failure == null); return null; }
+            public NetCommand Take(long tick, int delay) {
+                Check(tick < timerTicks && Failure == null);
+                Stopwatch.Time++;
+                return null;
+            }
             public void Finish(long next) {
                 Check(!FinishReceived && next == VerifiedTick + 1 && (saved == next || next == winAt));
                 if (offline) Failure = "gone";
@@ -110,7 +123,7 @@ class Session {
     readonly World nativeWorld = legacy ? null : new World();
     NativeSocial nativeSocial;
     uint lastSequence;
-    static int elections, votes, winAt;
+    static int elections, votes, winAt, timerTicks;
     static long saved;
     static bool loseAck, hostStop, saveFailure;
     static bool repeatDisconnect, closeEmpty;
@@ -123,10 +136,10 @@ class Session {
         peers[0] = new AuthorityWire.Peer();
         return null;
     }
-    void VerifyRoomStart(AuthorityWire.Peer[] peers, ulong hash) {}
+    void VerifyRoomStart(AuthorityWire.Peer[] peers, ulong hash) { Stopwatch.Time += 200; }
     void Mark(string path, string value) {}
     void ApplyReturns() {}
-    void PaceAuthority(Stopwatch c, ref double due, AuthorityPacing p, long t, bool f) {}
+    void PaceAuthority(Stopwatch c, ref double due, AuthorityPacing p, long t, bool f) { Stopwatch.Time += 100; }
     void ReportElapsed(Stopwatch c, long ticks) {}
     bool ReadSeatPause(AuthorityWire.Peer[] peers, bool discard) => false;
     bool WaitEmptyRoom(DXGame g, long t, AuthorityWire.Peer[] peers, Stopwatch c) {
@@ -168,20 +181,26 @@ class Session {
                            bool timed = false) {
         Check(saved == 0 && final && Mayors.RoomRound == 0 && nativeWorld?.Result == null);
         Check(peers != null && peers[0].VerifiedTick == n - 1 && !peers[0].FinishReceived);
-        Check(timed == (n >= 240));
+        Check(timed == (n >= timerTicks));
         if (saveFailure) return false;
         saved = n;
         return true;
     }
     NetCommand WaitMayor(AuthorityWire.Peer[] peers, long tick) {
-        Check(tick == 240 + votes && Mayors.RoomRound > 0 && !peers[0].FinishReceived);
+        Check(tick == timerTicks + votes && Mayors.RoomRound > 0 && !peers[0].FinishReceived);
         votes++;
         return new NetCommand();
     }
     ulong AuthorityStep(DXGame g, long tick, List<NetCommand> orders) {
-        Check(orders.Count == (Mayors.RoomRound > 0 ? 1 : 0) && tick <= 241);
-        Mayors.RoomRound = tick >= 239 && votes < elections ? votes + 1 : 0;
+        Check(orders.Count == (Mayors.RoomRound > 0 ? 1 : 0) && tick <= timerTicks + 1);
+        Mayors.RoomRound = tick >= timerTicks - 1 && votes < elections ? votes + 1 : 0;
         if (tick + 1 == winAt) nativeWorld.Result = "Won";
+        long first = roomTiming.Now;
+        int logic = tick < 300 ? 7 : 9;
+        Stopwatch.Time += logic + 3 + (tick == 3 ? 300 : 0);
+        long second = roomTiming.Now;
+        Stopwatch.Time += 2;
+        roomTiming.Frame(first, second, logic);
         return 42;
     }
     // SERVE
@@ -189,14 +208,25 @@ class Session {
         Environment.SetEnvironmentVariable("TABMP_CLOUD_TIMER", timer);
         saved = votes = Mayors.RoomRound = 0;
         winAt = win; elections = rounds; loseAck = lost; hostStop = stop;
-        int expected = stop ? 6 : 240 + rounds;
+        timerTicks = int.Parse(timer ?? "240");
+        int expected = stop ? 6 : timerTicks + rounds;
         try {
             long actual = new Session().Serve(new DXGame(), "", 1, null, 0);
             Check(!lost && actual == expected);
         } catch (IOException ex) when (lost && ex.Message == "No participant verified the final tick") {}
         Check(votes == rounds && saved == (win == 0 ? expected : 0));
     }
+    static void CheckTimingWindows() {
+        // Exclude 100 ms of pacing per tick and 200 ms of admission.
+        // Include the single 300 ms stall only in the first window.
+        Run(0, timer:"600");
+        Check(Log.Timings.SequenceEqual(new[] {
+            "AUTH TIMING ticks=300 logicUs=7000 physicsOrdersUs=4000 deferredUs=2000 publishUs=6000 otherUs=1000 totalUs=20000 maxUs=319000",
+            "AUTH TIMING ticks=600 logicUs=9000 physicsOrdersUs=3000 deferredUs=2000 publishUs=6000 otherUs=1000 totalUs=21000 maxUs=21000"
+        }));
+    }
     public static void Main() {
+        CheckTimingWindows();
         Run(0); Run(1); Run(2); Run(0, lost:true); Run(1, lost:true);
         saveFailure = true;
         try { Run(1); throw new Exception("Failed timed checkpoint passed"); }

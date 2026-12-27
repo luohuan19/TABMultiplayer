@@ -7,9 +7,9 @@ export DOCKER_HOST=unix:///var/run/docker.sock
 n=${1:-1}
 ticks=${2:-1800}
 usage() {
-    echo '用法 bash tools/try-room-v430.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
+    echo '用法 bash tools/try-room-v431.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
     echo '不限时开房请用云端房主窗口。' >&2
-    echo "查看状态 bash tools/try-room-v430.sh --status" >&2
+    echo "查看状态 bash tools/try-room-v431.sh --status" >&2
     exit 2
 }
 public_port=25565
@@ -196,7 +196,7 @@ while monotonic() < deadline:
 fi
 expected=${TABMP_ROOM_SHA256:-}
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || { echo '尚未配置房间包校验值。'; exit 2; }
-pkg=tools/TABMP-catchup.7-room-v430.zip
+pkg=tools/TABMP-catchup.7-room-v431.zip
 test "$(sha256sum "$pkg" | cut -d ' ' -f1)" = "$expected" || { echo '房间程序校验失败，未创建房间。'; exit 1; }
 image=$(cat tools/runtime-10/image.id)
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -231,15 +231,19 @@ room_receipts() {
     probe sh -s -- "$1" <<'RECEIPTS'
 prefix='[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} \[INF\] \[T[0-9]+\] '
 digest='[0-9A-F]{16}'
+binding="NATIVE BEGIN source=True count=[1-9][0-9]* rows=$digest"
 start="AUTH START verified=[1-6] tick=0 hash=$digest( nativeOffline=[1-6](,[1-6]){0,4})?"
 state="NATIVE (PUBLISH|SOURCE) ticks=[0-9]+ rows=[0-9]+ hash=$digest colony=$digest grid=$digest"
 state="$state updates=[0-9]+ created=[0-9]+ removed=[0-9]+ poses=[0-9]+ bytes=[0-9]+ maxBytes=[0-9]+"
 state="$state workMs=[0-9]+([.,][0-9]+)?( (positions|models|world|pack|merge|capture|emit)Ms=[0-9]+([.,][0-9]+)?)+( (row|colony|model|grid)Bytes=[0-9]+)*"
 final='AUTH FINAL slot=[1-6] ack=[0-9]+ duplicates=[0-9]+ failure=none'
+timing='AUTH TIMING ticks=[0-9]+ logicUs=[0-9]+ physicsOrdersUs=[0-9]+ deferredUs=[0-9]+ publishUs=[0-9]+ otherUs=[0-9]+ totalUs=[0-9]+ maxUs=[0-9]+'
+events='NATIVE EVENTS tick=[0-9]+ messages=[0-9]+ alerts=[0-9]+ effects=[0-9]+ unavailable=[0-9]+ droppedSounds=[0-9]+ droppedNotices=[0-9]+'
+events="$events positional=[0-9]+ emptyGroups=[0-9]+ mixerCalls=[0-9]+ mixerAccepted=[0-9]+ soundMissing=[0-9]+ soundErrors=[0-9]+"
 end='AUTH COMPLETE ticks=[1-9][0-9]* slot=0'
 for log in "$1"/world-0/logs/TABMP_replay_woven_*.log "$1"/tmp*/0/bin/logs/TABMP_replay_woven_*.log; do
     [ -s "$log" ] || continue
-    LC_ALL=C grep -E "^($(printf '\357\273\277'))?$prefix($start|$state|$final|$end)$(printf '\r')?$" "$log" || [ "$?" = 1 ]
+    LC_ALL=C grep -E "^($(printf '\357\273\277'))?$prefix($binding|$start|$state|$events|$timing|$final|$end)$(printf '\r')?$" "$log" || [ "$?" = 1 ]
     break
 done
 RECEIPTS
@@ -351,7 +355,7 @@ cleanup() {
                     collected=
                     break
                 fi
-                if collected=$(bash tools/cloud-host-v430.sh collect "$cloud_id" </dev/null) &&
+                if collected=$(bash tools/cloud-host-v431.sh collect "$cloud_id" </dev/null) &&
                     [[ $collected == finished || -n $outcome || $status != 0 ]]; then
                     if [[ $expected == final ]] && ! {
                         cp -- "$base/latest" "$base/.finished" &&
@@ -544,15 +548,15 @@ echo "房间已就绪，用时 ${SECONDS} 秒。预计约 $(date -d "+10 minutes
 echo '可在启动器设置画面帧率上限。开局后按 Ctrl+Shift+I 切换帧率和主机延迟显示。'
 if (( public_mode )); then
     echo "本次公网入口 $public_ip:$public_port 已在主机监听，仍需云防火墙允许 TCP $public_port。"
-    echo '房主用 v4.3 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
+    echo '房主用 v4.3.1 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
     echo '可先点「只检查连接」。公网失败时，同一窗口可改选「自动 SSH 转发」，无需重开房间。'
     if (( invite )); then echo '队友选择房间号加入，输入本局房间号和密码。'
     else echo '队友用公网直连（TLS 加密）和各自的私有席位 ZIP。无需填写地址、端口或 SSH。'; fi
 elif (( ${#nb[@]} )); then
-    echo "房主打开 v4.3 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
+    echo "房主打开 v4.3.1 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
     echo "队友选择 NetBird 直连，填 $ip4，使用房主私发的对应席位 ZIP，无需运行 SSH。"
 else
-    echo '房主打开 v4.3 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
+    echo '房主打开 v4.3.1 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
 fi
 if (( !invite && (n > 1 || ${#nb[@]}) )); then
     for i in $(seq "$n"); do echo "scp mc:tabmp-check/current/seat-$i.zip ."; done

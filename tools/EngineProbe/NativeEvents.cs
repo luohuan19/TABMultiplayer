@@ -72,6 +72,9 @@ internal sealed class NativeEvents
     readonly ulong[] sortedIds = new ulong[MaxVariants];
     long last = -1, messages, alerts, effects, unavailable;
     long droppedSounds, droppedNotices;
+    // Positional effects only. Count at the wire boundary and again at the
+    // original mixer so alerts, voices and HUD cues cannot mask silent weapons.
+    long positional, emptyGroups, mixerCalls, mixerAccepted, soundMissing, soundErrors;
 
     internal static void Install(Harmony h, bool publishing)
     {
@@ -114,7 +117,7 @@ internal sealed class NativeEvents
     }
 
     // No filename, folder or path is accepted from another machine. IDs
-    // resolve only to basenames from the corresponding local project catalog.
+    // resolve only to basenames from the matching local sound category.
     static string Leaf(string path)
     {
         if (string.IsNullOrEmpty(path)) return null;
@@ -137,19 +140,35 @@ internal sealed class NativeEvents
 
     void LoadCatalog()
     {
-        // This getter enumerates directories and files on the first read.
-        // Missing or inaccessible audio must not prevent a seat from
-        // loading the world, receiving HUD messages or rejoining a game.
-        Dictionary<string, List<string>> catalog;
+        // Class51.smethod_3 initially takes SoundListPerFolder, but can replace
+        // it with SoundsFilesCache.zxsounds. On packaged GOG installs that is
+        // the game's logical name list, while the directory can contain only
+        // numbered .dxsound files. Read the same resolved list as the weapon
+        // commands, without invoking the loader or modifying its cache.
+        Dictionary<string, List<string>> catalog = null;
         try
         {
-            var property = typeof(DXProject).GetProperty("SoundListPerFolder", G.All);
-            catalog = property?.GetValue(DXProject.Current) as Dictionary<string, List<string>>;
+            catalog = G.F("Class51::dictionary_2")?.GetValue(null) as Dictionary<string, List<string>>;
         }
-        catch (TargetInvocationException error)
+        catch (Exception error)
         {
-            Log.Warn("NATIVE EVENTS sound catalog unavailable: " + (error.InnerException ?? error).GetType().Name);
-            return;
+            Log.Warn("NATIVE EVENTS sound manager catalog unavailable: " + error.GetType().Name);
+        }
+        bool fromManager = catalog != null;
+        if (!fromManager)
+        {
+            // The directory getter can fail on a machine without audio.
+            // The player must still be able to join and receive HUD events.
+            try
+            {
+                var property = typeof(DXProject).GetProperty("SoundListPerFolder", G.All);
+                catalog = property?.GetValue(DXProject.Current) as Dictionary<string, List<string>>;
+            }
+            catch (TargetInvocationException error)
+            {
+                Log.Warn("NATIVE EVENTS sound catalog unavailable: " + (error.InnerException ?? error).GetType().Name);
+                return;
+            }
         }
         if (catalog != null)
             foreach (var pair in catalog)
@@ -170,7 +189,8 @@ internal sealed class NativeEvents
                     else bank[id] = leaf;
                 }
             }
-        Log.Info($"NATIVE EVENTS localEffects={names.Count} interface={ui.Count} voices={voices.Count}");
+        Log.Info($"NATIVE EVENTS localEffects={names.Count} interface={ui.Count} voices={voices.Count} " +
+                 $"managerCatalog={(fromManager ? 1 : 0)}");
     }
 
     // Called from concurrent server tile workers. Never perform network or
@@ -275,6 +295,13 @@ internal sealed class NativeEvents
         {
             ulong id = Id(single);
             if (id != 0) source.Push(new Item { Code = kind, Position = pos, Number = ms, Single = id });
+            return;
+        }
+        if (variants == null || variants.Count == 0)
+        {
+            // The silent authority may have only empty sound directories.
+            // No mixer call or sound playback is needed to diagnose that.
+            System.Threading.Interlocked.Increment(ref source.emptyGroups);
             return;
         }
         source.Group(kind, variants, pos);
@@ -416,7 +443,7 @@ internal sealed class NativeEvents
                 }
                 if (e.Sound)
                 {
-                    if (e.Positional) { w.Write(e.Position.X); w.Write(e.Position.Y); }
+                    if (e.Positional) { w.Write(e.Position.X); w.Write(e.Position.Y); positional++; }
                     if (e.Code == Kind.Timed) w.Write(e.Number);
                     w.Write((byte)(e.Names?.Length ?? 1));
                     if (e.Names == null) w.Write(e.Single);
@@ -519,11 +546,18 @@ internal sealed class NativeEvents
         {
             foreach (var e in received)
             {
+                if (e.Positional) positional++;
                 try { Play(e); }
                 catch (Exception ex)
                 {
+                    var error = ex.InnerException ?? ex;
+                    if (e.Positional)
+                    {
+                        if (error is FileNotFoundException || error is DirectoryNotFoundException) soundMissing++;
+                        else soundErrors++;
+                    }
                     if (++unavailable <= 3)
-                        Log.Warn($"NATIVE EVENTS skipped {e.Code}: {(ex.InnerException ?? ex).GetType().Name}");
+                        Log.Warn($"NATIVE EVENTS skipped {e.Code}: {error.GetType().Name}");
                 }
             }
         }
@@ -535,7 +569,17 @@ internal sealed class NativeEvents
     {
         if (tick == 0 || tick % 300 == 299)
             Log.Info($"NATIVE EVENTS tick={tick} messages={messages} alerts={alerts} effects={effects} unavailable={unavailable} " +
-                     $"droppedSounds={droppedSounds} droppedNotices={droppedNotices}");
+                     $"droppedSounds={droppedSounds} droppedNotices={droppedNotices} " +
+                     $"positional={positional} emptyGroups={emptyGroups} mixerCalls={mixerCalls} " +
+                     $"mixerAccepted={mixerAccepted} soundMissing={soundMissing} soundErrors={soundErrors}");
+    }
+
+    // Class51 returns zero for declined requests (e.g. outside the local
+    // camera or within a cooldown). A sound ID is not proof of audible output.
+    void Mixed(object result)
+    {
+        mixerCalls++;
+        if (result is int id && id != 0) mixerAccepted++;
     }
 
     // This non-positional UI sound belongs only to the issuing player.
@@ -581,9 +625,14 @@ internal sealed class NativeEvents
         if (e.Positional && !DXWorldGrid.ExistCell(DXWorldGrid.CellFromPoint(e.Position))) { unavailable++; return; }
         if (e.Code <= Kind.Timed)
         {
-            if (!names.TryGetValue(e.Single, out string single) || single == null) { unavailable++; return; }
-            if (e.Code == Kind.Effect) Effect.Invoke(Sounds.GetValue(null), new object[] { Effects, e.Position, single });
-            else Timed.Invoke(Sounds.GetValue(null), new object[] { Effects, e.Position, single, e.Number });
+            if (!names.TryGetValue(e.Single, out string single) || single == null)
+            {
+                soundMissing++;
+                unavailable++;
+                return;
+            }
+            if (e.Code == Kind.Effect) Mixed(Effect.Invoke(Sounds.GetValue(null), new object[] { Effects, e.Position, single }));
+            else Mixed(Timed.Invoke(Sounds.GetValue(null), new object[] { Effects, e.Position, single, e.Number }));
             effects++;
             return;
         }
@@ -603,7 +652,12 @@ internal sealed class NativeEvents
         {
             if (groups.Count >= 4096) { unavailable++; return; }
             foreach (var id in e.Names)
-                if (!bank.TryGetValue(id, out string file) || file == null) { unavailable++; return; }
+                if (!bank.TryGetValue(id, out string file) || file == null)
+                {
+                    if (e.Positional) soundMissing++;
+                    unavailable++;
+                    return;
+                }
             group = (new ulong[count], new List<string>(count));
             Array.Copy(sortedIds, group.Ids, count);
             foreach (var id in e.Names) group.Files.Add(bank[id]);
@@ -619,8 +673,8 @@ internal sealed class NativeEvents
         object player = Sounds.GetValue(null);
         if (e.Code == Kind.Veteran) InterfaceSound.Invoke(player, new object[] { Interface, list });
         else if (e.Code == Kind.Desertion) Voice.Invoke(player, new object[] { Voices, EntityVoice, list });
-        else if (e.Code == Kind.Distant) Distant.Invoke(player, new object[] { Effects, e.Position, list });
-        else Variants.Invoke(player, new object[] { Effects, e.Position, list, e.Code == Kind.Limited });
+        else if (e.Code == Kind.Distant) Mixed(Distant.Invoke(player, new object[] { Effects, e.Position, list }));
+        else Mixed(Variants.Invoke(player, new object[] { Effects, e.Position, list, e.Code == Kind.Limited }));
         effects++;
     }
 

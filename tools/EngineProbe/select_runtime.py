@@ -12,7 +12,7 @@ REQUIRED = {'TheyAreBillions.exe', 'Game.cfg', 'ZXGame.dxprj', 'DXPhysicsNative.
             'Galaxy64.dll', 'GalaxyCSharp.dll', 'GalaxyCSharpGlue.dll'}
 ROOT = REQUIRED | set("""
 TheyAreBillions.exe.config ZXGame.cfg ZXGame.dxgal Shaders.dxshader ZXRules.dat
-ZXCampaign.dat ZXCampaignStrings.dat ZXStrings.dat SoldierEdition.dat SniperEdition.dat
+ZXCampaign.dat ZXCampaignStrings.dat ZXStrings.dat SoldierEdition.dat SniperEdition.dat SoundsFilesCache.zxsounds
 AForge.dll AForge.Video.dll AForge.Video.DirectShow.dll AxInterop.WMPLib.dll
 Bass.Net.dll bass.dll D3DCompiler_43.dll D3DX9_43.dll DirectShowLib.dll
 hyperVLC.dll Interop.WMPLib.dll Ionic.Zip.dll
@@ -25,6 +25,8 @@ TYPES = {
     'Sprites': {'.dxatlas', '.trans', '.dat', '.dxtexture'},
 }
 MAX_BYTES = 2 * 1024 ** 3
+SOUND_BANKS = ('Effects', 'Interface', 'UnitVoices', 'Notifications', 'Ambient')
+LANGUAGES = ('EN', 'CHS')
 
 
 def category(path):
@@ -71,24 +73,64 @@ def inventory(archive):
     return {p.relative_to(root): entry for p, entry in members.items() if p.is_relative_to(root)}
 
 
-def write_tree(archive, staging):
+def sound_stubs(entries):
+    """Return relative names only. No game audio is read or copied."""
+    return sorted(p for p in entries if len(p.parts) == 4 and
+                  p.parts[:2] == ('ZXGame_Data', 'Sounds') and p.parts[2] in SOUND_BANKS and
+                  re.fullmatch(r'-?[0-9]{1,10}\.dxsound', p.name))
+
+
+def runtime_config(config, language=None):
+    """Set only the headless profile's quality and optional language override."""
+    def replace(data, name, pattern, value):
+        setting = rb'(\sname="' + name.encode('ascii') + rb'"\s+value=")' + pattern + rb'"'
+        data, changed = re.subn(setting, rb'\g<1>' + value + b'"', data)
+        if changed != 1:
+            raise ValueError(f'Missing or ambiguous {name} setting')
+        return data
+
+    config = replace(config, 'TextureQuality', rb'[LMH]Q', b'LQ')
+    if language is not None:
+        if language not in LANGUAGES:
+            raise ValueError('Unsupported game language')
+        # GOG's Game.cfg is a generic DXVision profile. When used as the
+        # player's Configuration.txt, the game discards that type and writes
+        # its defaults. Change only the root type on an explicit override.
+        generic = b'type="DXVision.DXGameConfiguration, DXVision"'
+        specific = b'type="ZX.ZXGameConfiguration, TheyAreBillions"'
+        root = re.search(rb'<[A-Za-z_][^>]*>', config)
+        if not root or re.findall(rb'(?<=\s)type="[^"]*"', root[0]) not in ([generic], [specific]):
+            raise ValueError('Unsupported game configuration root type')
+        config = config[:root.start()] + root[0].replace(generic, specific) + config[root.end():]
+        config = replace(config, 'Language', rb'[^"]*', language.encode('ascii'))
+        config = replace(config, 'AutoSelectGameLanguage', rb'(?:True|False)', b'False')
+    return config
+
+
+def write_tree(archive, staging, language=None):
     entries = inventory(archive)
     selected = {p: f for p, f in entries.items() if category(p)}
     # Metadata alone lets the loader find the atlases but not open them.
     groups = {category(p) for p in selected if p.suffix.lower() not in ('.dxatlas', '.trans')}
     if not REQUIRED.issubset(map(str, selected)) or not TYPES.keys() <= groups:
         raise ValueError('Incomplete game root, levels, animations, images or sprites')
+    stubs = sound_stubs(entries)
+    if stubs and PurePosixPath('SoundsFilesCache.zxsounds') not in selected:
+        raise ValueError('Numbered sound files require SoundsFilesCache.zxsounds in the game root')
     total = sum(f.file_size for f in selected.values())
     if total > MAX_BYTES or any(not f.file_size or f.flag_bits & 1 for f in selected.values()):
         raise ValueError('Unexpected size, empty file or encrypted member')
     game = staging / 'game'
-    # The loader enumerates sound categories even with the silent platform.
-    (game / 'ZXGame_Data/Sounds').mkdir(parents=True)
+    # The silent platform needs the original directory entries to enumerate
+    # gameplay sound variants. Music keeps only its empty category directory.
+    for bank in (*SOUND_BANKS, 'Music'):
+        (game / 'ZXGame_Data/Sounds' / bank).mkdir(parents=True)
     (game / 'ZXGame_Data/Videos').mkdir()
-    for p in entries:
-        if p.parts[:2] == ('ZXGame_Data', 'Sounds'):
-            (game / p.parent).mkdir(parents=True, exist_ok=True)
     sums = []
+    empty = hashlib.sha256(b'').hexdigest()
+    for p in stubs:
+        (game / p).touch(exist_ok=False)
+        sums.append(f'{empty}  game/{p}\n')
     for p, entry in sorted(selected.items()):
         target = game / p
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -98,23 +140,20 @@ def write_tree(archive, staging):
                 digest.update(chunk)
                 output.write(chunk)
         sums.append(f'{digest.hexdigest()}  game/{p}\n')
-    config = (game / 'Game.cfg').read_bytes()
-    config, changed = re.subn(rb'(name="TextureQuality"\s+value=")[LMH]Q"', rb'\g<1>LQ"', config)
-    if changed != 1:
-        raise ValueError('Missing or ambiguous TextureQuality setting')
+    config = runtime_config((game / 'Game.cfg').read_bytes(), language)
     (staging / 'Configuration.txt').write_bytes(config)
     sums.append(f'{hashlib.sha256(config).hexdigest()}  Configuration.txt\n')
     (staging / 'SHA256SUMS').write_text(''.join(sums), encoding='utf-8')
-    return len(selected), total
+    return len(selected) + len(stubs), total
 
 
-def prepare(archive, destination):
+def prepare(archive, destination, language=None):
     destination = Path(destination)
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
     with ZipFile(archive) as source, TemporaryDirectory(dir=destination.parent) as tmp:
         staging = Path(tmp)
-        counts = write_tree(source, staging)
+        counts = write_tree(source, staging, language)
         staging.rename(destination)
     return counts
 
@@ -123,9 +162,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('archive', type=Path)
     parser.add_argument('destination', type=Path)
+    parser.add_argument('--language', choices=LANGUAGES,
+                        help='Set the server language and disable automatic selection (default: keep Game.cfg)')
     args = parser.parse_args()
     try:
-        count, size = prepare(args.archive, args.destination)
+        count, size = prepare(args.archive, args.destination, args.language)
         print(f'Prepared {count} game files, {size / 2**20:.2f} MiB')
     except (BadZipFile, ValueError, OSError) as exc:
         parser.exit(1, f'Cannot prepare runtime: {exc}\n')

@@ -20,6 +20,9 @@ import prepare_dispatch
 import prepare_orderlog
 import prepare_hiteffects
 import prepare_power
+import prepare_paths
+import prepare_deferred
+import prepare_enhancers
 
 
 def prepare(root):
@@ -50,7 +53,7 @@ def prepare(root):
                  'NativePacket', 'NativeColony', 'NativeVisual', 'NativeInfection', 'NativeGrid', 'NativeOrders', 'NativeOrderBinding', 'NativeSlot',
                  'NativeEvents', 'NativeEffects', 'NativeEnd', 'NativeReturns', 'NativeRecall',
                  'NativeAnimation', 'NativeCamera', 'NativePlayTest', 'NativeMayors', 'NativeWorld', 'NativeDecode', 'NativePacing', 'NativeSeat', 'NativeRecovery',
-                 'NativeSelection', 'NativeSupply', 'NativeMinimap', 'NativeSocial', 'NativeParticipants', 'NativePreferences',
+                 'NativeSelection', 'NativeSupply', 'NativeMinimap', 'NativeArmyCounters', 'NativeSocial', 'NativeParticipants', 'NativePreferences',
                  'NativeFanout', 'NativeWarnings', 'NativeFire', 'NativePower', 'NativeGarrison', 'CloudSnapshot'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
@@ -457,6 +460,9 @@ def prepare(root):
 				}
 				''' + placement)
     prepare_power.apply(lab)
+    prepare_paths.apply(lab / 'TABMP.Sim/Paths.cs')
+    prepare_deferred.apply(lab / 'TABMP.Sim/Deferred.cs')
+    prepare_enhancers.apply(lab / 'TABMP.Sim/Enhancers.cs')
 
     # The generic object reader only creates value types. The engine's AI
     # snapshot is a class. Supply that specific destination during restore,

@@ -80,8 +80,20 @@ class ReceiptTests(unittest.TestCase):
         numeric = [line.replace('positionsMs=0.5', 'positionsMs=0,5 modelsMs=10,5 worldMs=1,0 '
                                 'packMs=2,3 mergeMs=5,1 captureMs=0,0 emitMs=4,1 rowBytes=11 '
                                 'colonyBytes=2 modelBytes=12 gridBytes=3') for line in host()]
+        events = ('NATIVE EVENTS tick=299 messages=1 alerts=0 effects=7 unavailable=0 '
+                  'droppedSounds=0 droppedNotices=0 positional=7 emptyGroups=0 '
+                  'mixerCalls=0 mixerAccepted=0 soundMissing=0 soundErrors=0')
+        numeric.insert(2, events)
+        timing = ('AUTH TIMING ticks=300 logicUs=53102 physicsOrdersUs=13420 deferredUs=3210 '
+                  'publishUs=5210 otherUs=220 totalUs=75162 maxUs=140040')
+        numeric.insert(3, timing)
+        binding = f'NATIVE BEGIN source=True count=7025 rows={D}'
+        numeric.insert(0, binding)
         self.save(moved, numeric[:2] + ['unrelated event'] * 150 +
-                  ['AUTH FINAL slot=2 ack=0 duplicates=0 failure=private',
+                  [events + ' private', events.replace('effects=7', 'effects=private'),
+                   timing + ' private', timing.replace('logicUs=53102', 'logicUs=private'),
+                   binding + ' private', binding.replace('True', 'False'),
+                   'AUTH FINAL slot=2 ack=0 duplicates=0 failure=private',
                    numeric[2] + ' private', numeric[2] + ' note=private',
                    'unrelated ' + numeric[2], 'SEAT READY slot=1 private'] + numeric[2:])
         result = extract()
@@ -89,9 +101,27 @@ class ReceiptTests(unittest.TestCase):
         self.assertNotIn(b'private', result.read_bytes())
         peers = [self.save('one', client()), self.save('two', client(2, returned=True))]
         self.assertTrue(verify_native.compare(result, peers, min_ticks=360, require_fps=80))
-        self.save(moved, numeric[1:])
+        self.save(moved, numeric[2:])
         with self.assertRaisesRegex(ValueError, 'Incomplete authority'):
             verify_native.compare(extract(), peers)
+
+    def test_published_states_are_distinct_from_load_checksums(self):
+        start = f'NATIVE BEGIN source=True count=7025 rows={D}'
+        joined = start.replace('True', 'False')
+        authority, one = [start] + host(), [joined] + client()
+        two = [joined] + [s.replace('start=' + D, 'start=' + 'F' * 16) for s in client(2)]
+        with self.assertRaisesRegex(ValueError, 'pre-tick'):
+            self.compare(authority, one, two)
+        self.assertIn('PUBLISHED MATCH loadChecksums=2', self.compare(authority, one, two, published=True)[0])
+        for bad in [two[1:], [joined] + two, [start] + two[1:], [joined] + client(2, returned=True),
+                    [joined.replace('7025', '7026')] + two[1:],
+                    [joined.replace(D, 'F' * 16)] + two[1:],
+                    [s.replace('authorityHash=' + D, 'authorityHash=' + 'F' * 16) for s in two],
+                    [s.replace('bytes=500 ', 'bytes=501 ') for s in two]]:
+            with self.assertRaises(ValueError):
+                self.compare(authority, one, bad, published=True)
+        with self.assertRaises(ValueError):
+            self.compare(host(), one, two, published=True)
 
     def test_no_fabricated_receipts(self):
         for values in [dict(a=client(2)), dict(authority=host(1)), dict(authority=host()[1:]),

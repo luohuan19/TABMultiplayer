@@ -42,6 +42,26 @@ public static partial class Bot
     {
         if (_r == null) Init(session);
         var units = Engine.Entities(DXGame.Current).Where(e => e != null && !e.Disposed).ToList();
+        // An isolated --headless --test-orders seat can exercise the original
+        // firing and impact paths. Drive a normal ground move toward combat,
+        // never spawn an enemy or replay a weapon callback on the client.
+        if (ReplayClock.TestSeat && ReplayClock.NativeSeat &&
+            Environment.GetEnvironmentVariable("TABMP_SEAT_TEST_COMBAT") == "1")
+        {
+            var army = units.Where(e => e.InScene && _army.IsInstanceOfType(e)).Take(8).ToArray();
+            if (army.Length == 0) return;
+            var target = units.Where(e => e.InScene && _zombie.IsInstanceOfType(e))
+                .OrderBy(e => Dist(e.Position, army[0].Position)).FirstOrDefault();
+            if (target == null) return;
+            var snap = new HudSnapshot
+            {
+                Selection = army.Select(e => e.ID).ToArray(),
+                MousePoint = target.Position,
+                MouseCell = target.Cell
+            };
+            session.QueueCommand(CmdKind.HudRightClick, snap.Serialize());
+            return;
+        }
         if (action == 0) Move(session, units);
         else if (action == 1) Build(session, units);
         else Train(session, units);

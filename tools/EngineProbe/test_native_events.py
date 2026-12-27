@@ -12,6 +12,7 @@ class NativeEventTests(TestCase):
         mod = Path(__file__).resolve().parents[2] / "mod" / "TABMP.LS2"
         for suffix in ('', '.steam'):
             rows = (mod / f'TABMP.namemap{suffix}.tsv').read_text().splitlines()
+            self.assertTrue(any(row.startswith('F\tClass51::dictionary_2\t') for row in rows))
             for name, signature in {
                 "Class54::method_69": "DXVision.DXEntity|System.String|System.Drawing.Color|DXVision.DXProjectImage",
                 "Class54::method_71": "ZX.Entities.ZXEntity",
@@ -27,6 +28,10 @@ class NativeEventTests(TestCase):
                 "ZX.Entities.Human::method_41": "System.Int32",
                 "ZX.ZXLevelState::method_89": "System.Int32",
                 "Class51::method_14": "ZX.ZXSoundCategory|ZX.ZXUniqueSoundType|System.Collections.Generic.List`1<System.String>",
+                "Class51::method_18": "ZX.ZXSoundCategory|System.Drawing.PointF|System.String",
+                "Class51::method_19": "ZX.ZXSoundCategory|System.Drawing.PointF|System.String|System.Int32",
+                "Class51::method_20": "ZX.ZXSoundCategory|System.Drawing.PointF|System.Collections.Generic.List`1<System.String>|System.Boolean",
+                "Class51::method_21": "ZX.ZXSoundCategory|System.Drawing.PointF|System.Collections.Generic.List`1<System.String>",
                 "Class51::method_22": "ZX.ZXSoundCategory|System.Collections.Generic.List`1<System.String>"
             }.items():
                 self.assertIn(f"S\t{name}\t{signature}", rows, suffix + " " + name)
@@ -90,7 +95,7 @@ namespace DXVision
         public static bool NoSounds;
         public Dictionary<string, List<string>> SoundListPerFolder =>
             NoSounds ? throw new DirectoryNotFoundException() : new() {
-            ["Effects"] = new() { "One.ogg" },
+            ["Effects"] = new() { "One.ogg", "-123.dxsound" },
             ["Sounds/Effects/"] = new() { "Two.ogg" },
             ["Interface"] = new() { "Level.ogg", "One.ogg", "Finish.ogg", "Ambiguous.ogg", "Ambiguous.wav" },
             ["UnitVoices"] = new() { "Leave.ogg" },
@@ -135,7 +140,12 @@ namespace TABMP.Sim
 }
 namespace TABMP.Game
 {
-    class Log { internal static void Info(string msg) {} internal static void Warn(string msg) {} }
+    class Log
+    {
+        internal static string Report;
+        internal static void Info(string msg) { if (msg.StartsWith("NATIVE EVENTS tick=")) Report = msg; }
+        internal static void Warn(string msg) {}
+    }
     enum Category { Effects, Other, Interface, UnitVoices, Music }
     enum Unique { Event, EntityVoice }
     enum Team { Player, Enemy }
@@ -190,6 +200,7 @@ namespace TABMP.Game
     class Player
     {
         public static readonly Player class51_0 = new();
+        public static Dictionary<string, List<string>> dictionary_2;
         public static Player smethod_2() => class51_0;
         public Dictionary<string, Info> dictionary_0 = new();
         public void method_71(Actor e) => throw new Exception("Displayed a blocking modal");
@@ -225,19 +236,25 @@ namespace TABMP.Game
             call(Category.UnitVoices, Unique.EntityVoice, items);
         public void method_68(Point? p, string s, Color c, DXProjectImage image) => Add(s + image?.ID + p?.X);
         public void method_70(Point p, string s, DXProjectImage image, int ms) => Add(s + ms);
-        public void method_18(Category c, PointF p, string s)
+        public int method_18(Category c, PointF p, string s)
         {
             if (MissingFile) throw new FileNotFoundException();
             Add(s);
+            return 42;
         }
-        public void method_19(Category c, PointF p, string s, int ms) => Add(s + ms);
+        public int method_19(Category c, PointF p, string s, int ms)
+        {
+            if (MissingFile) throw new InvalidOperationException();
+            Add(s + ms);
+            return 0;
+        }
         static void Mix(List<string> s)
         {
             Mixed.Add(s);
             if (Shuffle) s.Reverse(); // deterministic stand-in for method_5's in-place shuffle
         }
-        public void method_20(Category c, PointF p, List<string> s, bool mode) { Mix(s); Add(s.First() + mode); }
-        public void method_21(Category c, PointF p, List<string> s) { Mix(s); Add(s.Last()); }
+        public int method_20(Category c, PointF p, List<string> s, bool mode) { Mix(s); Add(s.First() + mode); return 11; }
+        public int method_21(Category c, PointF p, List<string> s) { Mix(s); Add(s.Last()); return 0; }
     }
 }
 class Tests
@@ -262,6 +279,83 @@ class Tests
         catch (InvalidDataException) { return; }
         catch (EndOfStreamException) { return; }
         throw new Exception("Invalid batch accepted");
+    }
+    static void ResolvedCatalog()
+    {
+        // The packed installation's manager uses its local logical names,
+        // independent of the numbered files enumerated by the project.
+        var files = new List<string> { @"Effects\Shot1", "Shot2.wav", "123.dxsound" };
+        Player.dictionary_2 = new() {
+            ["Effects"] = files, ["Interface"] = new() { "Click" }, ["Music"] = new() { "Theme" }
+        };
+        var packed = new NativeEvents(false);
+        DXProject.NoSounds = true;
+        var cachedOnly = new NativeEvents(false);
+        DXProject.NoSounds = false;
+        Player.dictionary_2 = null;
+        var project = new NativeEvents(false);
+        var source = new NativeEvents(true);
+        var p = new PointF(4, 5);
+        Driver.InTick = true;
+        Call("AtVariants", Category.Effects, p, new List<string> { "subdir/shot1", "Shot2.wav" }, true);
+        Call("At", Category.Effects, p, "Shot2.wav");
+        Call("At", Category.Effects, p, "123.dxsound");
+        Call("At", Category.Effects, p, "-123.dxsound");
+        Call("At", Category.Effects, p, "Shot2"); // do not invent missing extensions
+        Call("At", Category.Effects, p, "Click");
+        Call("At", Category.Effects, p, "Theme");
+        Driver.InTick = false;
+        var packet = Send(source, 0);
+        foreach (var client in new[] { packed, cachedOnly })
+        {
+            Receive(client, 0, packet);
+            Check(Player.Seen.SequenceEqual(new[] { "Shot1True", "Shot2.wav", "123.dxsound" }),
+                "resolved manager catalog did not match exactly");
+            Check(Player.Mixed.Last().SequenceEqual(new[] { "Shot1", "Shot2.wav" }),
+                "mixer did not receive the original local names");
+            Check(Log.Report.Contains("soundMissing=4"), "wrong manager catalog misses");
+            Player.Seen.Clear();
+        }
+        Receive(project, 0, packet);
+        Check(Player.Seen.SequenceEqual(new[] { "-123.dxsound" }), "unpacked project fallback");
+        Check(files.SequenceEqual(new[] { @"Effects\Shot1", "Shot2.wav", "123.dxsound" }), "altered manager list");
+        Player.Seen.Clear();
+        Player.Mixed.Clear();
+    }
+    static void SoundCounters()
+    {
+        void Report(string expected)
+        {
+            Check(Log.Report.Contains(expected) && !Log.Report.Contains(".ogg"), "sound counters: " + Log.Report);
+        }
+        var source = new NativeEvents(true);
+        var p = new PointF(4, 5);
+        var variants = new List<string> { "One.ogg", "Two.ogg" };
+        Driver.InTick = true;
+        Call("At", Category.Effects, p, "One.ogg");
+        Call("AtTimed", Category.Effects, p, "Two.ogg", 150);
+        Call("AtVariants", Category.Effects, p, variants, false);
+        Call("AtDistant", Category.Effects, p, variants);
+        Call("At", Category.Effects, p, "Unknown.ogg");
+        Call("AtVariants", Category.Effects, p, new List<string> { "One.ogg", "Unknown.ogg" }, false);
+        Call("AtDistant", Category.Effects, p, null);
+        Call("AtVariants", Category.Effects, p, new List<string>(), true);
+        Call("AtVariants", Category.Other, p, new List<string>(), true);
+        Call("Notification", Notice.TrainArrival, null);
+        Driver.InTick = false;
+        var packet = Send(source, 0);
+        Report("positional=6 emptyGroups=2 mixerCalls=0 mixerAccepted=0 soundMissing=0 soundErrors=0");
+        var receiver = new NativeEvents(false);
+        Receive(receiver, 0, packet);
+        Receive(receiver, 0, packet);
+        Report("positional=6 emptyGroups=0 mixerCalls=4 mixerAccepted=2 soundMissing=2 soundErrors=0");
+        Check(Player.Seen.Count == 5 && Player.Seen.Last() == "TrainArrival", "unexpected replay");
+        Player.MissingFile = true;
+        Receive(new NativeEvents(false), 0, packet);
+        Report("positional=6 emptyGroups=0 mixerCalls=2 mixerAccepted=1 soundMissing=3 soundErrors=1");
+        Player.MissingFile = false;
+        Player.Seen.Clear();
+        Player.Mixed.Clear();
     }
     static void Wonders()
     {
@@ -367,6 +461,8 @@ class Tests
     static void Main()
     {
         NativeEvents.Install(new HarmonyLib.Harmony(), true);
+        ResolvedCatalog();
+        SoundCounters();
         var ballot = new NativeEvents(true);
         var voter = new NativeEvents(false);
         NativeEvents.ElectionResult(0, 1);
