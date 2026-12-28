@@ -103,6 +103,7 @@ internal static class ReplayClock
             if (NativeSeat && SmoothSeat) NativeCamera.Install(h);
             NativeMinimap.Install(h);
             NativeEvents.Install(h, !NativeSeat);
+            NativeMusic.Install(h, !NativeSeat);
             NativeEffects.Install(h, !NativeSeat);
         }
         if (Seat)

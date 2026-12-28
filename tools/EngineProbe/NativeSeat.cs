@@ -27,6 +27,15 @@ public sealed partial class Lockstep
 
 public sealed partial class Session
 {
+    readonly NativeMusic nativeMusic = new NativeMusic();
+
+    void PresentMusic()
+    {
+        string result = nativeWorld.Result;
+        nativeMusic.Update(result == "Lost" ? MusicCue.Ambient : nativeWorld.Score,
+            Driver.WallMs, result: result != null);
+    }
+
     NativeWorld nativeWorld;
     readonly NativeCatchUp nativeCatchUp = new NativeCatchUp();
     bool nativeSmooth;
@@ -131,6 +140,7 @@ public sealed partial class Session
         {
             if (showingResult)
             {
+                PresentMusic();
                 if (!NativeResult.Update()) ExitNative();
                 return;
             }
@@ -230,6 +240,9 @@ public sealed partial class Session
                         allowCorrection: playing && smooth && !paused && checkedTick != _lastTick && !seat.Draining);
             using (SeatStats.Measure(SeatFrameStats.Part.NativeHud))
             {
+                // Apply only the last complete frame, including during catch-up.
+                if (!ReplayClock.TestSeat && checkedTick >= 0)
+                    PresentMusic();
                 NativeWonder.Update(game);
                 if (checkedTick >= 0) NativeParticipantsFrame();
                 OrderMarkers.Frame();

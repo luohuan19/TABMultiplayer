@@ -15,7 +15,8 @@ class NativeWorldTests(TestCase):
     def test_publisher_to_native_scene(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            for source in ("NativeWorld.cs", "NativeDecode.cs", "NativePacing.cs", "NativePacket.cs", "ViewDelta.cs"):
+            for source in ("NativeWorld.cs", "NativeDecode.cs", "NativePacing.cs", "NativePacket.cs",
+                           "NativeScore.cs", "ViewDelta.cs"):
                 shutil.copyfile(HERE / source, root / source)
             (root / "Program.cs").write_text(HARNESS, encoding="utf-8")
             (root / "Tests.csproj").write_text(
@@ -609,6 +610,46 @@ static class Program
             s.Match(source);
         }
         Check(NativeEffects.Spawned == effects + 2 && NativeEvents.Seen == events + 2, "missing post-return events");
+    }
+
+    static void MusicFramesAndReturn()
+    {
+        var cues = new[] { MusicCue.Countdown2, MusicCue.Battle2, MusicCue.End1, MusicCue.CountdownFinal };
+        NativeScore.Reset();
+        NativeScore.Observe(cues[0]); // A loaded game can request music before world creation.
+        var source = new Scene(true);
+        var seats = new List<Scene> { new Scene() };
+        for (int i = 0; i < cues.Length; i++)
+        {
+            var wire = source.Write(wire:true);
+            // A new request can arrive after publication but before a seat
+            // reconnects or receives even the previous packet.
+            var next = i + 1 < cues.Length ? cues[i + 1] : MusicCue.BattleFinal;
+            System.Threading.Tasks.Task.Run(() => NativeScore.Observe(next)).GetAwaiter().GetResult();
+            var checkpoint = Unpack(Pack(source, source.Checkpoint(), true), true);
+            var packet = Unpack(wire, false);
+            int events = NativeEvents.Seen;
+            foreach (var seat in seats)
+            {
+                seat.Read(i, packet);
+                Check(seat.World.Score == cues[i], "live music " + i);
+            }
+            var joined = new Scene();
+            joined.Read(i, checkpoint, returning:true);
+            var persistent = cues[i] == MusicCue.End1 ? MusicCue.Ambient : cues[i];
+            Check(joined.World.Score == persistent, "checkpoint music " + i);
+            Check(NativeEvents.Seen == events + seats.Count, "event count after music " + i);
+            seats.Add(joined);
+            if (i == 0)
+            {
+                // The stub event section following the cue is one Int32.
+                packet[^5] = byte.MaxValue;
+                Reject(() => new Scene().Read(0, packet), "unknown music");
+                checkpoint[^5] = (byte)MusicCue.End1;
+                Reject(() => new Scene().Read(0, checkpoint, returning:true), "checkpoint ending");
+            }
+        }
+        NativeScore.Reset();
     }
 
     static void CheckpointRetry()
@@ -1404,6 +1445,7 @@ static class Program
 
     static void PrefetchedFrames()
     {
+        MusicCue CueAt(int t) => t < 10 ? MusicCue.Countdown3 : t < 20 ? MusicCue.Battle3 : MusicCue.End3;
         var source = new Scene(true);
         var live = new Scene();
         var push = live.World.StartPrefetch();
@@ -1420,11 +1462,13 @@ static class Program
             if (i == 5) source.Add(7);
             if (i == 11) source.Remove(20);
             NativeGrid.Extra[0] = (byte)i;
+            NativeScore.Observe(CueAt(i));
             var frame = source.Write().Append((byte)0xd0).ToArray();
             packets.Add(frame);
             if (i == 13) checkpoint = source.Checkpoint();
             push(i, frame, frame.Length - 1, false);
         }
+        NativeScore.Reset();
         void Ready(Scene s, bool catchUp)
         {
             for (int tries = 0; tries < 100; tries++)
@@ -1447,9 +1491,11 @@ static class Program
             var frame = packets[t];
             s.Read(t, frame, worldBytes:frame.Length - 1, more:more);
             Check(s[10].Position == new PointF(10 + t, 1 + t), "wrong prefetched position");
+            Check(s.World.Score == CueAt(t), "wrong prefetched music");
         }
         Ready(live, false);
         Check(live.World.PublishedTick == -1, "worker advanced display");
+        Check(live.World.Score == MusicCue.Ambient, "worker advanced music");
         Reject(() => live.Read(0, packets[0].ToArray(), worldBytes:packets[0].Length - 1), "wrong packet");
         Reject(() => live.Read(0, packets[0]), "receipt treated as world");
         // 10 draws per second consuming a 30 TPS backlog. Do not wait
@@ -1477,6 +1523,7 @@ static class Program
         NativeGrid.Extra[0] = 13;
         returning.Read(13, checkpoint, returning:true);
         Check(Mayors.Restored == 14, "missing checkpoint vote");
+        Check(returning.World.Score == CueAt(13), "missing prefetched battle");
         for (int i = 14; i < packets.Count; i++) Apply(returning, i);
         returning.Match(source);
         returning.World.StopPrefetch();
@@ -1717,6 +1764,7 @@ static class Program
     static void Main()
     {
         LifetimeAndReturn();
+        MusicFramesAndReturn();
         CheckpointRetry();
         PresentationClock(false);
         PresentationClock(true);

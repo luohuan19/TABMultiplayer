@@ -20,8 +20,8 @@ namespace TABMP.MP;
 // from the scene. The separate browser reader never receives this stream.
 internal sealed partial class NativeWorld
 {
-    internal const string CloudBuild = "4.4.8";
-    internal const int Version = 0x48564154; // TAV revision 17, structure and unit cues
+    internal const string CloudBuild = "4.4.9";
+    internal const int Version = 0x49564154; // TAV revision 18, persistent music phase
     const int Lifetime = 1, Shape = 2, Appearance = 4, Queue = 8;
     const int MaxRaw = 16 * 1024 * 1024;
     const int MaxRetainedRaw = NativePacket.MaxPacketBytes;
@@ -39,6 +39,8 @@ internal sealed partial class NativeWorld
     readonly NativeMayors mayors = new NativeMayors();
     readonly NativeSelection selection = new NativeSelection();
     readonly NativeWarnings warnings = new NativeWarnings();
+    readonly NativeScore score = new NativeScore();
+    internal MusicCue Score => score.Cue;
     readonly NativeSupply supply = new NativeSupply();
     readonly NativeGarrison garrison = new NativeGarrison();
     readonly NativeEvents events;
@@ -557,6 +559,7 @@ internal sealed partial class NativeWorld
         else grid.Write(writer, tick);
         supply.Write(writer, tick);
         garrison.Write(writer);
+        score.Write(writer);
         events.Write(writer, tick);
         Sections(rowEnd, colonyEnd, modelEnd, output.Position);
         long afterGrid = Stopwatch.GetTimestamp();
@@ -613,6 +616,7 @@ internal sealed partial class NativeWorld
         grid.WriteFull(w, last);
         supply.WriteCheckpoint(w, last);
         garrison.WriteCheckpoint(w);
+        score.WriteCheckpoint(w);
         NativeEvents.WriteEmpty(w, last);
         var bytes = Pack(output, true, out _);
         Log.Info($"NATIVE CHECKPOINT tick={last} rows={count} bytes={bytes.Length}");
@@ -921,6 +925,7 @@ internal sealed partial class NativeWorld
         grid.Read(r, tick);
         supply.Read(r, tick);
         garrison.Read(r, returning, created != births || removed != deaths);
+        score.Read(r, returning);
         events.Read(r, tick);
         PlayZombies(game.IAIterationInt, game.GameTimeInt, returning);
         if (stream.Position != stream.Length) throw new InvalidDataException("Trailing native data");

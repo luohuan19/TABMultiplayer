@@ -57,6 +57,7 @@ def prepare(root):
                  'CloudImport', 'CloudSave', 'RoomPassword', 'ResumeStream', 'FrozenStats', 'FrozenDisplay',
                  'NativePacket', 'NativeColony', 'NativeVisual', 'NativeWalls', 'NativeZombieAudio', 'NativeInfection', 'NativeGrid', 'NativeOrders', 'NativeOrderBinding', 'NativeSlot',
                  'NativeEvents', 'NativeNoticeText', 'NativeEffects', 'NativeWonder', 'NativeEnd', 'NativeResult',
+                 'NativeScore', 'NativeMusic', 'NativeAmbience',
                  'NativeReturns', 'NativeRecall', 'RouteBatch', 'RouteHeap',
                  'NativeAnimation', 'NativeCamera', 'NativePlayTest', 'NativeMayors', 'NativeWorld', 'NativeDecode', 'NativePacing', 'NativeSeat', 'NativeRecovery',
                  'NativeSelection', 'NativeSupply', 'NativeMinimap', 'NativeArmyCounters', 'NativeSocial', 'NativeParticipants', 'NativePreferences',
