@@ -32,7 +32,7 @@ class CloudHostTest(TestCase):
         options = script[script.index('cpu_limit='):script.index('route_args=()')]
         self.assertIn('--cpus="$cpu_limit"', script)
         command = options + 'printf "%s %s" "$cpu_limit" "$workers"'
-        for limit, threads, expected in [('', '0', '3.5 3'), ('4', '0', '4 4'),
+        for limit, threads, expected in [('', '0', '3.5 3'), ('4', '0', '4 3'),
                                          ('4', '3', '4 3'),
                                          ('4', '2', '4 2'), ('3.5', '4', '3.5 4'),
                                          ('4', '8', '4 4'), ('4 --privileged', '3', None)]:
@@ -42,11 +42,12 @@ class CloudHostTest(TestCase):
             self.assertEqual(result.returncode, 2 if expected is None else 0, result.stderr)
             self.assertEqual(result.stdout, expected or '')
 
-    def test_only_full_four_worker_rooms_enable_extra_polling(self):
+    def test_dedicated_cpu_polling_preserves_manual_worker_settings(self):
         script = (HERE / 'try-room.sh').read_text()
         options = script[script.index('cpu_limit='):script.index('route_args=()')]
         for cpus, workers, full in [('4', '0', True), ('4', '4', True), ('4', '6', True),
-                                    ('4', '2', False), ('3.5', '4', False), ('3.5', '0', False)]:
+                                    ('4', '3', False), ('4', '2', False),
+                                    ('3.5', '4', False), ('3.5', '0', False)]:
             args = subprocess.check_output(
                 ['bash', '-eu', '-c', options + 'printf "%s\\n" "${runtime_env[@]}"'],
                 env={'TABMP_CLOUD_CPUS': cpus, 'TABMP_CLOUD_THREADS': workers},
@@ -64,6 +65,8 @@ class CloudHostTest(TestCase):
             self.assertEqual('TABMP_PROBE_LOCAL_MERGE=1' in args, full)
             self.assertEqual('TABMP_PROBE_GEOMETRY=1' in args, full)
             self.assertEqual('TABMP_PROBE_COORD_US=500' in args, full)
+            self.assertEqual([a for a in args if a.startswith('TABMP_PROBE_SHARED_COORD_US=')],
+                             ['TABMP_PROBE_SHARED_COORD_US=5000'] if cpus == '4' and workers == '0' else [])
             self.assertFalse(any(a.startswith('TABMP_PROBE_NEAR_COORD_US=') for a in args))
             self.assertEqual(len({a.split('=')[0] for a in args}), len(args))
         self.assertEqual(script.count('probe env "${runtime_env[@]}"'), 2)
@@ -114,7 +117,7 @@ class CloudHostTest(TestCase):
         self.cloud.mkdir(parents=True)
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tools) + ':' + os.environ['PATH'])
         shutil.copyfile(HERE / 'cloud_archive.py', self.tools / 'cloud_archive.py')
-        (self.tools / 'try-room-v445.sh').write_text('''
+        (self.tools / 'try-room-v446.sh').write_text('''
             if [[ -f cloud/$TABMP_CLOUD_ID/password ]]; then
                 stat -c "%a %s" "cloud/$TABMP_CLOUD_ID/password" > password-info
                 [[ $TABMP_CLOUD_PRIVATE == 1 && $# == 3 && ! -e cloud/$TABMP_CLOUD_ID/input/password ]] || exit 2
@@ -415,7 +418,7 @@ class CloudHostTest(TestCase):
             self.call('start', '2', bad, success=False)
         # A stand-in room must stay alive and retain its launch lock while
         # the original SSH session and all its foreground processes exit.
-        (self.tools / 'try-room-v445.sh').write_text('''
+        (self.tools / 'try-room-v446.sh').write_text('''
             [[ $1 == 2 && $2 == 0 && $3 == --public ]] || exit 1
             echo TABMP_READY
             for i in {1..100}; do
@@ -983,7 +986,7 @@ class CloudHostTest(TestCase):
                 ['bash', '-eu', '-c', options + 'printf %s "${remove_on_exit[@]}"'],
                 env=dict(self.env, cloud_id=cloud_id), cwd=self.root)
             self.assertEqual(flags, expected)
-        (self.tools / 'try-room-v445.sh').write_text('''
+        (self.tools / 'try-room-v446.sh').write_text('''
             echo "TABMP_PREP_WORLD $(cat cloud/$TABMP_CLOUD_ID/password)"
             echo 'TABMP_PREP_RUNTIME /private/path'
             echo 'TABMP_PREP_SHELL'
@@ -1023,7 +1026,7 @@ class CloudHostTest(TestCase):
         script = (HERE / 'try-room.sh').read_text()
         cleanup = script[script.index('cleanup() {'):script.index("trap 'exit 130' HUP INT TERM")]
         result = script[script.index('rc=0; wait "$pid"'):script.index('if [[ $rc == 0 && -n $cloud_id ]]')]
-        shutil.copyfile(HERE / 'cloud-host.sh', self.tools / 'cloud-host-v445.sh')
+        shutil.copyfile(HERE / 'cloud-host.sh', self.tools / 'cloud-host-v446.sh')
         start = '''
             set -euo pipefail
             d=$1; cloud_id=$2; c=$3; base=cloud/$2
@@ -1999,7 +2002,7 @@ class CloudHostTest(TestCase):
     def test_managed_start_refusals_never_publish_a_new_room(self):
         import fcntl
         self.call('new', data=GAME)
-        shutil.copyfile(HERE / 'try-room.sh', self.tools / 'try-room-v445.sh')
+        shutil.copyfile(HERE / 'try-room.sh', self.tools / 'try-room-v446.sh')
         self.env.update(TABMP_PUBLIC_IP='192.0.2.7', REAL_AWK=shutil.which('awk'))
         # Run both actual scripts, stopping before any Docker or network work.
         for tool, body in {

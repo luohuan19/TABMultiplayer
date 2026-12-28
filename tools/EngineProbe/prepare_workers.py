@@ -187,7 +187,7 @@ TIMING = r'''private static long _spinTicks = Stopwatch.Frequency / 2000;
 		if (!string.IsNullOrEmpty(elastic) && elastic != "1" && elastic != "0")
 			throw new InvalidOperationException("Invalid TABMP_PROBE_ELASTIC");
 		_elastic = elastic == "1";
-		_assistClassify = n == 4 && Environment.GetEnvironmentVariable("TABMP_PROBE_CLASSIFY") == "1";
+		_assistClassify = (n == 3 || n == 4) && Environment.GetEnvironmentVariable("TABMP_PROBE_CLASSIFY") == "1";
 		string measure = Environment.GetEnvironmentVariable("TABMP_PROBE_BARRIER");
 		if (!string.IsNullOrEmpty(measure) && measure != "1" && measure != "0")
 			throw new InvalidOperationException("Invalid TABMP_PROBE_BARRIER");
