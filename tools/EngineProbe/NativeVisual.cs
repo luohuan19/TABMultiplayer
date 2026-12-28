@@ -63,6 +63,11 @@ internal sealed class NativeVisual
     ConstructionTint construction;
     NativeInfection infection;
 
+    // A cured seed still owns its original smoke. Keep watching for late
+    // scene attachment until retirement. Ordinary cures drop the view.
+    internal bool InfectedView => infection != null;
+    internal void DrawInfection() => infection?.Draw();
+
     internal void Retire()
     {
         infection?.Retire();

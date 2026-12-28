@@ -125,7 +125,9 @@ internal static class OrderWarmup
             Include(typeof(Driver), "RunTick", "RunTickBody", "LocalPassParallel", "PhysicsBefore",
                 "FinishPhysicsBefore", "BuildTiles", "InterpolatePositions", "InterpolateOne");
             Include(typeof(Engine), "Info", "Handlers", "BuildHandlers", "UpdateSharedTile",
-                "UpdateKnownPlain", "EntityUpdateFast", "SpriteProgressZX", "FastTick");
+                "UpdateKnownPlain", "EntityUpdateFast", "SpriteProgressZX", "FastTick",
+                "DispatchUpdate", "UpdateAndResolve");
+            Include(typeof(SimContext), "Reseed", "SeedUpdate", "InvokeSeededHandlers");
             Include(typeof(PhysicsStep), "Pre", "Native", "Post", "StartNative", "Join", "Finish");
             Include(typeof(TilePhase), "EnsureWorkers", "WorkerLoop", "RunTile", "ParallelFor");
             Include(typeof(Checksum), "Capture", "FillParallel", "Globals", "TypeHash", "StableHash");

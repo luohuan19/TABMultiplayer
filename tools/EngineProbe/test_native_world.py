@@ -230,6 +230,13 @@ namespace TABMP.MP
         readonly DXEntity entity;
         int skin;
         public NativeVisual(DXEntity e) => entity = e;
+        public static int InfectionDraws;
+        public bool InfectedView => entity.Skin == -217;
+        public void DrawInfection()
+        {
+            if (!InfectedView || entity.Disposed) throw new Exception("stale infection");
+            InfectionDraws++;
+        }
         public void Retire() {}
         public bool Capture(bool full) { int old = skin; skin = entity.Skin; return full || skin != old; }
         public void Write(BinaryWriter w) => w.Write(skin);
@@ -1433,6 +1440,36 @@ static class Program
         Mayors.Restored = previous;
     }
 
+    static void PersistentInfections()
+    {
+        var source = new Scene(true);
+        var client = new Scene();
+        NativeVisual.InfectionDraws = 0;
+        var opening = source.Write();
+        client.Read(0, opening);
+        void Next()
+        {
+            var packet = source.Write();
+            client.Read(source.World.PublishedTick, packet);
+            client.World.Draw(false);
+        }
+        source[20].Skin = -217;
+        Next();
+        Next(); // no appearance delta, still needs a smoke lifetime
+        Check(NativeVisual.InfectionDraws == 2, "missed persistent infection");
+        var other = new Scene();
+        other.Read(0, opening);
+        other.World.Draw(false);
+        Check(NativeVisual.InfectionDraws == 2, "stale infection in a different room");
+        source[20].Skin = 0;
+        Next();
+        source[20].Skin = -217;
+        Next();
+        source.Remove(20);
+        Next();
+        Check(NativeVisual.InfectionDraws == 3, "stale or lost infection after cure or retirement");
+    }
+
     static void StableRoster()
     {
         var source = new Scene(true);
@@ -1631,6 +1668,7 @@ static class Program
         LargeFrames();
         PrefetchedFrames();
         StableRoster();
+        PersistentInfections();
         IdenticalMotionStream();
         FiveMirrors();
         Corruption();

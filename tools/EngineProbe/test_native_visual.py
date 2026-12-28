@@ -72,8 +72,10 @@ namespace TABMP.MP
             Owner = entity;
             Active = infected;
             Seeded = seeded;
+            if (!infected && !seeded) view = null;
         }
         internal void Retire() => Owner = null;
+        internal void Draw() {}
     }
 }
 
@@ -1117,14 +1119,15 @@ class Tests
         target = new NativeVisual(copy);
         house.bool_7 = false;
         Apply(target, Send(source, true));
-        Check(NativeInfection.Owner == copy && !NativeInfection.Active && NativeInfection.Seeded && !copy.bool_7,
+        Check(target.InfectedView && NativeInfection.Owner == copy && !NativeInfection.Active &&
+              NativeInfection.Seeded && !copy.bool_7,
               "old seed infection not removed on rejoin");
         house.bool_7 = true;
         Apply(target, Send(source));
-        Check(NativeInfection.Active && !NativeInfection.Seeded, "infection delta");
+        Check(target.InfectedView && NativeInfection.Active && !NativeInfection.Seeded, "infection delta");
         house.bool_7 = false;
         Apply(target, Send(source));
-        Check(!NativeInfection.Active && !NativeInfection.Seeded, "cure delta");
+        Check(!target.InfectedView && !NativeInfection.Active && !NativeInfection.Seeded, "cure delta");
         house.Components.Add(new CBuildable());
         Apply(target, Send(source));
         Check(copy.Components.Count == 1, "new construction with zero progress");

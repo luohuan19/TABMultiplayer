@@ -1,5 +1,7 @@
 """Use FIFO path queues and scan the last 2,000 routes in insertion order."""
 
+from textwrap import indent
+
 
 def _replace(source, old, new):
     if source.count(old) != 1:
@@ -19,6 +21,20 @@ def apply(path):
                           f'pathFindingRequest = {queue}.Dequeue();')
     source = _replace(source, '(high ? _high : _normal).Add(r);',
                       '(high ? _high : _normal).Enqueue(r);')
+    # Captures allocate a closure and a delegate. The coordinator that
+    # replays the operations (and all non-tile callers) needs neither.
+    # Keep the capture in a separate function so its locals are created
+    # only when the thread really has an active tile.
+    for call, args, params in (
+        ('Enqueue', 'r, high', 'DXWorldGrid.PathFindingRequest r, bool high'),
+        ('Cancel', 'userData', 'object userData'),
+        ('OnCacheReset', 'mask, all', 'uint mask, bool all')
+    ):
+        tab = '\t\t\t' if call == 'OnCacheReset' else '\t\t'
+        old = f'if (TilePhase.Capture(delegate\n{tab}{{\n{tab}\t{call}({args});\n{tab}}}))'
+        new = (f'static bool Capture({params}) => TilePhase.Capture(() => {call}({args}));\n'
+               f'{tab}if (TilePhase.InTile && Capture({args}))')
+        source = _replace(source, old, new)
     path.write_text(_cache(source), encoding='utf-8')
 
 
@@ -26,13 +42,29 @@ def _cache(source):
     request = 'DXWorldGrid.PathFindingRequest'
     field = f'private static readonly LinkedList<{request}> _cache = new LinkedList<{request}>();'
     source = _replace(source, field, _RING)
-    source = _replace(source, f'foreach ({request} item in _cache)\n\t\t\t\t{{', '''
+    start = f'foreach ({request} item in _cache)\n\t\t\t\t{{\n'
+    end = '\n\t\t\t\t}\n\t\t\t}\n\t\t\tif (pathFindingRequest != null)'
+    if source.count(start) != 1 or source.count(end) != 1:
+        raise ValueError('Unexpected path cache scan')
+    predicate = source.split(start)[1].split(end)[0]
+    # Keep the original live fields and distance predicates. A wrapped
+    # ring has two contiguous ranges. A break from the first range must
+    # also stop the second, and the nearest candidate spans both ranges.
+    scan = '''
 				var rows = _cache.Rows;
 				int index = _cache.First;
-				for (int left = _cache.Count; left > 0; left--)
+				for (int stop = index + _cache.Count; stop > 0; stop -= rows.Length)
 				{
-					var item = rows[index];
-					if (++index == rows.Length) index = 0;'''.lstrip())
+					int end = Math.Min(stop, rows.Length);
+					for (; index < end; index++)
+					{
+						var item = rows[index];
+''' + indent(predicate, '\t') + '''
+					}
+					if (index < end) break;
+					index = 0;
+				}'''
+    source = _replace(source, start + predicate + '\n\t\t\t\t}', scan.lstrip())
     source = _replace(source, '''_cache.AddLast(pr);
 			while (_cache.Count > 2000)
 			{

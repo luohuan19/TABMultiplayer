@@ -67,7 +67,9 @@ internal sealed class NativeEvents
     readonly bool publishing;
     readonly Queue<Item> pending = new Queue<Item>();
     readonly List<Item> received = new List<Item>();
-    readonly Dictionary<ulong, string> names = new(), ui = new(), voices = new();
+    Dictionary<ulong, string> names = new(), ui = new(), voices = new();
+    bool provisionalEffects = true;
+    readonly long[] checkCatalogAt = new long[(int)Kind.Desertion + 1];
     readonly Dictionary<(Kind, ulong), (ulong[] Ids, List<string> Files)> groups = new();
     readonly ulong[] sortedIds = new ulong[MaxVariants];
     long last = -1, messages, alerts, effects, unavailable;
@@ -75,6 +77,7 @@ internal sealed class NativeEvents
     // Positional effects only. Count at the wire boundary and again at the
     // original mixer so alerts, voices and HUD cues cannot mask silent weapons.
     long positional, emptyGroups, mixerCalls, mixerAccepted, soundMissing, soundErrors;
+    readonly int[] groupSamples = Environment.GetEnvironmentVariable("TABMP_PROBE_AUDIO") == "1" ? new int[9] : null;
 
     internal static void Install(Harmony h, bool publishing)
     {
@@ -138,6 +141,35 @@ internal sealed class NativeEvents
         return id;
     }
 
+    static Dictionary<string, List<string>> ManagerCatalog() =>
+        G.F("Class51::dictionary_2")?.GetValue(null) as Dictionary<string, List<string>>;
+
+    Dictionary<ulong, string> Bank(Kind kind) =>
+        kind == Kind.Veteran ? ui : kind == Kind.Desertion ? voices : names;
+
+    static bool Index(ref Dictionary<ulong, string> bank, List<string> entries,
+                      Dictionary<ulong, string> previous = null)
+    {
+        bool logical = false;
+        foreach (string path in entries)
+        {
+            string leaf = Leaf(path);
+            ulong id = Id(leaf);
+            if (id == 0) continue;
+            if (!leaf.EndsWith(".dxsound", StringComparison.OrdinalIgnoreCase)) logical = true;
+            if (bank.TryGetValue(id, out var other))
+            {
+                if (other == null || string.Equals(other, leaf, StringComparison.OrdinalIgnoreCase)) continue;
+                leaf = null; // ambiguous local ID
+            }
+            // A genuinely missing sound may keep being requested. Copy the
+            // live index only on a change, and publish after enumeration.
+            if (ReferenceEquals(bank, previous)) bank = new Dictionary<ulong, string>(previous);
+            bank[id] = leaf;
+        }
+        return logical;
+    }
+
     void LoadCatalog()
     {
         // Class51.smethod_3 initially takes SoundListPerFolder, but can replace
@@ -148,13 +180,13 @@ internal sealed class NativeEvents
         Dictionary<string, List<string>> catalog = null;
         try
         {
-            catalog = G.F("Class51::dictionary_2")?.GetValue(null) as Dictionary<string, List<string>>;
+            catalog = ManagerCatalog();
         }
         catch (Exception error)
         {
             Log.Warn("NATIVE EVENTS sound manager catalog unavailable: " + error.GetType().Name);
         }
-        bool fromManager = catalog != null;
+        bool fromManager = catalog != null && catalog.Count != 0;
         if (!fromManager)
         {
             // The directory getter can fail on a machine without audio.
@@ -170,27 +202,84 @@ internal sealed class NativeEvents
                 return;
             }
         }
-        if (catalog != null)
+        if (catalog != null) IndexCatalog(catalog, fromManager);
+        Log.Info($"NATIVE EVENTS localEffects={names.Count} interface={ui.Count} voices={voices.Count} " +
+                 $"managerCatalog={(fromManager ? 1 : 0)}");
+    }
+
+    void IndexCatalog(IEnumerable<KeyValuePair<string, List<string>>> catalog, bool fromManager)
+    {
+        var effects = new Dictionary<ulong, string>();
+        var controls = new Dictionary<ulong, string>();
+        var units = new Dictionary<ulong, string>();
+        bool logical = false;
+        try
+        {
             foreach (var pair in catalog)
             {
                 if (pair.Value == null) continue;
                 string folder = Leaf(pair.Key.TrimEnd('/', '\\'));
-                var bank = string.Equals(folder, "Effects", StringComparison.OrdinalIgnoreCase) ? names :
-                    string.Equals(folder, "Interface", StringComparison.OrdinalIgnoreCase) ? ui :
-                    string.Equals(folder, "UnitVoices", StringComparison.OrdinalIgnoreCase) ? voices : null;
-                if (bank == null) continue;
-                foreach (string path in pair.Value)
-                {
-                    string leaf = Leaf(path);
-                    ulong id = Id(leaf);
-                    if (id == 0) continue;
-                    if (bank.TryGetValue(id, out var other) &&
-                        !string.Equals(other, leaf, StringComparison.OrdinalIgnoreCase)) bank[id] = null;
-                    else bank[id] = leaf;
-                }
+                if (string.Equals(folder, "Effects", StringComparison.OrdinalIgnoreCase))
+                    logical |= Index(ref effects, pair.Value);
+                else if (string.Equals(folder, "Interface", StringComparison.OrdinalIgnoreCase))
+                    Index(ref controls, pair.Value);
+                else if (string.Equals(folder, "UnitVoices", StringComparison.OrdinalIgnoreCase))
+                    Index(ref units, pair.Value);
             }
-        Log.Info($"NATIVE EVENTS localEffects={names.Count} interface={ui.Count} voices={voices.Count} " +
-                 $"managerCatalog={(fromManager ? 1 : 0)}");
+        }
+        catch (Exception error)
+        {
+            // Either dictionary or a category's list can still be loading.
+            Log.Warn("NATIVE EVENTS sound index deferred: " + error.GetType().Name);
+            return;
+        }
+        names = effects;
+        ui = controls;
+        voices = units;
+        provisionalEffects = !fromManager || !logical;
+    }
+
+    // Class51 may finish each category independently. Retry a missing
+    // name at most once per second of simulation per category. Existing
+    // manager names remain valid while the next batch is being populated.
+    void ResolveBank(Kind kind)
+    {
+        checkCatalogAt[(int)kind] = last + 30;
+        try
+        {
+            var catalog = ManagerCatalog();
+            if (catalog == null) return;
+            string folder = kind == Kind.Veteran ? "Interface" : kind == Kind.Desertion ? "UnitVoices" : "Effects";
+            var previous = Bank(kind);
+            var resolved = kind == Kind.Effect && provisionalEffects ? new Dictionary<ulong, string>() : previous;
+            bool logical = false;
+            foreach (var pair in catalog)
+                if (pair.Value != null && string.Equals(Leaf(pair.Key.TrimEnd('/', '\\')), folder,
+                                                        StringComparison.OrdinalIgnoreCase))
+                    logical |= Index(ref resolved, pair.Value, previous);
+            if ((kind == Kind.Effect && !logical) || ReferenceEquals(resolved, previous)) return;
+            // Keep shuffled lists and cooldowns for unchanged local names.
+            // Never combine a stale inventory with the manager's whitelist.
+            foreach (var key in new List<(Kind, ulong)>(groups.Keys))
+            {
+                if (key.Item1 != kind) continue;
+                foreach (var leaf in groups[key].Files)
+                    if (!resolved.TryGetValue(Id(leaf), out string current) || current != leaf)
+                    {
+                        groups.Remove(key);
+                        break;
+                    }
+            }
+            if (kind == Kind.Veteran) ui = resolved;
+            else if (kind == Kind.Desertion) voices = resolved;
+            else { names = resolved; provisionalEffects = false; }
+            Log.Info($"NATIVE EVENTS localEffects={names.Count} managerCatalog=1 refreshed=1 bank={folder} entries={resolved.Count}");
+        }
+        catch (Exception)
+        {
+            // The game may still be populating its catalog. Retain the
+            // working local index and try again at the next boundary.
+        }
     }
 
     // Called from concurrent server tile workers. Never perform network or
@@ -297,6 +386,7 @@ internal sealed class NativeEvents
             if (id != 0) source.Push(new Item { Code = kind, Position = pos, Number = ms, Single = id });
             return;
         }
+        if (source.groupSamples != null) source.SampleGroup(kind, variants);
         if (variants == null || variants.Count == 0)
         {
             // The silent authority may have only empty sound directories.
@@ -305,6 +395,32 @@ internal sealed class NativeEvents
             return;
         }
         source.Group(kind, variants, pos);
+    }
+
+    // Offline probes only. Identify empty requests by their stock call sites.
+    // Do not log paths, sound names, positions or any player-provided data.
+    void SampleGroup(Kind kind, List<string> variants)
+    {
+        int status = variants == null ? 0 : variants.Count == 0 ? 1 : 2;
+        int n = System.Threading.Interlocked.Increment(ref groupSamples[3 * ((int)kind - (int)Kind.Variants) + status]);
+        if (n > 4 && (n & (n - 1)) != 0) return;
+        try
+        {
+            var trace = new StackTrace(1, false);
+            string callers = "";
+            for (int i = 0, count = 0; i < Math.Min(20, trace.FrameCount) && count < 4; i++)
+            {
+                var frame = trace.GetFrame(i);
+                var method = frame?.GetMethod();
+                if (frame != null && method?.DeclaringType == null)
+                    method = Harmony.GetOriginalMethodFromStackframe(frame);
+                var owner = method?.DeclaringType;
+                if (owner == null || owner.Assembly != Team.DeclaringType.Assembly || owner == typeof(NativeEvents)) continue;
+                callers += (count++ == 0 ? "" : "/") + owner.Name + "." + method.Name;
+            }
+            Log.Info($"NATIVE AUDIO kind={kind} choices={variants?.Count ?? -1} sample={n} callers={callers}");
+        }
+        catch (Exception) { } // Optional sampling must not interrupt the game.
     }
 
     void Group(Kind kind, List<string> variants, PointF pos = default)
@@ -623,9 +739,16 @@ internal sealed class NativeEvents
             return;
         }
         if (e.Positional && !DXWorldGrid.ExistCell(DXWorldGrid.CellFromPoint(e.Position))) { unavailable++; return; }
+        // Check a provisional directory once when playback actually starts.
+        if (e.Positional && provisionalEffects && checkCatalogAt[(int)Kind.Effect] == 0) ResolveBank(Kind.Effect);
         if (e.Code <= Kind.Timed)
         {
-            if (!names.TryGetValue(e.Single, out string single) || single == null)
+            if (!names.TryGetValue(e.Single, out string single) && last >= checkCatalogAt[(int)Kind.Effect])
+            {
+                ResolveBank(Kind.Effect);
+                names.TryGetValue(e.Single, out single);
+            }
+            if (single == null)
             {
                 soundMissing++;
                 unavailable++;
@@ -646,11 +769,20 @@ internal sealed class NativeEvents
         ulong key = 14695981039346656037UL;
         for (int i = 0; i < count; i++)
             key = unchecked((key ^ sortedIds[i]) * 1099511628211UL);
-        var bank = e.Code == Kind.Veteran ? ui : e.Code == Kind.Desertion ? voices : names;
-        var groupKey = (e.Positional ? Kind.Effect : e.Code, key);
+        var kind = e.Positional ? Kind.Effect : e.Code;
+        var groupKey = (kind, key);
         if (!groups.TryGetValue(groupKey, out var group))
         {
             if (groups.Count >= 4096) { unavailable++; return; }
+            var bank = Bank(kind);
+            if (last >= checkCatalogAt[(int)kind])
+                foreach (var id in e.Names)
+                    if (!bank.ContainsKey(id))
+                    {
+                        ResolveBank(kind);
+                        bank = Bank(kind);
+                        break;
+                    }
             foreach (var id in e.Names)
                 if (!bank.TryGetValue(id, out string file) || file == null)
                 {

@@ -29,7 +29,6 @@ def apply(lab):
     for field, local in (('_installed', 'installed'), ('_rngState', 'stream'), ('_ctxKey', 'context')):
         seed = _replace(seed, field, local)
     seed = seed.replace('Mix(', 'HandlerMix(')
-    seed = '\n'.join('\t' + line for line in seed.splitlines())
     # Keep a single source for both integer expressions. Take aliases, not
     # snapshots: nested callbacks see and can reseed the very same fields.
     end = mix + '\n\t{\n' + mixing + '\n\t}'
@@ -41,15 +40,24 @@ def apply(lab):
 ''' + mixing + '''
 	}
 
-	internal static void InvokeSeededHandlers(DXEntity e, Action[] list, ulong[] keys)
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private static void SeedUpdate(ulong a, ulong b, ref bool installed, ref ulong context, ref ulong stream)
 	{
+''' + seed + '''
+	}
+
+	internal static void InvokeSeededHandlers(DXEntity e, Action snapshot)
+	{
+		// Resolve each TLS slot once for both OnUpdate and its handlers.
+		// Callbacks may change the ID, draw, or re-enter this dispatcher.
 		ref bool installed = ref _installed;
 		ref ulong context = ref _ctxKey;
 		ref ulong stream = ref _rngState;
+		SeedUpdate(e.ID, 0uL, ref installed, ref context, ref stream);
+		Engine.UpdateAndResolve(e, snapshot, out var list, out var keys);
 		for (int i = 0; i < list.Length; i++)
 		{
-			ulong a = e.ID, b = keys[i];
-''' + seed + '''
+			SeedUpdate(e.ID, keys[i], ref installed, ref context, ref stream);
 			list[i]();
 		}
 	}''')
@@ -63,15 +71,38 @@ def apply(lab):
 			if (_seedHandlers) Log.Info("RESEED handler loop enabled");
 		}''')
     dispatch = 'private static void DispatchUpdate(DXEntity e, Action action, bool isZX)'
-    e = _replace(e, dispatch, 'private static bool _seedOptionRead, _seedHandlers;\n\n\t' + dispatch)
-    loop = '''			for (int i = 0; i < list.Length; i++)
+    e = _replace(e, dispatch, '''private static bool _seedOptionRead, _seedHandlers;
+
+	// Use the event captured before sprite progress. OnUpdate may have
+	// changed its subscriptions or its ID by the time we build the list.
+	internal static void UpdateAndResolve(DXEntity e, Action snapshot, out Action[] list, out ulong[] keys)
+	{
+		_onUpdate(e);
+		var entry = Handlers(e, snapshot);
+		list = entry.List;
+		keys = entry.Keys;
+	}
+
+	''' + dispatch)
+    original = '''		SimContext.Reseed(e.ID, 0uL);
+		_onUpdate(e);
+		if (action != null)
+		{
+			HEntry hEntry = Handlers(e, action);
+			Action[] list = hEntry.List;
+			ulong[] keys = hEntry.Keys;
+			for (int i = 0; i < list.Length; i++)
 			{
 				SimContext.Reseed(e.ID, keys[i]);
 				list[i]();
-			}'''
-    e = _replace(e, loop, '''			if (_seedHandlers && ReplayClock.Optimize)
-				SimContext.InvokeSeededHandlers(e, list, keys);
-			else ''' + loop.lstrip())
+			}
+		}'''
+    e = _replace(e, original, '''		if (action != null && _seedHandlers && ReplayClock.Optimize)
+			SimContext.InvokeSeededHandlers(e, action);
+		else
+		{
+''' + '\n'.join('\t' + line for line in original.splitlines()) + '''
+		}''')
 
     context.write_text(c, encoding='utf-8')
     engine.write_text(e, encoding='utf-8')

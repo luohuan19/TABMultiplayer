@@ -183,6 +183,38 @@ static class Program
         old.SceneObject.Opacity = .7f;
         Set(false, true);
         Check(old.SceneObject.Opacity == 0 && DXEntityPool.Freed == 3, "checkpoint with already cured seed");
+        view = null;
+        old.SceneObject = null;
+        Set(true, true);
+        old.SceneObject = new DXObject();
+        view.Draw();
+        Set(false);
+        Check(old.SceneObject.Opacity == 0 && !old.Disposed && DXEntityPool.Created == 3,
+            "late seed art created a duplicate smoke");
+
+        view = null;
+        old.SceneObject = null;
+        actor.SceneObject = null;
+        Set(false, true);
+        view.Draw();
+        old.SceneObject = new DXObject();
+        view.Draw(); view.Draw();
+        Check(old.SceneObject.Opacity == 0, "late smoke visible after cured seed checkpoint");
+        actor.SceneObject = scene;
+        old.SceneObject = new DXObject { Opacity = .45f };
+        view.Draw();
+        Check(old.SceneObject.Opacity == 0, "remounted cured smoke became visible");
+        old.SceneObject.Opacity = .45f;
+        view.Draw(); view.Draw();
+        Check(old.SceneObject.Opacity == 0, "remount restored opacity on the same object");
+        Set(true); game.Frame();
+        Check(old.SceneObject.Opacity == .45f, "reinfection lost borrowed opacity");
+        Set(false);
+        old.ID++;
+        old.SceneObject = new DXObject();
+        view.Draw(); view.Retire();
+        Check(old.SceneObject.Opacity == .7f && !old.Disposed && old.InScene &&
+            DXEntityPool.Freed == 3 && DXEntityPool.Created == 3, "recycled seed smoke was modified");
 
         actor = new Building(); view = null;
         Set(true);
@@ -196,6 +228,36 @@ static class Program
         Set(true); game.Frame(); Set(false);
         Check(Log.Warnings == 1 && DXEntityPool.Freed == 4 && actor.SceneObject.Brightness == .5f,
             "scene error interrupted display or leaked smoke");
+        DXEntityPool.Fail = false;
+        actor = new Building { SceneObject = null };
+        Set(true); game.Frame();
+        var original = DXEntityPool.Latest;
+        actor.SceneObject = new DXObject();
+        view.Draw(); view.Draw();
+        Check(Near(actor.SceneObject.Brightness, .4f) && Near(actor.SceneObject.Saturation, .1f),
+            "delayed attachment lost tint");
+        int count = DXEntityPool.Created;
+        original.SceneObject = null;
+        view.Draw();
+        original.SceneObject = new DXObject();
+        actor.SceneObject = new DXObject();
+        view.Draw(); view.Draw();
+        Check(!original.SceneObject.Editable && (int)original.SceneObject.PixelVisibilityMode == 2 &&
+              Near(actor.SceneObject.Saturation, .1f) && DXEntityPool.Created == count, "rebound scene duplicated smoke");
+        original.ID++;
+        view.Draw(); view.Draw();
+        Check(DXEntityPool.Created == count + 1 && !original.Disposed, "recycled smoke not replaced safely");
+        var replacement = DXEntityPool.Latest;
+        replacement.SceneObject = new DXObject();
+        Set(false);
+        Check(replacement.Disposed && !original.Disposed && Near(actor.SceneObject.Saturation, .9f),
+            "stale smoke survived cure");
+        DXEntityPool.Fail = true;
+        Set(true); game.Frame();
+        count = DXEntityPool.Created;
+        for (int i = 0; i < 300; i++) view.Draw();
+        Check(DXEntityPool.Created == count + 1, "visual attach failure retried every frame");
+        Set(false);
         Check(SimContext.Depth == 0 && actor.Components.Count == 0, "changed simulation state");
     }
 }

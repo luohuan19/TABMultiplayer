@@ -1,6 +1,6 @@
 # 五台 Windows 电脑联机验收
 
-本流程面向 **五人共享基地房间**。玩家直接在中文启动器导出。房主可以在 v4.3.3 整合包的 `CloudRoom\FiveSeatCheck` 目录找到汇总脚本 `five_seats.py` 和 `verify_native.py`。使用源码时，这两个文件位于 `tools/EngineProbe` 目录。
+本流程面向 **五人共享基地房间**。玩家直接在中文启动器导出。自 v4.3.3 起，房主可以在整合包的 `CloudRoom\FiveSeatCheck` 目录找到汇总脚本 `five_seats.py` 和 `verify_native.py`。使用源码时，这两个文件位于 `tools/EngineProbe` 目录。
 
 ## 先玩一局
 

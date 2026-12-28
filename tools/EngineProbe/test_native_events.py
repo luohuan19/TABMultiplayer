@@ -143,7 +143,12 @@ namespace TABMP.Game
     class Log
     {
         internal static string Report;
-        internal static void Info(string msg) { if (msg.StartsWith("NATIVE EVENTS tick=")) Report = msg; }
+        internal static List<string> Samples = new();
+        internal static void Info(string msg)
+        {
+            if (msg.StartsWith("NATIVE EVENTS tick=")) Report = msg;
+            if (msg.StartsWith("NATIVE AUDIO ")) Samples.Add(msg);
+        }
         internal static void Warn(string msg) {}
     }
     enum Category { Effects, Other, Interface, UnitVoices, Music }
@@ -182,7 +187,12 @@ namespace TABMP.Game
     {
         public const BindingFlags All = BindingFlags.Instance | BindingFlags.Static |
             BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-        public static FieldInfo F(string s) => typeof(Player).GetField(s.Split("::")[1], All);
+        public static int CatalogLookups;
+        public static FieldInfo F(string s)
+        {
+            if (s == "Class51::dictionary_2") CatalogLookups++;
+            return typeof(Player).GetField(s.Split("::")[1], All);
+        }
         public static Type T(string s) => s == "ZX.ZXNotificationType" ? typeof(Notice) :
             s.StartsWith("ZX.Entities.") ? typeof(Actor).Assembly.GetType("TABMP.Game." + s.Split('.').Last(), true) :
             s == "ZX.ZXUniqueSoundType" ? typeof(Unique) : typeof(Category);
@@ -322,6 +332,185 @@ class Tests
         Player.Seen.Clear();
         Player.Mixed.Clear();
     }
+    static void LateCatalog()
+    {
+        Player.dictionary_2 = new();
+        var receiver = new NativeEvents(false);
+        var source = new NativeEvents(true);
+        var p = new PointF(4, 5);
+        var provisional = new List<string> { "-123.dxsound" };
+        var keep = new List<string> { "One.ogg" };
+        var shot = new List<string> { "Rifle1", "Rifle2" };
+        Driver.InTick = true;
+        Call("AtVariants", Category.Effects, p, provisional, false);
+        Call("AtVariants", Category.Effects, p, keep, false);
+        Driver.InTick = false;
+        Receive(receiver, 0, Send(source, 0));
+        Check(Player.Mixed.Count == 2, "empty manager suppressed initial project effects");
+        var old = Player.Mixed.Last();
+        int initial = G.CatalogLookups;
+        Player.dictionary_2["Sounds/Effects/"] = new() { "One.ogg", "Rifle1", "Rifle2" };
+        Player.dictionary_2["Interface"] = new() { "WrongCategory" };
+        for (int i = 1; i <= 31; i++)
+        {
+            Driver.InTick = true;
+            Call("At", Category.Effects, p, "Rifle1");
+            Call("AtVariants", Category.Effects, p, shot, true);
+            if (i == 30)
+            {
+                Call("AtVariants", Category.Effects, p, provisional, false);
+                Call("AtVariants", Category.Effects, p, keep, false);
+                Call("At", Category.Effects, p, "WrongCategory");
+            }
+            Driver.InTick = false;
+            Receive(receiver, i, Send(source, i));
+            if (i < 30) Check(G.CatalogLookups == initial, "catalog polled per request");
+            if (i == 30) Player.dictionary_2 = null;
+        }
+        Check(G.CatalogLookups == initial + 1 && Player.Mixed.Count == 5 &&
+            ReferenceEquals(old, Player.Mixed[3]) && ReferenceEquals(Player.Mixed[2], Player.Mixed[4]),
+            "refresh lost cooldown or reused stale variants");
+        Check(Player.Seen.Skip(2).SequenceEqual(new[] { "Rifle1", "Rifle1True", "One.oggFalse",
+            "Rifle1", "Rifle1True" }), "late effects catalog did not recover or mixed categories");
+        Player.Seen.Clear();
+        Player.Mixed.Clear();
+    }
+
+    static void PartialCatalog()
+    {
+        Player.dictionary_2 = new() { ["Effects"] = new() { "First" } };
+        var receiver = new NativeEvents(false);
+        var source = new NativeEvents(true);
+        var names = typeof(NativeEvents).GetField("names", G.All);
+        object working = names.GetValue(receiver);
+        // Force the same enumerator invalidation as a concurrent loader,
+        // without depending on scheduling or a racing background thread.
+        IEnumerable<KeyValuePair<string, List<string>>> Loading()
+        {
+            var folders = new Dictionary<string, List<string>> { ["Effects"] = new() { "Incomplete" } };
+            foreach (var folder in folders)
+            {
+                yield return folder;
+                folders.Add("Interface", new());
+            }
+        }
+        typeof(NativeEvents).GetMethod("IndexCatalog", G.All).Invoke(receiver, new object[] { Loading(), true });
+        Check(ReferenceEquals(working, names.GetValue(receiver)), "interrupted catalog replaced the working index");
+
+        var p = new PointF(4, 5);
+        var old = new List<string> { "First" };
+        var shot = new List<string> { "First", "Rifle1", "Rifle2" };
+        Player.dictionary_2["Effects"].Add("Rifle1");
+        int initial = G.CatalogLookups;
+        List<string> cooldown = null;
+        for (int tick = 0; tick <= 151; tick++)
+        {
+            // A replacement list may temporarily omit earlier manager names.
+            if (tick == 1) Player.dictionary_2 = new() { ["Effects"] = new() { "Rifle2" } };
+            Driver.InTick = true;
+            Call("AtDistant", Category.Effects, p, old);
+            Call("AtTimed", Category.Effects, p, "Rifle1", 150);
+            Call("AtVariants", Category.Effects, p, shot, true);
+            if (tick >= 90)
+            {
+                Call("At", Category.Effects, p, "Absent");
+                Call("AtDistant", Category.Effects, p, new List<string> { "Incomplete" });
+            }
+            Driver.InTick = false;
+            Receive(receiver, tick, Send(source, tick));
+            int expected = (tick < 30 ? 1 : 2) + (tick < 90 ? 0 : 1 + (tick - 90) / 30);
+            Check(G.CatalogLookups == initial + expected, "unthrottled or unexpected manager scan at " + tick);
+            Check(Player.Seen.SequenceEqual(tick < 30 ? new[] { "First", "Rifle1150" } :
+                    new[] { "First", "Rifle1150", "FirstTrue" }), "lost initial, late or grouped effect at " + tick);
+            cooldown ??= Player.Mixed[0];
+            Check(ReferenceEquals(cooldown, Player.Mixed[0]), "refresh reset manager cooldown");
+            if (tick == 30) working = names.GetValue(receiver);
+            if (tick > 30) Check(ReferenceEquals(working, names.GetValue(receiver)), "rebuilt unchanged manager");
+            Player.Seen.Clear();
+            Player.Mixed.Clear();
+        }
+        Player.dictionary_2 = null;
+    }
+
+    static void LateAnnouncements()
+    {
+        Player.dictionary_2 = new() { ["Effects"] = new() { "First" } };
+        var receiver = new NativeEvents(false);
+        var source = new NativeEvents(true);
+        var promoted = typeof(NativeEvents).GetMethod("Promoted", G.All)
+            .CreateDelegate<Action<object,List<string>>>();
+        var deserted = typeof(NativeEvents).GetMethod("Deserted", G.All)
+            .CreateDelegate<Action<object,object,List<string>>>();
+        var player = Player.class51_0;
+        int initial = G.CatalogLookups;
+        List<string> shot = null, level = null;
+        for (int tick = 0; tick <= 100; tick++)
+        {
+            if (tick == 1) Player.dictionary_2[@"Sounds\Interface\"] = new() { "Level.ogg" };
+            if (tick == 31) Player.dictionary_2 = new() {
+                ["Interface"] = new() { "Next.ogg" }, ["Sounds/UnitVoices"] = new() { "Leave.ogg" }
+            };
+            SimContext.InSim = true;
+            Call("AtDistant", Category.Effects, new PointF(4, 5), new List<string> { "First" });
+            if (tick == 0) Call("At", Category.Effects, new PointF(4, 5), "Absent");
+            player.method_41(promoted, new() { "Level.ogg" });
+            if (tick > 30) player.method_41(promoted, new() { "Next.ogg" });
+            player.method_89(deserted, new() { "Leave.ogg" });
+            if (tick == 60)
+            {
+                player.method_41(promoted, new() { "Leave.ogg" });
+                player.method_89(deserted, new() { "Next.ogg" });
+            }
+            SimContext.InSim = false;
+            Receive(receiver, tick, Send(source, tick));
+            int expected = tick < 30 ? 3 : tick < 60 ? 5 : 7;
+            Check(G.CatalogLookups == initial + expected, "category retry timing at " + tick);
+            Check(Player.Seen.SequenceEqual(tick < 30 ? new[] { "First" } :
+                tick < 60 ? new[] { "First", "InterfaceLevel.ogg" } :
+                new[] { "First", "InterfaceLevel.ogg", "InterfaceNext.ogg", "UnitVoicesEntityVoiceLeave.ogg" }),
+                "late or cross-category announcement at " + tick);
+            shot ??= Player.Mixed[0];
+            Check(ReferenceEquals(shot, Player.Mixed[0]), "announcement reset effect cooldown");
+            if (tick >= 30)
+            {
+                level ??= Player.Mixed[1];
+                Check(ReferenceEquals(level, Player.Mixed[1]), "late interface name reset old cooldown");
+            }
+            Player.Seen.Clear();
+            Player.Mixed.Clear();
+        }
+        Player.dictionary_2 = null;
+    }
+
+    static void AudioDiagnostics()
+    {
+        string old = Environment.GetEnvironmentVariable("TABMP_PROBE_AUDIO");
+        byte[] Trial(string option, int expected)
+        {
+            Environment.SetEnvironmentVariable("TABMP_PROBE_AUDIO", option);
+            Log.Samples.Clear();
+            var source = new NativeEvents(true);
+            Driver.InTick = true;
+            var p = new PointF(4, 5);
+            for (int i = 0; i < 9; i++)
+                Call("AtDistant", Category.Effects, p, new List<string>());
+            Call("AtVariants", Category.Effects, p, null, true);
+            Call("AtVariants", Category.Effects, p, new List<string> { "SensitivePath/Private.ogg" }, false);
+            Driver.InTick = false;
+            Check(Log.Samples.Count == expected && !Log.Samples.Any(s => s.Contains("Sensitive") || s.Contains(".ogg")),
+                "unsafe or unbounded group sampling");
+            return Send(source, 0);
+        }
+        try
+        {
+            var plain = Trial(null, 0);
+            var diagnostic = Trial("1", 7);
+            Check(plain.SequenceEqual(diagnostic) && Log.Samples.Count(s => s.Contains("choices=0")) == 5 &&
+                Log.Samples.Any(s => s.Contains("choices=-1")), "diagnostics changed traffic or missed empty groups");
+        }
+        finally { Environment.SetEnvironmentVariable("TABMP_PROBE_AUDIO", old); }
+    }
+
     static void SoundCounters()
     {
         void Report(string expected)
@@ -462,6 +651,10 @@ class Tests
     {
         NativeEvents.Install(new HarmonyLib.Harmony(), true);
         ResolvedCatalog();
+        LateCatalog();
+        PartialCatalog();
+        LateAnnouncements();
+        AudioDiagnostics();
         SoundCounters();
         var ballot = new NativeEvents(true);
         var voter = new NativeEvents(false);

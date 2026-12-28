@@ -17,7 +17,7 @@ internal sealed class NativeInfection
     ulong smokeId;
     DXObject art;
     float opacity;
-    bool borrowed, pending, active;
+    bool borrowed, pending, active, failed;
     static int skipped;
 
     NativeInfection(DXEntity entity)
@@ -40,15 +40,17 @@ internal sealed class NativeInfection
         try
         {
             view ??= new NativeInfection(entity);
-            if (!ReferenceEquals(view.owner, entity) || !Live(entity, view.id)) return;
-            if (seeded) view.Adopt();
+            if (!ReferenceEquals(view.owner, entity)) return;
             view.active = infected;
+            view.failed = false;
+            if (seeded && Live(entity, view.id)) view.Adopt();
             if (!infected)
             {
                 view.Clear();
                 if (!view.borrowed) view = null;
                 return;
             }
+            if (!Live(entity, view.id)) return;
             // Original visual defaults can be applied during scene attachment.
             // Match the engine's frame boundary and ignore a queued callback
             // if the same batch already cured or retired this building.
@@ -81,14 +83,13 @@ internal sealed class NativeInfection
             }
             var reference = (DXEntityRef)field.GetValue(c);
             var effect = reference.Entity;
-            if (Live(effect, reference.IDEntity) && effect.SceneObject != null &&
+            if (Live(effect, reference.IDEntity) &&
                 !ReferenceEquals(effect, owner) && effect.Template?.ID == Template().ID)
             {
                 smoke = effect;
                 smokeId = effect.ID;
-                art = effect.SceneObject;
-                opacity = art.Opacity;
                 borrowed = true;
+                BindArt();
             }
             break;
         }
@@ -113,13 +114,60 @@ internal sealed class NativeInfection
         catch (Exception e) { Report(e); }
     }
 
-    bool Bound => Live(smoke, smokeId) && ReferenceEquals(smoke.SceneObject, art);
+    // A cured seed may still own smoke that attaches or reattaches late.
+    // Keep it hidden without freeing it or creating a replacement.
+    internal void Draw()
+    {
+        if (!ReplayClock.NativeSeat || ReplayClock.TestSeat || SimContext.InSim ||
+            Driver.InTick || !Live(owner, id)) return;
+        if (!active)
+        {
+            if (!borrowed || !Live(smoke, smokeId) || smoke.SceneObject == null ||
+                (ReferenceEquals(smoke.SceneObject, art) && art.Opacity == 0)) return;
+            SimContext.EnterVisual();
+            try { HideBorrowed(); }
+            catch (Exception e) { Report(e); }
+            finally { SimContext.ExitVisual(); }
+            return;
+        }
+        if (owner.SceneObject == null) return;
+        bool tint = !pending && !ReferenceEquals(tinted, owner.SceneObject);
+        bool show = !failed && (!Live(smoke, smokeId) || !ReferenceEquals(smoke.SceneObject, art));
+        if (!tint && !show) return;
+        SimContext.EnterVisual();
+        try
+        {
+            if (tint) Tint();
+            if (show) Show();
+        }
+        catch (Exception e)
+        {
+            // One retry on draw after a failed attach. Wait for a fresh
+            // building update if the local template is unavailable.
+            failed = true;
+            Report(e);
+        }
+        finally { SimContext.ExitVisual(); }
+    }
+
+    void BindArt()
+    {
+        art = smoke.SceneObject;
+        if (art == null) return;
+        if (borrowed) opacity = art.Opacity;
+        else
+        {
+            art.PixelVisibilityMode = (DXObject.TPixelVisibilityMode)2;
+            art.Editable = false;
+        }
+    }
 
     void Show()
     {
-        if (Bound)
+        if (Live(smoke, smokeId))
         {
-            if (borrowed) art.Opacity = opacity;
+            if (!ReferenceEquals(smoke.SceneObject, art)) BindArt();
+            if (borrowed && art != null) art.Opacity = opacity;
             return;
         }
         // Only the built-in, local smoke template is eligible. No model
@@ -133,14 +181,12 @@ internal sealed class NativeInfection
             effect.Position = owner.Position;
             effect.Size = owner.Size;
             effect.AddToScene();
-            if (!Live(effect, effect.ID) || effect.Body != null || effect.SceneObject == null)
+            if (!Live(effect, effect.ID) || effect.Body != null)
                 throw new InvalidOperationException("Invalid infection smoke");
-            effect.SceneObject.PixelVisibilityMode = (DXObject.TPixelVisibilityMode)2;
-            effect.SceneObject.Editable = false;
             smoke = effect;
             smokeId = effect.ID;
-            art = effect.SceneObject;
             borrowed = false;
+            BindArt();
         }
         catch { Release(effect); throw; }
     }
@@ -151,11 +197,18 @@ internal sealed class NativeInfection
         if (!effect.Disposed) DXEntityPool.Free(effect);
     }
 
+    void HideBorrowed()
+    {
+        if (smoke.SceneObject == null) return;
+        if (!ReferenceEquals(smoke.SceneObject, art)) BindArt();
+        if (art != null) art.Opacity = 0;
+    }
+
     void Clear()
     {
-        if (Bound)
+        if (Live(smoke, smokeId))
         {
-            if (borrowed) art.Opacity = 0;
+            if (borrowed) HideBorrowed();
             else Release(smoke);
         }
         if (tinted == null || !Live(owner, id) || !ReferenceEquals(owner.SceneObject, tinted)) return;

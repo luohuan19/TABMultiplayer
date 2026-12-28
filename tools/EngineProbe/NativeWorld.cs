@@ -42,6 +42,7 @@ internal sealed partial class NativeWorld
     readonly NativeGarrison garrison = new NativeGarrison();
     readonly NativeEvents events;
     readonly NativeEffects effects;
+    readonly HashSet<NativeVisual> infected = new();
     readonly ViewDelta.MotionHistory motion = new ViewDelta.MotionHistory();
     byte[] unpackBuffer = Array.Empty<byte>();
     readonly MemoryStream output = new MemoryStream(65536);
@@ -680,6 +681,7 @@ internal sealed partial class NativeWorld
         var entity = actor.Entity;
         if (entity.ID != actor.Id) throw new InvalidDataException("Unannounced display identity change");
         selection.Retire(entity);
+        if (actor.Visual.InfectedView) infected.Remove(actor.Visual);
         actor.Visual.Retire();
         if (actor.Holder != null) NativeGarrison.Retire(actor.Holder);
         if (entity.InScene) entity.RemoveFromScene();
@@ -785,7 +787,17 @@ internal sealed partial class NativeWorld
             }
             if ((tick == 0 || returning) && (update & Appearance) == 0)
                 throw new InvalidDataException("Missing initial native appearance");
-            if ((update & Appearance) != 0) a.Visual.Read(r);
+            if ((update & Appearance) != 0)
+            {
+                var view = a.Visual;
+                bool was = view.InfectedView;
+                view.Read(r);
+                if (was != view.InfectedView)
+                {
+                    if (was) infected.Remove(view);
+                    else infected.Add(view);
+                }
+            }
             if ((update & Queue) != 0)
             {
                 try { a.Orders.Read(r); }
@@ -901,6 +913,9 @@ internal sealed partial class NativeWorld
         }
         if (!finishedPose) Present(progress);
         effects.Draw();
+        // The server only sends changes to a building. A local scene may
+        // attach its art later, even for cured smoke borrowed from the save.
+        foreach (var view in infected) view.DrawInfection();
         // Supported builds already sample each visible sprite in the
         // original camera pass. Older layouts keep the explicit fallback.
         if (NativeAnimation.EngineSamplesSprites) return;

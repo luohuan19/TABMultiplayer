@@ -25,8 +25,13 @@ class PathQueueTests(TestCase):
         self.assertNotIn('.RemoveAt(0)', code)
         for lock in ('lock (_lock)', 'lock (_cache)'):
             self.assertEqual(original.count(lock), code.count(lock))
-        self.assertEqual(original.split('if (item.CellSize')[1].split('_cache.AddLast')[0],
-                         code.split('if (item.CellSize')[1].split('_cache.AddLast')[0])
+        def predicate(text):
+            start = text.index('if (item.CellSize')
+            end = text.index('pathFindingRequest = item;', text.index('if (num3 < num2)', start))
+            return text[start:end + len('pathFindingRequest = item;')].split()
+        self.assertEqual(predicate(original), predicate(code))
+        self.assertEqual(original.split('if (pathFindingRequest != null)')[1].split('_cache.AddLast')[0],
+                         code.split('if (pathFindingRequest != null)')[1].split('_cache.AddLast')[0])
 
     def test_drift_leaves_source_intact(self):
         changed = self.path.read_text(encoding='utf-8').replace('_cache.Count > 2000', '_cache.Count > 2001')
@@ -121,6 +126,7 @@ static class SimContext
 static class TilePhase
 {
     public static List<Action> Writes;
+    public static bool InTile => Writes != null;
     public static bool Capture(Action a) { Writes?.Add(a); return Writes != null; }
 }
 static class Test
@@ -214,6 +220,15 @@ static class Test
         for (int i = 0; i < 2; i++)
         {
             if (tie[i].Path != first[i].Path) throw new Exception("tie");
+            last[i].Origin = new Cell(101);
+        }
+        // The oldest match within one cell ends the entire search, even
+        // if the wrapped range contains an exact match.
+        var close = Submit(101, 8, true);
+        Process();
+        for (int i = 0; i < 2; i++)
+        {
+            if (close[i].Path != first[i].Path) throw new Exception("early exit across wrap");
             first[i].Destiny = new Cell(0);
         }
         var changed = Submit(100, 8, true);
@@ -237,12 +252,50 @@ static class Test
             throw new Exception("clear failed");
     }
 
+    static void DeferredWrites()
+    {
+        Paths.Clear();
+        var owner = new object();
+        var req = new Request { UserData = owner };
+        long before = Paths.CacheResets;
+        var writes = TilePhase.Writes = new List<Action>();
+        Paths.Enqueue(req, false);
+        Paths.Cancel(owner);
+        Paths.OnCacheReset(1, false);
+        if (writes.Count != 3 || Paths.Pending != 0 || req.Cancel || Paths.CacheResets != before)
+            throw new Exception("tile write executed before flush");
+        TilePhase.Writes = null;
+        writes[0]();
+        if (Paths.Pending != 1 || req.Cancel) throw new Exception("wrong enqueue");
+        writes[1]();
+        if (!req.Cancel || Paths.CacheResets != before) throw new Exception("wrong cancellation");
+        writes[2]();
+        if (Paths.CacheResets != before + 1) throw new Exception("wrong invalidation");
+        Paths.Process();
+        // The queues have retained capacity. Non-tile calls should not
+        // allocate closures, even when flushing captured work.
+        for (int pass = 0; pass < 2; pass++)
+        {
+            long bytes = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 128; i++)
+            {
+                Paths.Enqueue(req, false);
+                Paths.Cancel(owner);
+                Paths.OnCacheReset(1, false);
+            }
+            if (pass > 0 && GC.GetAllocatedBytesForCurrentThread() != bytes)
+                throw new Exception("non-tile closure allocation");
+            Paths.Clear();
+        }
+    }
+
     static void Main()
     {
         var before = Run(Original.Enqueue, Original.Cancel, () => Original.Pending, Original.Process, Original.Clear);
         var after = Run(Paths.Enqueue, Paths.Cancel, () => Paths.Pending, Paths.Process, Paths.Clear);
         if (!before.SequenceEqual(after)) throw new Exception("different queue trace");
         Routes();
+        DeferredWrites();
     }
 }
 '''

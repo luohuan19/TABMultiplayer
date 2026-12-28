@@ -55,6 +55,11 @@ def apply(lab):
             'Action<DXEntity> update, int threads, bool near = false)')
     replace('ParallelFor(count, _tileJob, threads);',
             'ParallelFor(count, _tileJob, threads, near ? WaitPhase.Near : WaitPhase.Shared);')
+    replace('_next = 0;', '''// Only the GOG list classifier can borrow the coordinator. Each
+		// block owns its output and all gameplay callbacks still run later.
+		// Reserve block zero before allowing any worker to claim a block.
+		bool assist = phase == WaitPhase.Classify && count >= 8 && _assistClassify && ReplayClock.Optimize;
+		_next = assist ? 1 : 0;''')
     replace('Volatile.Write(ref _pending, _workers.Length);', '''Volatile.Write(ref _pending, _elastic ? 1 : _workers.Length);
 		if (_elastic) Volatile.Write(ref _round, (long)unchecked(_gen + 1) << 32);''')
     # Decide once for both ends of this generation. After a mode switch a
@@ -70,7 +75,27 @@ def apply(lab):
 		int parked = timing == null ? 0 : Volatile.Read(ref _sleepers);
 		long dispatched = timing == null ? 0 : Stopwatch.GetTimestamp();
 		Interlocked.Increment(ref _gen);''')
-    replace('int num = 0;\n\t\twhile (Volatile.Read(ref _pending) > 0)', '''int num = 0;
+    replace('int num = 0;\n\t\twhile (Volatile.Read(ref _pending) > 0)', '''long assistStart = 0, assistEnd = 0;
+		Exception coordinatorFailure = null;
+		if (assist)
+		{
+			// The owner cannot dispatch another generation until this call
+			// returns. Even if a worker closes admission first, the owner
+			// finishes its reserved block and drains the worker fence below.
+			if (timing != null) assistStart = Stopwatch.GetTimestamp();
+			try
+			{
+				int block = 0;
+				do
+				{
+					body(block);
+					block = Interlocked.Increment(ref _next) - 1;
+				} while (block < count);
+			}
+			catch (Exception ex) { coordinatorFailure = ex; }
+			if (timing != null) assistEnd = Stopwatch.GetTimestamp();
+		}
+		int num = 0;
 		long sleepAt = budget == 0 ? 0 : Stopwatch.GetTimestamp() + budget;
 		while (Volatile.Read(ref _pending) > 0)''')
     replace('Thread.SpinWait(20);\n\t\t\tif ((++num & 0xFF) == 0)', '''Thread.SpinWait(20);
@@ -92,13 +117,16 @@ def apply(lab):
 				break;
 			}
 			if ((num & 0xFF) == 0)''')
-    replace('_job = null;', '''if (timing != null) timing.Record(part, count, parked, waited, dispatched, Stopwatch.GetTimestamp(), phase == WaitPhase.Near, budget);
-		_job = null;''')
+    replace('_job = null;', '''if (timing != null) timing.Record(part, count, parked, waited, dispatched, Stopwatch.GetTimestamp(), phase == WaitPhase.Near, budget, assistStart, assistEnd);
+		_job = null;
+		if (coordinatorFailure != null)
+			throw new InvalidOperationException("work on the classification coordinator failed", coordinatorFailure);''')
     path.write_text(source, encoding='utf-8')
 
 
 TIMING = r'''private static long _spinTicks = Stopwatch.Frequency / 2000;
-	public enum WaitPhase { Default, Shared, Near, Capture }
+	public enum WaitPhase { Default, Shared, Near, Capture, Classify }
+	private static bool _assistClassify;
 	private static long _coordinatorTicks, _nearCoordinatorTicks, _sharedCoordinatorTicks;
 	private static long _captureSpinTicks, _roundSpinTicks;
 	private static PhaseTiming _timing;
@@ -159,6 +187,7 @@ TIMING = r'''private static long _spinTicks = Stopwatch.Frequency / 2000;
 		if (!string.IsNullOrEmpty(elastic) && elastic != "1" && elastic != "0")
 			throw new InvalidOperationException("Invalid TABMP_PROBE_ELASTIC");
 		_elastic = elastic == "1";
+		_assistClassify = n == 4 && Environment.GetEnvironmentVariable("TABMP_PROBE_CLASSIFY") == "1";
 		string measure = Environment.GetEnvironmentVariable("TABMP_PROBE_BARRIER");
 		if (!string.IsNullOrEmpty(measure) && measure != "1" && measure != "0")
 			throw new InvalidOperationException("Invalid TABMP_PROBE_BARRIER");
@@ -215,9 +244,9 @@ TIMING = r'''private static long _spinTicks = Stopwatch.Frequency / 2000;
 		}
 
 		// Completion fences all participating workers' timestamps.
-		internal void Record(int part, int count, int parked, bool waited, long sent, long done, bool near, long budget)
+		internal void Record(int part, int count, int parked, bool waited, long sent, long done, bool near, long budget, long assistStart, long assistEnd)
 		{
-			long first = done, last = sent, end = sent;
+			long first = assistStart == 0 ? done : assistStart, last = sent, end = Math.Max(sent, assistEnd);
 			for (int i = 0; i < Marks.Length; i++)
 			{
 				if (Marks[i].Generation != _gen) continue;

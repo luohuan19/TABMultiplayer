@@ -84,6 +84,9 @@ class WorkerHooks(TestCase):
                                   env=env, text=True, stdout=subprocess.PIPE).stdout
 
         self.assertEqual(run('standard'), '')
+        for elastic in ('0', '1'):
+            run('classify', CLASSIFY='1', ELASTIC=elastic)
+        run('classify-off', CLASSIFY='0', ELASTIC='1')
         self.assertEqual(run('desktop', SPIN_US='bad', COORD_US='bad', NEAR_COORD_US='bad',
                              SHARED_COORD_US='bad', CAPTURE_SPIN_US='bad', BARRIER='1'), '')
         self.assertEqual(run('reject', SPIN_US='-1'), '')
@@ -181,6 +184,39 @@ namespace TABMP {
             ReplayClock.Optimize = args[0] != "desktop";
             if (args[0] == "late") Hold = new ManualResetEventSlim(false);
             var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            if (args[0].StartsWith("classify")) {
+                bool enabled = args[0] == "classify";
+                Thread owner = Thread.CurrentThread;
+                for (int round = 0; round < 200; round++) {
+                    ReplayClock.Optimize = round % 5 != 4;
+                    int count = round % 2 == 0 ? 31 : 7;
+                    var part = round % 3 == 0 ? TilePhase.WaitPhase.Shared : TilePhase.WaitPhase.Classify;
+                    bool assists = enabled && count >= 8 && ReplayClock.Optimize && part == TilePhase.WaitPhase.Classify;
+                    var blocks = new int[count];
+                    TilePhase.ParallelFor(count, i => {
+                        bool coordinator = Thread.CurrentThread == owner;
+                        if ((i == 0 && coordinator != assists) || (!assists && coordinator))
+                            throw new Exception("Unapproved owner job");
+                        Interlocked.Increment(ref blocks[i]);
+                    }, 4, part);
+                    foreach (var n in blocks) if (n != 1) throw new Exception("Missing or duplicate block");
+                }
+                if (!enabled) return;
+                ReplayClock.Optimize = true;
+                int drained = 0;
+                try {
+                    TilePhase.ParallelFor(31, i => {
+                        if (i == 0) throw new ApplicationException("owner");
+                        Thread.SpinWait(200);
+                        Interlocked.Increment(ref drained);
+                    }, 4, TilePhase.WaitPhase.Classify);
+                    throw new Exception("Owner exception swallowed");
+                } catch (InvalidOperationException e) when (e.InnerException?.Message == "owner") {}
+                if (drained != 30) throw new Exception("Owner escaped before worker fence");
+                TilePhase.ParallelFor(16, i => Interlocked.Increment(ref drained), 4, TilePhase.WaitPhase.Classify);
+                if (drained != 46) throw new Exception("Failed generation leaked");
+                return;
+            }
             if (args[0] == "reject") {
                 try { FillParallel(); }
                 catch (InvalidOperationException) { return; }

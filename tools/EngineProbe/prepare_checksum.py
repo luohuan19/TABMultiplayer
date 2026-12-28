@@ -74,7 +74,8 @@ def apply(lab):
     d = _replace(d, dispatch, '''if (Checksum.ShortCheck.Enabled)
 		{
 			Checksum.ShortCheck.Begin(ents, count, num);
-			TilePhase.ParallelFor(num, _shortClassify, ThreadsWanted);
+			TilePhase.ParallelFor(num, _shortClassify, ThreadsWanted,
+				Checksum.ShortCheck.ReadPlain ? TilePhase.WaitPhase.Classify : TilePhase.WaitPhase.Default);
 			Checksum.ShortCheck.Complete = true;
 		}
 		else ''' + dispatch)

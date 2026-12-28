@@ -31,7 +31,7 @@ class ReseedTests(TestCase):
         e = self.engine.read_text()
         patched = self.context.read_text()
         self.assertIn('if (!_seedOptionRead && ReplayClock.Optimize)', e)
-        self.assertIn('if (_seedHandlers && ReplayClock.Optimize)', e)
+        self.assertIn('if (action != null && _seedHandlers && ReplayClock.Optimize)', e)
         self.assertIn('Environment.GetEnvironmentVariable("TABMP_PROBE_RESEED") == "1"', e)
         self.assertIn('SimContext.Reseed(e.ID, keys[i]);', e)
         self.assertEqual(c.split('public static void SetShared')[1], patched.split('public static void SetShared')[1])
@@ -39,6 +39,18 @@ class ReseedTests(TestCase):
         self.assertEqual(patched.count('if (Trace.Enabled) Trace.Context(a, b);'), 2)
         self.assertIn('ref ulong stream = ref _rngState;', patched)
         self.assertIn('ref ulong context = ref _ctxKey;', patched)
+
+    def test_one_stream_lookup_per_entity_including_on_update(self):
+        prepare_reseed.apply(self.lab)
+        sim = self.context.read_text().split('internal static void InvokeSeededHandlers(')[1].split('\n\t}', 1)[0]
+        for field in ('_installed', '_ctxKey', '_rngState'):
+            self.assertEqual(sim.count('ref ' + field), 1)
+        sequence = ['SeedUpdate(e.ID, 0uL,', 'Engine.UpdateAndResolve(e, snapshot,',
+                    'SeedUpdate(e.ID, keys[i],', 'list[i]();']
+        positions = [sim.index(item) for item in sequence]
+        self.assertEqual(positions, sorted(positions))
+        body = self.engine.read_text().split('internal static void UpdateAndResolve(')[1].split('\n\t}', 1)[0]
+        self.assertLess(body.index('_onUpdate(e);'), body.index('Handlers(e, snapshot);'))
 
     def test_rejects_drift_before_writing(self):
         old = self.context.read_bytes()
@@ -162,19 +174,33 @@ class Test {
         }
         Action events = Step;
         events += Step; events += Step; events += Step;
-        e.Update = () => { e.ID++; e.Event = null; Draw(own); };
+        int updates = 0;
+        e.Update = () => {
+            SimContext.Observe();
+            e.ID++;
+            e.Event = null;
+            Draw(own);
+            if (++updates % 11 == 0) {
+                using (SimContext.Enter()) Engine.Run(nested);
+                SimContext.Observe();
+            }
+            if (updates % 13 == 0) throw new InvalidOperationException("interrupted callback");
+        };
         using (SimContext.Enter()) {
             SimContext.MarkNative(own, -6);
             for (int i = 0; i < 3000; i++) {
-                e.Event = events;
+                e.Event = i % 7 == 0 ? null : events;
+                int before = calls;
                 try { Engine.Run(e); }
                 catch (InvalidOperationException error) when (error.Message == "interrupted callback") {}
+                bool skipped = i % 7 == 0 || updates % 13 == 0;
+                Check((before == calls) == skipped, "unexpected event dispatch after OnUpdate");
                 SimContext.Observe();
                 Draw(DXRandom.Global);
             }
         }
         Draw(DXRandom.Global);
-        Check(calls > 6000, "lost event list");
+        Check(updates == 3000 && calls > 6000, "lost update or event list");
         return Trace.Values;
     }
     static List<ulong>[] Round(int threads, bool fast) {

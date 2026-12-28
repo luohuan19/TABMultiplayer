@@ -140,8 +140,11 @@ static class SimContext {
 }
 static class TilePhase {
     public const int Threads = 4;
+    public enum WaitPhase { Default, Classify }
     public static Action After;
-    public static void ParallelFor(int count, Action<int> job, int threads) {
+    public static void ParallelFor(int count, Action<int> job, int threads, WaitPhase phase = WaitPhase.Default) {
+        if (phase == WaitPhase.Classify && (!Checksum.ShortCheck.ReadPlain || !ReplayClock.Optimize))
+            throw new InvalidOperationException();
         Parallel.For(0, count, job);
         var once = After;
         After = null;
