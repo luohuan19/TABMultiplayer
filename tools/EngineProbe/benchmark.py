@@ -62,7 +62,7 @@ def check_journal(data, ticks, *, native=False):
                 if not native or kind != 1 or size != plain + HUD_SLOT.size:
                     raise ValueError('Invalid HUD slot size')
                 tag, identity = HUD_SLOT.unpack_from(payload, plain - 4)
-                if not identity or tag not in (b'BNS1', b'GAR1') or (tag == b'GAR1' and selected != 1):
+                if not identity or not (tag == b'BNS1' or tag in (b'GAR1', b'MRC1') and selected == 1):
                     raise ValueError('Invalid HUD slot identity')
             *coords, flag = struct.unpack_from('<2f20x6fB', payload, plain - 57)
             modifiers = int.from_bytes(payload[-4:], 'little')
@@ -438,6 +438,8 @@ def main():
     parser.add_argument('--smooth', action='store_true', help='Advance heavy ticks by up to 8 ms with --paced')
     parser.add_argument('--native', action='store_true',
                         help='Measure production native state frames against the original per-tick hashes')
+    parser.add_argument('--legacy-unbound-slots', action='store_true',
+                        help='Only for native journals from before the slot identity check')
     parser.add_argument('--native-seats', type=int, choices=range(1, 7),
                         help='Publish to 1..6 loopback wire clients with --native --paced')
     parser.add_argument('--native-rtt-ms', type=int, metavar='MS',
@@ -456,6 +458,8 @@ def main():
     args = parser.parse_args()
     if args.native and (args.baseline or args.view_stream or args.spectator or args.live_view):
         parser.error('--native requires a separate optimized benchmark')
+    if args.legacy_unbound_slots and not args.native:
+        parser.error('--legacy-unbound-slots requires --native')
     if args.native_seats and (not args.native or not args.paced or args.cold):
         parser.error('--native-seats requires --native --paced without --cold')
     if args.native_rtt_ms is not None and (not args.native_seats or not 0 <= args.native_rtt_ms <= 1000):
@@ -500,6 +504,7 @@ def main():
                    TABMP_PROBE_SMOOTH=str(int(args.smooth)),
                    TABMP_PROBE_VIEW=str(int(args.view_stream)),
                    TABMP_PROBE_NATIVE=str(int(args.native)),
+                   TABMP_PROBE_LEGACY_SLOTS=str(int(args.legacy_unbound_slots)),
                    TABMP_PROBE_NATIVE_SEATS=str(args.native_seats or 0),
                    TABMP_PROBE_RTT_MS=str(rtt_ms),
                    TABMP_PROBE_LIVE=str(len(seats)),

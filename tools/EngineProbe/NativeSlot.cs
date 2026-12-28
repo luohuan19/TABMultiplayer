@@ -76,9 +76,11 @@ internal static class NativeSlot
 
     internal static bool Matches(object command, HudSnapshot input)
     {
-        // Old recordings predate the binding. They still play against the
-        // original order sequence. A live client may not omit the identity.
-        if (ReplayClock.Benchmark && input.SlotTag == 0) return true;
+        // Modern journals include *rejected* clicks too. Replay the room's
+        // rejection instead of executing a previously unbound hire. Only
+        // explicit offline playback of pre-binding journals can opt out.
+        if (ReplayClock.Benchmark && input.SlotTag == 0 &&
+            Environment.GetEnvironmentVariable("TABMP_PROBE_LEGACY_SLOTS") == "1") return true;
         return Resolve(command, input.Selection, out uint tag, out ulong id) &&
                tag == input.SlotTag && id == input.SlotId;
     }

@@ -60,10 +60,28 @@ def prepare(root):
     # Reuse the normal bot's order builders, without running its co-op timers.
     bot = lab / 'TABMP.MP' / 'Bot.cs'
     text = bot.read_text(encoding='utf-8')
-    if text.count('public static class Bot\n') != 1:
+    declaration = 'public static class Bot\n{'
+    if text.count(declaration) != 1:
         raise ValueError('Expected one Bot declaration')
-    bot.write_text(text.replace('public static class Bot\n', 'public static partial class Bot\n'),
-                   encoding='utf-8')
+    # The headless seat queues Build and Train directly, bypassing the HUD
+    # capture path. Bind the chosen offer while the same command is selected.
+    # Keep QueueCommand so tests do not play local feedback or update the UI.
+    queue_hud = 's.QueueCommand(CmdKind.HudExecute, snap.Serialize());'
+    if text.count(queue_hud) != 2:
+        raise ValueError('Expected Bot.Build and Bot.Train HUD orders')
+    text = text.replace(queue_hud, 'if (!QueueProbeHud(s, cmd, snap)) return false;')
+    text = text.replace(declaration, '''public static partial class Bot
+{
+	private static bool QueueProbeHud(Session s, object cmd, HudSnapshot snap)
+	{
+		byte[] data = snap.Serialize();
+		if (ReplayClock.TestSeat && ReplayClock.NativeSeat && !NativeSlot.Bind(cmd, snap, ref data))
+			return false;
+		s.QueueCommand(CmdKind.HudExecute, data);
+		return true;
+	}
+''')
+    bot.write_text(text, encoding='utf-8')
 
     # Reuse the normal save loader and HUD builders. Streaming starts with no
     # recorded commands or hashes and releases only one completed tick at a time.

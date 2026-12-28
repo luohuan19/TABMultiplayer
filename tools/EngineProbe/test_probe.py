@@ -243,8 +243,23 @@ class IsolatedBuild(TestCase):
             deep = Path('TABMP.Sim/DeepState.cs')
             self.assertIn('ReplayClock.RestoringCheckpoint ?', (mod / deep).read_text())
             self.assertNotIn('ReplayClock', (root / 'mod/TABMP.LS2' / deep).read_text())
-            self.assertIn('partial class Bot', (mod / 'TABMP.MP/Bot.cs').read_text())
-            self.assertNotIn('partial class Bot', (root / 'mod/TABMP.LS2/TABMP.MP/Bot.cs').read_text())
+            bot = (mod / 'TABMP.MP/Bot.cs').read_text()
+            self.assertIn('partial class Bot', bot)
+            original_bot = (source / 'mod/TABMP.LS2/TABMP.MP/Bot.cs').read_text()
+            self.assertNotIn('partial class Bot', original_bot)
+            self.assertEqual((root / 'mod/TABMP.LS2/TABMP.MP/Bot.cs').read_text(), original_bot)
+            for method in ('Build', 'Train'):
+                action = bot.split('private static bool ' + method + '(', 1)[1].split('\n\t}', 1)[0]
+                self.assertIn('if (!QueueProbeHud(s, cmd, snap)) return false;', action)
+                self.assertNotIn('QueueCommand(', action)
+            submit = bot.split('private static bool QueueProbeHud(', 1)[1].split('\n\t}', 1)[0]
+            self.assertIn('byte[] data = snap.Serialize();', submit)
+            self.assertIn('if (ReplayClock.TestSeat && ReplayClock.NativeSeat && '
+                          '!NativeSlot.Bind(cmd, snap, ref data)) return false; '
+                          's.QueueCommand(CmdKind.HudExecute, data);', ' '.join(submit.split()))
+            self.assertNotIn('Feedback', submit)
+            self.assertNotIn('SubmitNativeHud', submit)
+            self.assertIn('s.QueueCommand(CmdKind.HudRightClick, snap.Serialize());', bot)
             self.assertEqual((mod / 'TABMP/Boot.cs').read_text(encoding='utf-8').count('ReplayClock.Install(cfg);'), 1)
             ref = ElementTree.parse(mod / 'TABMP.LS2.csproj').findtext('.//HintPath')
             self.assertEqual((mod / ref.replace('$(MSBuildThisFileDirectory)', '')).resolve(),

@@ -597,10 +597,17 @@ class Program
             byte[] fresh = plain;
             Check(NativeSlot.Bind(command, input, ref fresh) && Run(Request(fresh))[0] == null, "Fresh click rejected");
             Check(Run(Request(plain))[0] == NativeDispatch.SlotChanged, "Missing identity accepted");
+            const string legacy = "TABMP_PROBE_LEGACY_SLOTS";
+            Environment.SetEnvironmentVariable(legacy, null);
             ReplayClock.Benchmark = true;
+            Check(Run(Request(plain))[0] == NativeDispatch.SlotChanged && calls == before + 2,
+                  "Benchmark executed a click rejected by the live room");
+            Environment.SetEnvironmentVariable(legacy, "1");
             Check(Run(Request(plain))[0] == null, "Old recording rejected");
             Check(Run(Request(data))[0] == NativeDispatch.SlotChanged, "New recording dropped identity");
             ReplayClock.Benchmark = false;
+            Check(Run(Request(plain))[0] == NativeDispatch.SlotChanged, "Legacy flag affected a live room");
+            Environment.SetEnvironmentVariable(legacy, null);
             Replace(0);
             data = plain;
             Check(!NativeSlot.Bind(command, input, ref data) && ReferenceEquals(data, plain), "Empty slot submitted");

@@ -538,6 +538,18 @@ class BenchmarkTest(TestCase):
             with self.assertRaises(ValueError):
                 check_journal(order(payload=data), 2, native=True)
 
+    def test_unbound_slot_compatibility_is_explicit_and_native_only(self):
+        command = ['benchmark', str(self.root), str(self.world), str(self.root)]
+        flag = '--legacy-unbound-slots'
+        with patch('sys.argv', command + [flag]), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            main()
+        for options, expected in (([], '0'), (['--native'], '0'), (['--native', flag], '1')):
+            with self.subTest(options=options), patch('sys.argv', command + options), \
+                    patch.dict('os.environ', TABMP_PROBE_LEGACY_SLOTS='1'), \
+                    patch('benchmark.subprocess.run') as run, patch('benchmark.verify'), redirect_stdout(StringIO()):
+                main()
+                self.assertEqual(run.call_args.kwargs['env']['TABMP_PROBE_LEGACY_SLOTS'], expected)
+
     def test_native_journal_slot_identity_precedes_feedback(self):
         def snapshot(count=1, tag=b'BNS1', identity=0xffffffffffffffff, flag=1, keys=0x107):
             slot = struct.pack('<4sQ', tag, identity) if tag else b''
@@ -548,7 +560,7 @@ class BenchmarkTest(TestCase):
         expected = [(1, 1, 1, 1)]
         self.assertEqual(check_journal(plain, 2), expected)
         self.assertEqual(check_journal(plain, 2, native=True), expected)
-        for payload in (snapshot(0), snapshot(4096), snapshot(tag=b'GAR1')):
+        for payload in (snapshot(0), snapshot(4096), snapshot(tag=b'GAR1'), snapshot(tag=b'MRC1')):
             batch = order(kind=1, payload=payload)
             self.assertEqual(check_journal(batch, 2, native=True), expected)
             with self.assertRaises(ValueError):
@@ -559,6 +571,7 @@ class BenchmarkTest(TestCase):
         struct.pack_into('<f', invalid, 20, float('nan'))
         for index, payload in enumerate((
                 snapshot(4097), snapshot(0, b'GAR1'), snapshot(2, b'GAR1'), snapshot(tag=b'BNS2'),
+                snapshot(0, b'MRC1'), snapshot(2, b'MRC1'), snapshot(tag=b'MRC1', identity=0),
                 snapshot(identity=0), snapshot(flag=2), snapshot(keys=0x108), invalid,
                 snapshot()[:-1], snapshot() + b'\0', snapshot() + bytes(12))):
             with self.subTest(case=index), self.assertRaises(ValueError):
