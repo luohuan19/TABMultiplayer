@@ -164,7 +164,8 @@ public sealed partial class Session
                     // the management window stuck on "waiting" while paused.
                     if (emptyMarker != null) ClearEmptyMarker();
                     manual = requested && !behind;
-                    foreach (var peer in peers) peer.SaveHeartbeat(paused: true, manual: manual);
+                    foreach (var peer in peers)
+                        peer.SaveHeartbeat(paused: true, manual: manual, waitingForDisplay: behind && !requested);
                     heartbeat = elapsed.ElapsedMilliseconds + 1500;
                 }
                 Thread.Sleep(50);

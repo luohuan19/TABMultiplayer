@@ -15,14 +15,15 @@ internal sealed class ResumeStream : Stream
     // 180 unverified frames, up to six full HUD orders per frame, plus
     // control messages. History is allocated only for actively used seats.
     internal const int Capacity = 2 * 1024 * 1024;
-    const int GraceMs = RoomProbe.RecoveryGraceMs;
+    readonly int graceMs;
     readonly byte[] history;
     readonly PacketHistory packets;
     readonly int receiveCapacity;
     readonly object sending = new object();
     readonly object handoff = new object();
     readonly Func<int, Stream> dial;
-    readonly ManualResetEventSlim closed = new ManualResetEventSlim();
+    readonly CancellationTokenSource closing = new CancellationTokenSource();
+    bool Closed => closing.IsCancellationRequested;
     Stream current, candidate;
     byte[] tail;
     int tailIndex, restored;
@@ -67,8 +68,11 @@ internal sealed class ResumeStream : Stream
     }
 
     internal ResumeStream(Stream initial, Func<int, Stream> dial = null, bool native = false,
-                          bool sharedPackets = false)
+                          bool sharedPackets = false, int graceMs = RoomProbe.RecoveryGraceMs)
     {
+        if (graceMs <= 0 || graceMs > RoomProbe.RecoveryGraceMs)
+            throw new ArgumentOutOfRangeException(nameof(graceMs));
+        this.graceMs = graceMs;
         // Only the authority sends state payloads. A seat keeps the original
         // command/ACK ring even when receiving the larger downstream history.
         if (sharedPackets && native && dial == null) packets = new PacketHistory();
@@ -89,7 +93,7 @@ internal sealed class ResumeStream : Stream
     {
         lock (handoff)
         {
-            if (closed.IsSet || candidate != null || dial != null) return false;
+            if (Closed || candidate != null || dial != null) return false;
             candidate = replacement;
             Monitor.PulseAll(handoff);
             current.Dispose();
@@ -102,7 +106,7 @@ internal sealed class ResumeStream : Stream
         if (dial != null) return dial(Math.Min(remaining, 3000));
         lock (handoff)
         {
-            if (candidate == null && !closed.IsSet) Monitor.Wait(handoff, remaining);
+            if (candidate == null && !Closed) Monitor.Wait(handoff, remaining);
             Stream next = candidate;
             candidate = null;
             return next ?? throw new TimeoutException("Seat recovery expired");
@@ -144,7 +148,7 @@ internal sealed class ResumeStream : Stream
             throw new InvalidDataException("Room write outside history window");
         lock (sending)
         {
-            if (closed.IsSet) throw new ObjectDisposedException(nameof(ResumeStream));
+            if (Closed) throw new ObjectDisposedException(nameof(ResumeStream));
             if (packets != null) packets.Remember(buffer, written + count, tick);
             else
             {
@@ -159,15 +163,15 @@ internal sealed class ResumeStream : Stream
                 current.Write(buffer, offset, count);
                 if (terminal) terminalSent = true;
             }
-            catch (Exception ex) when (Interrupted(ex) && !closed.IsSet)
+            catch (Exception ex) when (Interrupted(ex) && !Closed)
             {
                 // The peer may have received a prefix of this write. Its
                 // consumed offset, never our TCP write status, decides replay.
                 var failed = current;
                 failed.Dispose();
-                while (failed == current && !closed.IsSet)
-                    if (!Monitor.Wait(sending, GraceMs + 5000)) throw new IOException("Room write recovery expired");
-                if (closed.IsSet) throw new IOException("Seat closed during recovery");
+                while (failed == current && !Closed)
+                    if (!Monitor.Wait(sending, graceMs + 5000)) throw new IOException("Room write recovery expired");
+                if (Closed) throw new IOException("Seat closed during recovery");
             }
         }
     }
@@ -182,7 +186,7 @@ internal sealed class ResumeStream : Stream
         var watch = Stopwatch.StartNew();
         byte[] probe = new byte[1];
         const int deadline = 95000; // The authority bounds its entire drain at 90 s.
-        while (!closed.IsSet && !terminalSent)
+        while (!Closed && !terminalSent)
         {
             int remaining = deadline - (int)watch.ElapsedMilliseconds;
             if (remaining <= 0) throw new TimeoutException("Final acknowledgement timeout");
@@ -198,16 +202,17 @@ internal sealed class ResumeStream : Stream
             // A successful write can overlap the peer's closing FIN. A
             // failed writer releases this lock while waiting for recovery.
             lock (sending)
-                if (closed.IsSet || terminalSent) return;
-            if (watch.ElapsedMilliseconds >= deadline) throw new TimeoutException("Final acknowledgement timeout");
-            Restore();
+                if (Closed || terminalSent) return;
+            remaining = deadline - (int)watch.ElapsedMilliseconds;
+            if (remaining <= 0) throw new TimeoutException("Final acknowledgement timeout");
+            Restore(Math.Min(remaining, graceMs));
         }
     }
 
     public override int Read(byte[] buffer, int offset, int count)
     {
         if (count == 0) return 0;
-        while (!closed.IsSet)
+        while (!Closed)
         {
             if (tail != null)
             {
@@ -223,27 +228,46 @@ internal sealed class ResumeStream : Stream
                 int n = current.Read(buffer, offset, count);
                 if (n > 0) { consumed += n; return n; }
             }
-            catch (Exception ex) when (Interrupted(ex) && !closed.IsSet) { }
-            if (closed.IsSet) break;
-            Restore();
+            catch (Exception ex) when (Interrupted(ex) && !Closed) { }
+            if (Closed) break;
+            Restore(graceMs);
         }
         return 0;
     }
 
-    void Restore()
+    static void CancelExchange(object state)
+    {
+        // A timer callback must not throw on a background thread.
+        try { ((Stream)state).Dispose(); }
+        catch (Exception) { }
+    }
+
+    void Restore(int budget)
     {
         recovering = true;
         var watch = Stopwatch.StartNew();
+        // Socket timeouts apply to individual reads and writes. A trickle
+        // must not keep the whole replay alive or indefinitely own sending.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+        deadline.CancelAfter(budget);
         current.Dispose();
-        while (!closed.IsSet && watch.ElapsedMilliseconds < GraceMs)
+        while (!deadline.IsCancellationRequested)
         {
             Stream next = null;
             try
             {
-                next = Next(GraceMs - (int)watch.ElapsedMilliseconds);
-                lock (sending)
+                int remaining = budget - (int)watch.ElapsedMilliseconds;
+                if (remaining <= 0) break;
+                next = Next(remaining);
+                remaining = budget - (int)watch.ElapsedMilliseconds;
+                if (remaining <= 0 || !Monitor.TryEnter(sending, remaining)) break;
+                try
                 {
-                    next.ReadTimeout = next.WriteTimeout = 3000;
+                    // Next has already removed this socket from candidate.
+                    // Register it while neither current nor candidate owns it.
+                    using var cancel = deadline.Token.Register(CancelExchange, next);
+                    if (deadline.IsCancellationRequested) break;
+                    next.ReadTimeout = next.WriteTimeout = Math.Min(remaining, 3000);
                     var writer = new BinaryWriter(next);
                     var reader = new BinaryReader(next);
                     writer.Write(consumed);
@@ -271,9 +295,13 @@ internal sealed class ResumeStream : Stream
                     if (dial == null) Replay();
                     next.ReadTimeout = timeout;
                     next.WriteTimeout = 10000;
+                    // Detach before publishing. A late timer must never
+                    // dispose the transport of a successful recovery.
+                    cancel.Dispose();
                     lock (handoff)
                     {
-                        if (closed.IsSet) throw new ObjectDisposedException(nameof(ResumeStream));
+                        if (Closed || deadline.IsCancellationRequested || watch.ElapsedMilliseconds >= budget)
+                            break;
                         tail = missing > 0 ? pending : null;
                         tailIndex = 0;
                         current = next;
@@ -286,10 +314,11 @@ internal sealed class ResumeStream : Stream
                     if (writingTerminal) terminalSent = true;
                     Monitor.PulseAll(sending);
                 }
+                finally { Monitor.Exit(sending); }
             }
-            catch (Exception ex) when (Interrupted(ex) && !closed.IsSet)
+            catch (Exception ex) when (Interrupted(ex) && !Closed)
             {
-                if (dial != null) closed.Wait(200);
+                if (dial != null) deadline.Token.WaitHandle.WaitOne(200);
                 continue;
             }
             finally { next?.Dispose(); }
@@ -303,9 +332,9 @@ internal sealed class ResumeStream : Stream
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && !closed.IsSet)
+        if (disposing && !Closed)
         {
-            closed.Set();
+            closing.Cancel();
             lock (handoff)
             {
                 candidate?.Dispose();

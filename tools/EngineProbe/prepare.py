@@ -461,7 +461,7 @@ def prepare(root):
 				''' + placement)
     prepare_power.apply(lab)
     prepare_paths.apply(lab / 'TABMP.Sim/Paths.cs')
-    prepare_deferred.apply(lab / 'TABMP.Sim/Deferred.cs')
+    prepare_deferred.apply(lab / 'TABMP.Sim/Deferred.cs', patches)
     prepare_enhancers.apply(lab / 'TABMP.Sim/Enhancers.cs')
 
     # The generic object reader only creates value types. The engine's AI

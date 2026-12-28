@@ -23,6 +23,7 @@ internal static class AuthorityWire
     // 15 MiB limit still wins for busy worlds or a large initial checkpoint.
     // Ordinary checksum peers retain their original six-second limit.
     internal const int NativeWindow = 60 * 30;
+    internal const int NativeIdleMs = NativeWindow * 1000 / 30 + 5000;
     internal const int StartAckMs = 15000;
     internal const int PendingLimit = 16;
     internal const int LobbyMs = 180000;
@@ -644,6 +645,8 @@ internal static class AuthorityWire
         readonly bool room;
         readonly int players;
         long ack = -1, published = -1, finishing;
+        long waitingAck = -1, waitingSince, restoredWait;
+        int waitingRecoveries;
         internal volatile bool FinishReceived;
         int duplicates, disposed;
         string failure;
@@ -769,10 +772,10 @@ internal static class AuthorityWire
                         (stream as ResumeStream)?.Retire(tick);
                     }
                     if (opening && tick == 1) stream.ReadTimeout = liveReadMs;
-                    if (Native && previous < 0)
+                    if (Native)
                     {
-                        // A first receipt and the lobby deadline must have
-                        // one winner. Never revive an expired generation.
+                        // A real receipt and a display deadline must have one
+                        // winner. Never revive an expired generation.
                         lock (inputGate)
                         {
                             if (Failure != null || ReturnExpired()) return;
@@ -905,11 +908,67 @@ internal static class AuthorityWire
             if (!QueueFrame(packet.ToArray(), true)) Fail("Frame queue full");
         }
 
-        internal void SaveHeartbeat(bool paused = false, bool manual = false)
+        // The socket reader answers heartbeats even if the foreground no
+        // longer applies frames. Only time waits for a *missing* frame ACK.
+        // A vote after the offer was applied has no time limit. Keep the
+        // same observation across the short bursts between automatic holds.
+        internal bool DisplayExpired(long now)
+        {
+            if (!Native || !room) return false;
+            lock (inputGate)
+            {
+                if (Failure != null) return true;
+                long seen = VerifiedTick;
+                if (seen < 0 || seen >= Interlocked.Read(ref published))
+                {
+                    waitingAck = -1; // The first ACK has its own deadline.
+                    return false;
+                }
+                if (waitingAck != seen)
+                {
+                    waitingAck = seen;
+                    waitingSince = now;
+                    waitingRecoveries = Recoveries;
+                    restoredWait = 0;
+                    return false;
+                }
+                long elapsed = now - waitingSince;
+                long idle = NativeIdleMs * Stopwatch.Frequency / 1000;
+                // Restore commits the new stream before its reader can apply
+                // a replayed ACK. Allow one short drain for this ACK position.
+                // Neither another recovery nor a heartbeat may renew it.
+                if (restoredWait == 0)
+                {
+                    long latestRestore = idle + RoomProbe.RecoveryGraceMs * Stopwatch.Frequency / 1000;
+                    if (Reconnecting)
+                    {
+                        if (elapsed < latestRestore) return false;
+                    }
+                    else
+                    {
+                        int restored = Recoveries;
+                        long drain = 5L * Stopwatch.Frequency;
+                        if (restored != waitingRecoveries && elapsed > idle - drain)
+                            restoredWait = Math.Min(elapsed, latestRestore) + drain;
+                        waitingRecoveries = restored;
+                    }
+                }
+                if (elapsed < Math.Max(idle, restoredWait)) return false;
+                Fail("Display acknowledgement timeout");
+                return true;
+            }
+        }
+
+        internal void SaveHeartbeat(bool paused = false, bool manual = false, bool waitingForDisplay = false)
         {
             if (Failure != null || ReturnExpired()) return;
             long latest = Interlocked.Read(ref published);
             if (!room || latest < 0 || latest >= limit - 1) return;
+            if (paused && !manual && waitingForDisplay)
+            {
+                if (DisplayExpired(Stopwatch.GetTimestamp())) return;
+            }
+            else Interlocked.Exchange(ref waitingAck, -1);
             if (!heartbeats.TryAdd(++voteSerial)) { Fail("Save reply timeout"); return; }
             using var packet = new MemoryStream();
             using var writer = new BinaryWriter(packet);
@@ -925,6 +984,7 @@ internal static class AuthorityWire
             if (!room || latest < 0 || latest >= limit - 1 ||
                 !ValidVoteWait(round, votedMask, activeMask, players) || (activeMask & (1 << (slot - 1))) == 0)
                 throw new InvalidDataException("Invalid voting heartbeat");
+            if (DisplayExpired(Stopwatch.GetTimestamp())) return;
             if (!heartbeats.TryAdd(++voteSerial)) { Fail("Voting reply timeout"); return; }
             using var packet = new MemoryStream();
             using var writer = new BinaryWriter(packet);

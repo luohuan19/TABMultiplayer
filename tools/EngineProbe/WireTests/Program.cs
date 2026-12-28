@@ -329,6 +329,123 @@ static partial class Program
         }
     }
 
+    // The network thread can keep replying while nothing is presented.
+    // Use real sockets and advance only the authority's idle observation.
+    static void StalledDisplay()
+    {
+        foreach (bool voting in new[] { false, true })
+        Pair((host, client) =>
+        {
+            using var peer = new Peer(host, 1, 0, room: true, players: 1, native: true);
+            peer.Start();
+            var writer = new BinaryWriter(client.GetStream());
+            uint serial = 0;
+            void Publish(long tick) => peer.Publish(tick, 42, NativePacket.Append(
+                Complete(tick, 42, new List<NetCommand>()), tick, 42, new byte[] { 1 }));
+            void Presented(long tick)
+            {
+                Ack(writer, tick, 42);
+                Require(SpinWait.SpinUntil(() => peer.VerifiedTick == tick, 3000));
+            }
+            void Reply()
+            {
+                Require(peer.PendingVoteReplies == 1);
+                VoteReply(writer, ++serial);
+                Require(SpinWait.SpinUntil(() => peer.PendingVoteReplies == 0, 3000));
+                Require(peer.Failure == null);
+            }
+            void Pulse()
+            {
+                if (voting) peer.VoteHeartbeat(1, 0, 1);
+                else peer.SaveHeartbeat(paused: true, waitingForDisplay: true);
+                Reply();
+            }
+            long Second() => System.Diagnostics.Stopwatch.Frequency;
+            long Now() => System.Diagnostics.Stopwatch.GetTimestamp();
+            Publish(0);
+            Presented(0);
+            Pulse();
+            Require(!peer.DisplayExpired(Now() + 3600 * Second())); // Considering a choice is not a stall.
+            Publish(1);
+            Publish(2);
+            Pulse();
+            Require(!peer.DisplayExpired(Now() + 60 * Second()));
+            Presented(1);
+            long later = Now() + 90 * Second();
+            Require(!peer.DisplayExpired(later)); // Real progress gives a new deadline.
+            Require(!peer.DisplayExpired(later + 64 * Second()));
+            peer.SaveHeartbeat(paused: true, manual: true);
+            Reply();
+            Require(!peer.DisplayExpired(later + 120 * Second()));
+            peer.SaveHeartbeat();
+            Reply();
+            Pulse();
+            long start = Now();
+            if (!voting) for (int i = 3; i <= 7; ++i) Publish(i);
+            Pulse();
+            Require(peer.VerifiedTick == 1 && peer.Failure == null);
+            Require(peer.DisplayExpired(start + 66 * Second()));
+            Require(peer.Failure == "Display acknowledgement timeout" && peer.VerifiedTick == 1);
+        });
+    }
+
+    static void RestoredDisplay()
+    {
+        foreach (bool progress in new[] { false, true })
+        Pair((host, client) => Pair((first, seat) => Pair((second, retry) =>
+        {
+            using var peer = new Peer(host, 1, 0, room: true, players: 1,
+                                      recoveryKey: Guid.NewGuid(), native: true);
+            peer.Start();
+            for (int tick = 0; tick <= 2; tick++)
+            {
+                var packet = NativePacket.Append(Complete(tick, 42, new List<NetCommand>()),
+                    tick, 42, new byte[] { 1 });
+                peer.Publish(tick, 42, packet);
+                client.GetStream().ReadExactly(new byte[packet.Length]);
+            }
+            void Present(TcpClient socket, long tick)
+            {
+                Ack(new BinaryWriter(socket.GetStream()), tick, 42);
+                Require(SpinWait.SpinUntil(() => peer.VerifiedTick == tick, 3000));
+            }
+            void Restore(TcpClient replacement, TcpClient desktop, int count, long during)
+            {
+                Require(peer.Reconnect(replacement));
+                var reader = new BinaryReader(desktop.GetStream());
+                long consumed = reader.ReadInt64(), written = reader.ReadInt64();
+                Require(peer.Reconnecting && !peer.DisplayExpired(during));
+                var writer = new BinaryWriter(desktop.GetStream());
+                writer.Write(written);
+                writer.Write(consumed);
+                Require(SpinWait.SpinUntil(() => !peer.Reconnecting && peer.Recoveries == count, 3000));
+            }
+            long secondTicks = System.Diagnostics.Stopwatch.Frequency;
+            long idle = NativeIdleMs * secondTicks / 1000;
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            Present(client, 0);
+            Require(!peer.DisplayExpired(start));
+            Restore(first, seat, 1, start + idle);
+            long restored = start + idle + secondTicks;
+            Require(!peer.DisplayExpired(restored));
+            Require(!peer.DisplayExpired(restored + 4 * secondTicks));
+            if (progress)
+            {
+                // Only a newly presented frame buys another grace period.
+                Present(seat, 1);
+                start = restored + 5 * secondTicks;
+                Require(!peer.DisplayExpired(start));
+                Restore(second, retry, 2, start + idle);
+                restored = start + idle + secondTicks;
+                Require(!peer.DisplayExpired(restored));
+            }
+            else Restore(second, retry, 2, restored + 4 * secondTicks);
+            Require(!peer.DisplayExpired(restored + 5 * secondTicks - 1));
+            Require(peer.DisplayExpired(restored + 5 * secondTicks));
+            Require(peer.Failure == "Display acknowledgement timeout");
+        })));
+    }
+
     // Real transport, synthetic empty ticks. The last socket never consumes a
     // byte. Exercise the hash ring wrap for the other five after its rejection.
     static void SixSeats()
@@ -436,6 +553,8 @@ static partial class Program
         SixSeatElections();
         RoomPasswordTests.Run();
         VoteHeartbeats();
+        StalledDisplay();
+        RestoredDisplay();
         DesktopSeats();
         var cmd = new NetCommand { Player = 1, Kind = 2, IssueTime = 1, Seq = 1, Data = new byte[69] };
         var orders = new List<NetCommand> { cmd };

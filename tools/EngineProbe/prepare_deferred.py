@@ -1,10 +1,21 @@
-"""Use a stable binary heap in the generated engine's deferred action queue."""
+"""Keep a stable deferred heap and honour next-frame posts during authority drains."""
 
 
-def apply(path):
+def apply(path, patches):
     text = path.read_text(encoding='utf-8')
+    hooks = patches.read_text(encoding='utf-8')
+    for action in ('a', 'method'):
+        old = f'Deferred.Add({action}, SimContext.Tick + 1);'
+        if hooks.count(old) != 1:
+            raise ValueError('Unexpected next-frame hook')
+        hooks = hooks.replace(old, f'Deferred.AddRelative({action}, 1L);')
+    old = 'Deferred.Add(action, SimContext.Tick + Math.Max(1L, (long)Math.Ceiling((double)delayMs / 33.333333333333336)));'
+    if hooks.count(old) != 2:
+        raise ValueError('Unexpected delay hooks')
+    hooks = hooks.replace(old, old.replace('Deferred.Add(action, SimContext.Tick + ', 'Deferred.AddRelative(action, '))
     enqueue = '_items.Add(new Item'
     anchor = 'private static void AddNow(Action a, long tick, bool visual)'
+    drain = 'public static void RunDue(long tick)'
     scan = '''Item item = default(Item);
 			int num = -1;
 			lock (_lock)
@@ -24,16 +35,53 @@ def apply(path):
 				}
 				_items.RemoveAt(num);
 			}'''
-    if text.count('_items') != 7 or any(text.count(x) != 1 for x in (anchor, enqueue, scan)):
+    if text.count('_items') != 7 or any(text.count(x) != 1 for x in (anchor, enqueue, scan, drain)):
         raise ValueError('Unexpected deferred queue implementation')
-    text = text.replace(enqueue, 'Push(new Item').replace(anchor, HEAP + anchor)
+    text = text.replace(enqueue, 'Push(new Item').replace(anchor, HEAP + RELATIVE + anchor)
+    text = text.replace(drain, DRAIN)
     text = text.replace(scan, '''Item item;
 			lock (_lock)
 			{
 				if (_items.Count == 0 || _items[0].Tick > tick) break;
 				item = Pop();
-			}''')
+			}
+			if (_drainingThrough.HasValue) _executing = item.Action;''')
     path.write_text(text, encoding='utf-8')
+    patches.write_text(hooks, encoding='utf-8')
+
+
+RELATIVE = '''// The pre-tick drain runs while SimContext.Tick still names the previous
+	// tick. Move only a callback posting itself for the next frame. Distinct
+	// actions chained from the same callback must retain their original order.
+	[ThreadStatic] private static long? _drainingThrough;
+	[ThreadStatic] private static Action _executing;
+
+	internal static void AddRelative(Action action, long delay)
+	{
+		long due = SimContext.Tick + delay;
+		if (delay == 1 && _drainingThrough is long through && due <= through && action == _executing)
+			due = checked(through + 1);
+		Add(action, due);
+	}
+
+	'''
+
+
+DRAIN = '''public static void RunDue(long tick)
+	{
+		if (!ReplayClock.Native || ReplayClock.Seat)
+		{
+			Drain(tick);
+			return;
+		}
+		long? outer = _drainingThrough;
+		Action caller = _executing;
+		_drainingThrough = outer.HasValue ? Math.Max(outer.Value, tick) : tick;
+		try { Drain(tick); }
+		finally { _drainingThrough = outer; _executing = caller; }
+	}
+
+	private static void Drain(long tick)'''
 
 
 HEAP = '''// Both mutations run under _lock. Only remove one action before

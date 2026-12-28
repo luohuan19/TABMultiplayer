@@ -69,8 +69,49 @@ static partial class Program
         })));
     }
 
+    static void RecoveryDeadlineChecks()
+    {
+        foreach (bool close in new[] { false, true })
+        Pair((original, client) => Pair((replacement, seat) =>
+        {
+            // The next socket is no longer queued, but it hasn't become
+            // current either. Both cancellation paths must wake its reader.
+            int commits = 0;
+            using var link = new ResumeStream(client.GetStream(), _ => seat.GetStream(),
+                native: true, graceMs: close ? 5000 : 500);
+            link.RecoveryCompleted += () => Interlocked.Increment(ref commits);
+            var response = new BinaryWriter(replacement.GetStream());
+            response.Write(0L);
+            response.Write(2048L);
+            response.Write((byte)1);
+            original.Client.Shutdown(SocketShutdown.Send);
+            var read = Task.Factory.StartNew(() =>
+            {
+                try { link.ReadByte(); return false; }
+                catch (IOException) { return true; }
+                catch (ObjectDisposedException) when (close) { return true; }
+            }, TaskCreationOptions.LongRunning);
+            var request = new BinaryReader(replacement.GetStream());
+            Require(request.ReadInt64() == 0 && request.ReadInt64() == 0);
+            if (close)
+                Require(Task.Run(link.Dispose).Wait(1500));
+            else
+            {
+                // Every read makes progress well inside the socket timeout.
+                // Only the deadline for the entire exchange can stop it.
+                for (int i = 0; i < 60 && !read.Wait(25); i++)
+                {
+                    try { response.Write((byte)2); }
+                    catch (IOException) { break; }
+                }
+            }
+            Require(read.Wait(500) && read.Result && commits == 0 && link.Restored == 0);
+        }));
+    }
+
     static void RecoveryChecks()
     {
+        RecoveryDeadlineChecks();
         RecoveryCommitChecks();
         var shared = SharedRoomOrders();
         // Neither reader has consumed a complete packet when both ends close.

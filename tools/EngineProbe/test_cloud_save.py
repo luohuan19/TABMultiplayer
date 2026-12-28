@@ -105,8 +105,10 @@ namespace TABMP.MP {
             public string Failure;
             public bool Reconnecting;
             public long VerifiedTick = 41;
-            public void SaveHeartbeat(bool paused=false, bool manual=false) {
+            public bool WaitingForDisplay;
+            public void SaveHeartbeat(bool paused=false, bool manual=false, bool waitingForDisplay=false) {
                 if (Failure != null) return;
+                WaitingForDisplay = waitingForDisplay;
                 Interlocked.Increment(ref Pulses);
                 if (paused) OnPause?.Invoke();
             }
@@ -341,6 +343,21 @@ namespace TABMP.MP {
             Directory.CreateDirectory(paused + ".tmp");
             AuthorityWire.Peer.OnPause = () => File.Delete(pause);
             Check(!Control() && !File.Exists(paused) && !File.Exists(pause), "lost pause control");
+
+            // A delayed seat may also be in a host-requested pause. Only
+            // the automatic hold is subject to the presentation deadline.
+            foreach (bool requested in new[]{false, true}) {
+                var delayed = new AuthorityWire.Peer { VerifiedTick = 0 };
+                if (requested) File.WriteAllText(pause, "1");
+                AuthorityWire.Peer.OnPause = () => {
+                    delayed.VerifiedTick = 100;
+                    File.Delete(pause);
+                };
+                Check(!session.ControlBoundary(session.game, 101, new[]{delayed}, Stopwatch.StartNew()) &&
+                    delayed.VerifiedTick == 100 && delayed.WaitingForDisplay == !requested,
+                    "wrong display deadline during pause");
+            }
+
             // The host can click finish during the last transport's recovery.
             // Expiry must keep the same request for the empty-room path.
             session.nativeReturns = new object();

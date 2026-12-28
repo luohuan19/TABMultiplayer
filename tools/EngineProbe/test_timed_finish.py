@@ -17,7 +17,8 @@ class TimerTest(TestCase):
         src = (HERE / 'AuthorityProbe.cs').read_text(encoding='utf-8')
         serve = src[src.index('    static int CloudTimer('):src.index('    void Follow(')]
         wire = (HERE / 'AuthorityWire.cs').read_text(encoding='utf-8')
-        window = next(line for line in wire.splitlines() if 'const int NativeWindow =' in line)
+        window = '\n'.join(line for line in wire.splitlines() if
+                           'const int NativeWindow =' in line or 'const int NativeIdleMs =' in line)
         with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'Program.cs').write_text(

@@ -533,7 +533,6 @@ public sealed partial class Session
             // ends. Allow its normal backlog at 30 TPS plus five seconds
             // to resume. Failed links leave immediately. Only a real ACK
             // resets this timer, and the whole drain remains bounded.
-            const int nativeIdleMs = AuthorityWire.NativeWindow * 1000 / 30 + 5000;
             var drain = Stopwatch.StartNew();
             long[] lastAck = new long[players], lastProgress = new long[players];
             bool Drained()
@@ -549,7 +548,7 @@ public sealed partial class Session
                         lastAck[i] = ack;
                         lastProgress[i] = now;
                     }
-                    if (nativeWorld != null && now - lastProgress[i] >= nativeIdleMs)
+                    if (nativeWorld != null && now - lastProgress[i] >= AuthorityWire.NativeIdleMs)
                     {
                         if (!Confirmed(peer)) peer.ExpireFinish();
                     }
