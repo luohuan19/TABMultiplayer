@@ -1,13 +1,13 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
-**[云端房间 v4.4.0 使用指南](docs/cloud-v4.zh-CN.md)** · 仅限 GOG 64 位 1.1.4 · 1～6 人共享基地 · 房间号和密码 · 本地存档续玩 · 断线重返
+**[云端房间 v4.4.1 使用指南](docs/cloud-v4.zh-CN.md)** · 仅限 GOG 64 位 1.1.4 · 1～6 人共享基地 · 房间号和密码 · 本地存档续玩 · 断线重返
 
-In Cloud Room v4.4.0, one game server runs the simulation for a shared colony. Each desktop runs the game's interface and
+In Cloud Room v4.4.1, one game server runs the simulation for a shared colony. Each desktop runs the game's interface and
 renders the incoming state. The host can start from a local save and download a new copy while play continues.
 With invitations enabled, teammates join with an eight-digit room number and password. Everyone needs the same build.
 See the [cloud build instructions](#云端房间整合包--cloud-room-build).
 
-v4.4.0 优化了四核服务器的单位更新、寻路缓存和线程调度，保留原有的请求顺序和随机序列。音效目录加载较晚时，客户端会重新查找缺失的武器、升级和逃兵音效。感染建筑重新显示时会恢复烟雾和色调。详见[尸潮回放与五席验证记录](docs/cloud-v4-validation.zh-CN.md)。
+v4.4.1 在四核服务器上并行试算同一目的地的长路线，保留原来的回调顺序，还修复了音效目录加载较晚时可能漏播的奇观建成提示音。五人一起玩前，建议先看[云端和原版的区别](docs/cloud-parity.zh-CN.md)，尤其是暂停排队、多人同时下令、投票和保存。另见[尸潮回放与五席验证记录](docs/cloud-v4-validation.zh-CN.md)。
 
 v4.3.3 优化云端建筑覆盖范围查询和尸潮中的位置更新编码，复用大帧的压缩缓冲区。中文启动器增加「导出五席记录…」，见[五台 Windows 电脑联机验收](docs/windows-five.zh-CN.md)。
 
@@ -35,7 +35,7 @@ the internet or a LAN.
 > **Unofficial.** This mod is not made, affiliated with or endorsed by Numantian Games. "They Are Billions" is a
 > trademark of Numantian Games.
 >
-> **You need your own copy of the game.** Cloud Room v4.4.0 requires the 64-bit GOG 1.1.4 build on the server and on each
+> **You need your own copy of the game.** Cloud Room v4.4.1 requires the 64-bit GOG 1.1.4 build on the server and on each
 > player's PC. The regular lobby supports both GOG 1.1.4 and Steam. The mod contains none of the game's code or files.
 
 ## Regular lobby features
@@ -55,7 +55,7 @@ This mod adds co-op multiplayer functionality to They Are Billions.
 
 ## 普通大厅安装与联机 / Installing and playing in the regular lobby
 
-「网络模式 → 中心服务器同步」使用普通大厅的 NetBird 中继。要让服务器运行游戏并使用 8 位房间号，请看[云端房间 v4.4.0 使用指南](docs/cloud-v4.zh-CN.md)。
+「网络模式 → 中心服务器同步」使用普通大厅的 NetBird 中继。要让服务器运行游戏并使用 8 位房间号，请看[云端房间 v4.4.1 使用指南](docs/cloud-v4.zh-CN.md)。
 
 中文版直接双击 `They Are Billions Unofficial Multiplayer Mod.exe`。5～6 人共享基地时，建议先用“常规修复”和 3 帧输入延迟做对照。初次试用请用存档副本。选择“网络模式 → 中心服务器同步”可通过 NetBird 联机。房主从“打开服务端目录”取得 `server/TABMP-server.zip`，在云主机部署一次后，用启动器测试连接并开房。详见[中心服务器说明](relay/README.md)。
 
@@ -174,7 +174,7 @@ sharing invitations, the lobby, the hidden helper and in-game status.
 
 构建机需另装 Python 3.9 或更高版本。Windows 玩家完整解压 `dist/TABMP-<version>-cloud.zip` 后，运行根目录的启动器，点击「云端房间」。玩家无需安装 Python。普通联机和 NetBird 中继继续使用根目录的 Mod，云端房间单独使用 `CloudRoom/` 中的程序。请保留这个子目录。
 
-**[v4.4.0 云端房间](docs/cloud-v4.zh-CN.md)支持 1～6 人共享基地。** 所有人都需安装 GOG 64 位 1.1.4。房主需启用 Windows OpenSSH 客户端，核对并信任服务器指纹，配置可免交互登录的 SSH 别名。房主选「房主开房与存档」，在服务器新建地图或载入本地存档。开房后点「加入房间」，在新窗口沿用预选的公网直连和 1 号席位，确认游戏目录后再点一次「加入房间」。多人房在开房前选择一种邀请方式。
+**[v4.4.1 云端房间](docs/cloud-v4.zh-CN.md)支持 1～6 人共享基地。** 所有人都需安装 GOG 64 位 1.1.4。房主需启用 Windows OpenSSH 客户端，核对并信任服务器指纹，配置可免交互登录的 SSH 别名。房主选「房主开房与存档」，在服务器新建地图或载入本地存档。开房后点「加入房间」，在新窗口沿用预选的公网直连和 1 号席位，确认游戏目录后再点一次「加入房间」。多人房在开房前选择一种邀请方式。
 
 | 房主 | 队友在「云端房间」的操作 |
 | --- | --- |
@@ -187,7 +187,7 @@ sharing invitations, the lobby, the hidden helper and in-game status.
 
 云端运行一个 GOG 引擎，玩家本机加载原游戏画面和操作界面。按 `Ctrl+Shift+I` 查看画面 FPS、客户端收到并应用的 TPS 和往返延迟。建议五六人先用标准面积，原版速度目标为 30 TPS，地图规模和后期尸潮仍会影响模拟速度。独立基地继续使用原联机大厅。
 
-服务器需部署 `tabmp-check/tools/cloud-host-v440.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#中文启动器开房)。
+服务器需部署 `tabmp-check/tools/cloud-host-v441.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#中文启动器开房)。
 
 | Build | Windows PowerShell | Linux |
 | --- | --- | --- |

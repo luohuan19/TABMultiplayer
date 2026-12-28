@@ -121,6 +121,7 @@ public sealed partial class Session
         if (AuthorityBenchmark.RoomTiming) Log.Info("BENCH ROOM TIMING periodicSnapshots=0");
         double due = 0;
         var pacing = AuthorityBenchmark.Smooth ? new AuthorityPacing() : null;
+        if (ReplayClock.Native) FireClock.Begin(_recDir, _runDir);
         var clock = Stopwatch.StartNew();
         for (int i = 0; i < limit; i++)
         {
@@ -153,6 +154,8 @@ public sealed partial class Session
             if (i == 0 && paced != 0) due = clock.Elapsed.TotalMilliseconds + 1000.0 / 30;
         }
         clock.Stop();
+        if (ReplayClock.Native) FireClock.Finish();
+        Paths.ReportRoutes();
         if (fanout != null)
         {
             fanout.Finish();

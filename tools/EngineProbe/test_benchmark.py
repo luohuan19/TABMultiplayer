@@ -499,6 +499,59 @@ class BenchmarkTest(TestCase):
         with self.assertRaises(FileNotFoundError):
             prepare(self.world, work)
 
+    def test_native_fire_clock_follows_commands_and_is_optional(self):
+        work = self.root / 'work'
+        work.mkdir()
+        name = 'fire-clock.bin'
+        (self.world / name).write_bytes(b'not beside commands')
+        prepare(self.world, work, native=True)
+        self.assertFalse((work / name).exists())
+        source = self.journal / name
+        source.write_bytes(b'\x00\xff\r\n')
+        prepare(self.world, work)
+        self.assertFalse((work / name).exists())
+        prepare(self.world, work, native=True)
+        self.assertEqual((work / name).read_bytes(), source.read_bytes())
+        self.assertFalse((work / name).samefile(source))
+
+    def test_flat_native_fire_clock_size_bounds(self):
+        work = self.root / 'work'
+        work.mkdir()
+        for item in self.journal.iterdir():
+            item.rename(self.world / item.name)
+        source = self.world / 'fire-clock.bin'
+        target = work / source.name
+        for length in (0, 8 * 1024 * 1024):
+            with source.open('wb') as stream:
+                stream.truncate(length)
+            prepare(self.world, work, native=True)
+            self.assertEqual(target.read_bytes(), source.read_bytes())
+            target.unlink()
+        with source.open('ab') as stream:
+            stream.write(b'x')
+        with self.assertRaisesRegex(ValueError, 'fire-clock.bin'):
+            prepare(self.world, work, native=True)
+        prepare(self.world, work)
+        self.assertFalse(target.exists())
+
+    def test_native_fire_clock_rejects_links_and_directories(self):
+        work = self.root / 'work'
+        work.mkdir()
+        clock = self.journal / 'fire-clock.bin'
+        for kind in ('symlink', 'dangling', 'hardlink', 'directory'):
+            with self.subTest(kind=kind):
+                if kind == 'directory':
+                    clock.mkdir()
+                elif kind == 'hardlink':
+                    clock.hardlink_to(self.journal / 'commands.bin')
+                else:
+                    clock.symlink_to('commands.bin' if kind == 'symlink' else 'missing')
+                with self.assertRaisesRegex(ValueError, 'fire-clock.bin'):
+                    prepare(self.world, work, native=True)
+                self.assertFalse((work / clock.name).exists())
+                if kind != 'directory':
+                    clock.unlink()
+
     def test_native_room_orders_remain_in_the_verified_journal(self):
         identity = '游侠'.encode()
         cancel = struct.pack('<QiB', 41, 0, len(identity)) + identity

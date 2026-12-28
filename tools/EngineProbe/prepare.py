@@ -51,10 +51,10 @@ def prepare(root):
                  'DesktopSeat', 'SeatConnection', 'EdgeRepairStream', 'RoomProbe', 'MayorBallot', 'RoomMayors',
                  'CloudImport', 'CloudSave', 'RoomPassword', 'ResumeStream', 'FrozenStats', 'FrozenDisplay',
                  'NativePacket', 'NativeColony', 'NativeVisual', 'NativeInfection', 'NativeGrid', 'NativeOrders', 'NativeOrderBinding', 'NativeSlot',
-                 'NativeEvents', 'NativeEffects', 'NativeEnd', 'NativeReturns', 'NativeRecall',
+                 'NativeEvents', 'NativeEffects', 'NativeEnd', 'NativeReturns', 'NativeRecall', 'RouteBatch',
                  'NativeAnimation', 'NativeCamera', 'NativePlayTest', 'NativeMayors', 'NativeWorld', 'NativeDecode', 'NativePacing', 'NativeSeat', 'NativeRecovery',
                  'NativeSelection', 'NativeSupply', 'NativeMinimap', 'NativeArmyCounters', 'NativeSocial', 'NativeParticipants', 'NativePreferences',
-                 'NativeFanout', 'NativeWarnings', 'NativeFire', 'NativePower', 'NativeGarrison', 'CloudSnapshot'):
+                 'NativeFanout', 'NativeWarnings', 'NativeFire', 'FireClock', 'NativePower', 'NativeGarrison', 'CloudSnapshot'):
         shutil.copyfile(root / 'tools' / 'EngineProbe' / f'{name}.cs', lab / f'{name}.cs')
 
     # Reuse the normal bot's order builders, without running its co-op timers.
@@ -479,6 +479,7 @@ def prepare(root):
 				''' + placement)
     prepare_power.apply(lab)
     prepare_paths.apply(lab / 'TABMP.Sim/Paths.cs')
+    prepare_paths.install_batches(lab / 'TABMP.Sim/Paths.cs')
     prepare_deferred.apply(lab / 'TABMP.Sim/Deferred.cs', patches)
     prepare_enhancers.apply(lab / 'TABMP.Sim/Enhancers.cs')
 

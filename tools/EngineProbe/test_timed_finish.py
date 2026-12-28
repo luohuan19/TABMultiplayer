@@ -77,6 +77,7 @@ class Session {
         public string Report = "";
         public void Observe(long tick, bool physics, bool orders, double duration) {}
     }
+    static class Paths { public static void ReportRoutes() {} }
     static class AuthorityBenchmark { public static int Workers => 1; public static bool Smooth => false; }
     static class Driver { public static bool AuthorityPhysicsDue(long tick) => false; }
     static class EndGame { public static bool Active => false; }

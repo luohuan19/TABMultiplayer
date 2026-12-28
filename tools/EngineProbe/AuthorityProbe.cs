@@ -41,6 +41,7 @@ public sealed partial class Session
         if (PlayerRoom && ReplayClock.Native) NativeColony.PublishOpening(_recDir);
         byte[] initial = StartingWorld(loaded);
         if (ReplayClock.Native) nativeWorld = new NativeWorld(game, loaded, true);
+        if (slot == 0 && ReplayClock.Native && limit != 0) FireClock.Begin(null, _runDir);
         Log.Info($"AUTH READY slot={slot} players={players} start={loaded.Hash:X16}");
         Log.Info($"AUTH ENGINE slot={slot} optimized={ReplayClock.Optimize} workers={AuthorityBenchmark.Workers}");
         try
@@ -63,6 +64,7 @@ public sealed partial class Session
             return;
         }
 
+        if (slot == 0 && ReplayClock.Native) FireClock.Finish();
         NullPlatform.Report();
         ProbeRecording.Replayed(this);
         _w.Flush();
@@ -526,6 +528,7 @@ public sealed partial class Session
             nativeReturns?.StopReturns();
             ReportElapsed(clock, limit);
             if (nativeWorld != null) Log.Info("NATIVE SOURCE " + nativeWorld.Summary);
+            Paths.ReportRoutes();
             if (play != null) Log.Info("NATIVE PLAY done " + play.Summary);
             if (pacing != null) Log.Info(pacing.Report);
             // The final drain is outside the measured simulation. A lost seat

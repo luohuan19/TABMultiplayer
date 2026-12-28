@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 from tempfile import mkdtemp
@@ -24,6 +25,7 @@ HUD_SLOT = struct.Struct('<4sQ')
 LIVE_MODES = ('clean', 'stall', 'drop', 'corrupt', 'disconnect')
 LIVE_FIELDS = ['seat', 'frames', 'keys', 'skipped', 'final', 'count', 'hash', 'bytes', 'max_queue',
                'connections', 'nacks']
+FIRE_CLOCK_LIMIT = 8 * 1024 * 1024
 
 
 def check_journal(data, ticks, *, native=False):
@@ -73,6 +75,26 @@ def check_journal(data, ticks, *, native=False):
     return events
 
 
+def copy_fire_clock(journal, work):
+    # Older recordings have no fire schedule. The engine validates its contents.
+    path = journal / 'fire-clock.bin'
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if (journal.is_symlink() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_size > FIRE_CLOCK_LIMIT):
+        raise ValueError('Invalid fire-clock.bin (expected a regular file, no links, at most 8 MiB)')
+    with path.open('rb') as source:
+        if not os.path.samestat(info, os.fstat(source.fileno())):
+            raise ValueError('Replaced fire-clock.bin')
+        data = source.read(info.st_size + 1)
+    if len(data) != info.st_size:
+        raise ValueError('Changed fire-clock.bin size')
+    with (work / path.name).open('xb') as target:
+        target.write(data)
+
+
 def prepare(source, work, *, native=False):
     # An authority world has the start files at the top and the journal
     # in its replay directory. Also accept a single, flattened fixture.
@@ -94,6 +116,8 @@ def prepare(source, work, *, native=False):
     snapshot(final)
     data = (journal / 'commands.bin').read_bytes()
     events = check_journal(data, ticks, native=native)
+    if native:
+        copy_fire_clock(journal, work)
     # Keep the final snapshot out of the engine input.
     for name in START:
         shutil.copyfile(source / name, work / name)

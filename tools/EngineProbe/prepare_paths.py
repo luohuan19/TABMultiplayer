@@ -38,6 +38,19 @@ def apply(path):
     path.write_text(_cache(source), encoding='utf-8')
 
 
+def install_batches(path):
+    # Leave the live cache lookup, insertion and callback on the coordinator.
+    source = path.read_text(encoding='utf-8')
+    call = ('DXWorldGrid.FindPath(pr.CellSize, pf, pr.Origin, pr.Destiny, '
+            'pr.Mask, pr.NearPath, pr.MaxNodes, pr.UseCache)')
+    source = _replace(source, 'pr.Path = ' + call + ';', 'pr.Path = SearchRoute(pr, pf);')
+    begin = 'public static void Process()\n\t{'
+    source = _replace(source, begin, begin + '\n\t\tClearRoutes();')
+    reset = 'private static void ResetFinders()\n\t{'
+    source = _replace(source, reset, reset + '\n\t\tClearRoutes();\n\t\tcopy = null;')
+    path.write_text(source, encoding='utf-8')
+
+
 def _cache(source):
     request = 'DXWorldGrid.PathFindingRequest'
     field = f'private static readonly LinkedList<{request}> _cache = new LinkedList<{request}>();'

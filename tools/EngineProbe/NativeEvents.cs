@@ -67,6 +67,7 @@ internal sealed class NativeEvents
     readonly bool publishing;
     readonly Queue<Item> pending = new Queue<Item>();
     readonly List<Item> received = new List<Item>();
+    readonly Queue<Item> wonderCues = new();
     Dictionary<ulong, string> names = new(), ui = new(), voices = new();
     bool provisionalEffects = true;
     readonly long[] checkCatalogAt = new long[(int)Kind.Desertion + 1];
@@ -656,14 +657,16 @@ internal sealed class NativeEvents
         if (r.BaseStream.Position != r.BaseStream.Length) throw new InvalidDataException("Unexpected event data");
         if (tick <= last) return;
         last = tick;
-        if (count == 0) { Report(tick); return; }
+        int retries = tick >= checkCatalogAt[(int)Kind.Veteran] ? wonderCues.Count : 0;
+        if (count == 0 && retries == 0) { Report(tick); return; }
         SimContext.EnterVisual();
         try
         {
-            foreach (var e in received)
+            for (int i = 0; i < retries + count; i++)
             {
+                var e = i < retries ? wonderCues.Dequeue() : received[i - retries];
                 if (e.Positional) positional++;
-                try { Play(e); }
+                try { Play(e, i < retries); }
                 catch (Exception ex)
                 {
                     var error = ex.InnerException ?? ex;
@@ -713,9 +716,9 @@ internal sealed class NativeEvents
         finally { SimContext.ExitVisual(); }
     }
 
-    void Play(Item e)
+    void Play(Item e, bool retryCue)
     {
-        if (e.Code == Kind.Wonder) { ShowWonder(e); return; }
+        if (e.Code == Kind.Wonder) { ShowWonder(e, retryCue); return; }
         if (e.Cell.HasValue && !DXWorldGrid.ExistCell(e.Cell.Value)) { unavailable++; return; }
         if (e.Code == Kind.Alert)
         {
@@ -846,11 +849,11 @@ internal sealed class NativeEvents
         }
     }
 
-    void ShowWonder(Item e)
+    void ShowWonder(Item e, bool retryCue)
     {
         if (!DXProject.Current.EntityTemplates.TryGetValue(e.Model, out var model) ||
             model?.ID != e.Model || model.ClassType != Wonder.Types[e.Number]) { unavailable++; return; }
-        string line = WonderText.Local(e, model);
+        string line = retryCue ? null : WonderText.Local(e, model);
         if (line != null)
         {
             // The normal completion notice and its map location arrive
@@ -866,22 +869,37 @@ internal sealed class NativeEvents
             }
         }
         if (e.Single == 0) return;
-        if (!ui.TryGetValue(e.Single, out var file))
+        // A completion is emitted only once. Share the Interface scan budget
+        // with promotions and allow one retry, even on an otherwise idle tick.
+        // The notification itself is never repeated or saved in a checkpoint.
+        if (!FindCue(e.Single, out var file))
         {
-            // Named interface sounds can omit an extension in the request
-            // while the local catalog lists files. Never guess between
-            // ambiguous entries or take a path from the network.
-            foreach (string leaf in ui.Values)
+            var before = ui;
+            if (last >= checkCatalogAt[(int)Kind.Veteran]) ResolveBank(Kind.Veteran);
+            if (ReferenceEquals(before, ui) || !FindCue(e.Single, out file))
             {
-                int dot = leaf?.LastIndexOf('.') ?? -1;
-                if (dot < 1 || Id(leaf.Substring(0, dot)) != e.Single) continue;
-                if (file != null) return;
-                file = leaf;
+                if (!retryCue && wonderCues.Count < WonderTypes.Length) wonderCues.Enqueue(e);
+                return;
             }
         }
         if (file == null) return;
         G.M("Class51::method_24").Invoke(Sounds.GetValue(null), new object[] { Interface, file, false });
         effects++;
+    }
+
+    // The game may omit a file extension. A known ambiguous name is final
+    // (true with null), never a reason to guess between local files.
+    bool FindCue(ulong id, out string file)
+    {
+        if (ui.TryGetValue(id, out file)) return true;
+        foreach (string leaf in ui.Values)
+        {
+            int dot = leaf?.LastIndexOf('.') ?? -1;
+            if (dot < 1 || Id(leaf.Substring(0, dot)) != id) continue;
+            if (file != null) { file = null; return true; }
+            file = leaf;
+        }
+        return file != null;
     }
 
     // The original entity wrapper centres on the unit's current cell and

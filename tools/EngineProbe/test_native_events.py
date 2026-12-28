@@ -642,6 +642,62 @@ class Tests
         Receive(returning, 2, Send(source, 2));
         Check(Player.Seen.SequenceEqual(new[] { "Academy · +100 XP" }), "duplicate notice");
         Player.Seen.Clear();
+
+        // The completion cue fires once. An Interface scan for a promotion
+        // shares its budget with the wonder, even across empty batches.
+        Player.dictionary_2 = new() { ["Effects"] = new() { "Finish.ogg" } };
+        var late = new NativeEvents(false);
+        int initial = G.CatalogLookups;
+        Player.dictionary_2["Sounds/Interface"] = new() { "Level.ogg" };
+        var promoted = typeof(NativeEvents).GetMethod("Promoted", G.All)
+            .CreateDelegate<Action<object,List<string>>>();
+        Player.Mixed.Clear();
+        SimContext.InSim = true;
+        Player.class51_0.method_41(promoted, new() { "Level.ogg" });
+        SimContext.InSim = false;
+        current = Open(real);
+        Cue("Finish");
+        Close(current);
+        var first = Send(source, 3);
+        Receive(late, 3, first);
+        Receive(late, 3, first);
+        Check(G.CatalogLookups == initial + 1 && Player.Seen.SequenceEqual(
+            new[] { "InterfaceLevel.ogg", "Academy · +100 XP" }), "early, cross-bank or duplicate wonder");
+        var cooldown = Player.Mixed.Single();
+        Player.Seen.Clear();
+        Player.dictionary_2["Sounds/Interface"].Add("Finish.ogg");
+        for (int i = 4; i < 33; i++) Receive(late, i, Send(source, i));
+        Check(G.CatalogLookups == initial + 1 && Player.Seen.Count == 0, "polled during shared cooldown");
+        var due = Send(source, 33);
+        Receive(late, 33, due);
+        Receive(late, 33, due);
+        Check(G.CatalogLookups == initial + 2 && Player.Seen.SequenceEqual(new[] { "cue:Finish.ogg" }),
+            "one-shot cue lost on empty frame or notification repeated");
+        Player.Seen.Clear();
+        for (int i = 34; i < 63; i++) Receive(late, i, Send(source, i));
+        Player.dictionary_2["Sounds/Interface"].AddRange(new[] { "New.wav", "Two.wav", "Two.ogg" });
+        foreach (string name in new[] { "New.wav", "Two", "Missing" })
+        {
+            current = Open(real);
+            Cue(name);
+            Close(current);
+        }
+        SimContext.InSim = true;
+        Player.class51_0.method_41(promoted, new() { "Level.ogg" });
+        SimContext.InSim = false;
+        Receive(late, 63, Send(source, 63));
+        Check(G.CatalogLookups == initial + 3 && ReferenceEquals(cooldown, Player.Mixed.Last()) &&
+            Player.Seen.SequenceEqual(new[] { "Academy · +100 XP", "cue:New.wav", "Academy · +100 XP",
+                "Academy · +100 XP", "InterfaceLevel.ogg" }), "late exact cue, ambiguous name or mixer reset");
+        Player.Seen.Clear();
+        for (int i = 64; i <= 125; i++)
+        {
+            if (i == 94) Player.dictionary_2["Sounds/Interface"].Add("Missing.wav");
+            Receive(late, i, Send(source, i));
+        }
+        Check(G.CatalogLookups == initial + 4 && Player.Seen.Count == 0 && !SimContext.Visual,
+            "missing cue kept polling or replayed a stale celebration");
+        Player.dictionary_2 = null;
         academy.ClassType = typeof(TheCrystalPalace);
         Receive(returning, 3, next);
         Check(Player.Seen.Count == 0 && created == Wonder.Created && !SimContext.Visual,
