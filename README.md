@@ -181,7 +181,7 @@ sharing invitations, the lobby, the hidden helper and in-game status.
 
 云端运行一个 GOG 引擎，玩家本机加载原游戏画面和操作界面。按 `Ctrl+Shift+I` 查看画面 FPS、客户端收到并应用的 TPS 和往返延迟。建议五六人先用标准面积，原版速度目标为 30 TPS，地图规模和后期尸潮仍会影响模拟速度。独立基地继续使用原联机大厅。
 
-服务器需部署 `tabmp-check/tools/cloud-host-v431.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#v43-中文启动器开房)。
+服务器需部署 `tabmp-check/tools/cloud-host-v431.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#中文启动器开房)。
 
 | Build | Windows PowerShell | Linux |
 | --- | --- | --- |
@@ -193,6 +193,15 @@ The source build also writes `dist/TABMP-<version>-cloud-room.zip`. Use that exa
 For an existing room server, supply its trusted room ZIP with the second command. The build checks the
 file list and SHA256SUMS before copying the payload. Keep game files, private seats and SSH keys separate.
 Omit both options for the regular build without Python.
+
+#### 更换开发机
+
+只迁移开发环境时，权威节点、分发节点和玩家存档可以留在原处。无需停房、重新生成房间身份或覆盖线上文件。
+
+1. 在旧机记录 `git rev-parse HEAD`，推送要共享的提交。用 `git bundle create TABMultiplayer.bundle --branches --tags HEAD` 私下保留本地分支和标签。未提交的改动和被忽略的文件需要另存。
+2. 将同一批次的客户端 ZIP、房间 ZIP、部署脚本和校验值一起备份。房间号配置可从已核验的整合包取回 `CloudRoom/RoomServer.txt`。使用分发节点时，将 `CloudRoom/RoomEntry.txt` 中的地址填入 [`TABMP_ROOM_ENTRY_PUBLIC`](docs/cloud-v4-edge.zh-CN.md#让队友通过分发机领取席位)。
+3. 在新机从远端或备份克隆，核对提交后运行 `git fsck --full`，校验整合包和房间包。需要管理服务器时，单独授权新机的 SSH 公钥。私钥、登录凭据和游戏文件请留在仓库及迁移包之外。
+4. 继续使用现有房间时，沿用配套程序。需要重新构建时，按上文准备游戏引用，先在隔离目录测试。即使版本号相同，重新编译的模块也可能无法通过现有房间的入场校验。
 
 ### Layout
 
