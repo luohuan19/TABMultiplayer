@@ -1,4 +1,4 @@
-"""Compile the existing coverage getters once, never memoize game state."""
+"""Compile coverage getters and reuse identical GOG geometry calculations."""
 
 
 def apply(path):
@@ -52,9 +52,44 @@ FAST = '''
 		}
 	}
 
-	// Bind the methods once, not their results. The current level, coverage
-	// list and rectangles may change even between consecutive calls. A typed
-	// foreach avoids boxing List<T>.Enumerator and retains its version checks.
+	// The checked GOG getter converts the current centre and size to a
+	// cell rectangle, then expands it by a margin or a positive radius.
+	// Compare those inputs on every visit. Never retain an entity, list,
+	// resource value or membership decision, even within one stats pass.
+	private struct Geometry
+	{
+		internal PointF Position;
+		internal SizeF Size;
+		internal int Margin;
+		internal Rectangle Value;
+		internal bool Valid;
+	}
+	[ThreadStatic] private static Geometry[] _geometry;
+
+	private static Func<T, int> BindMargin<T>()
+	{
+		if (Environment.GetEnvironmentVariable("TABMP_PROBE_GEOMETRY") != "1" ||
+			ModInfo.Build?.Id != "gog" || ModInfo.Build.Md5 != ModInfo.ExpectedExeMd5) return null;
+		try
+		{
+			var read = G.M("ZX.Entities.ZXEntity::method_22");
+			var item = Expression.Parameter(typeof(T));
+			var settings = Expression.Variable(read.ReturnType);
+			var enabled = Expression.Property(settings, "CanEnhanceNearBuildings");
+			var margin = Expression.Property(settings, "SameBuildingMargin");
+			var radius = Expression.Property(settings, "ResourceCollectionRadius");
+			var positive = Expression.Call(typeof(Math), "Max", null, radius, Expression.Constant(0));
+			var body = Expression.Block(new[] { settings },
+				Expression.Assign(settings, Expression.Call(item, read)),
+				Expression.Condition(enabled, margin, positive));
+			var result = Expression.Lambda<Func<T, int>>(body, item).Compile();
+			Log.Info("COVERAGE geometry enabled");
+			return result;
+		}
+		catch (Exception) { return null; }
+	}
+
+	// Keep list order, version checks, and a fresh result for every call.
 	private static Func<object, IList> TypedCoverage<TState, T>() where TState : class where T : class
 	{
 		var level = (Func<TState>)Hud.LevelStateCurrent.CreateDelegate(typeof(Func<TState>));
@@ -62,15 +97,36 @@ FAST = '''
 		var cell = (Func<DXEntity, Rectangle>)_cellArea.GetGetMethod(true)
 			.CreateDelegate(typeof(Func<DXEntity, Rectangle>));
 		var area = (Func<T, Rectangle>)_enhArea.GetGetMethod(true).CreateDelegate(typeof(Func<T, Rectangle>));
+		var margin = BindMargin<T>();
 		return target =>
 		{
 			var state = level();
 			var result = new List<T>();
 			if (state == null || !(current(state) is List<T> items)) return result;
 			Rectangle rect = cell((DXEntity)target);
+			var cache = margin == null ? null : (_geometry ??= new Geometry[128]);
+			int slot = 0;
 			foreach (T item in items)
 			{
-				if (item == null || !area(item).Contains(rect)) continue;
+				if (item == null) continue;
+				Rectangle bounds;
+				if (cache == null || slot >= cache.Length) bounds = area(item);
+				else
+				{
+					ref Geometry last = ref cache[slot++];
+					var entity = (DXEntity)(object)item;
+					PointF p = entity.Position;
+					SizeF s = entity.Size;
+					int distance = margin(item);
+					if (last.Valid && last.Position == p && last.Size == s && last.Margin == distance)
+						bounds = last.Value;
+					else
+					{
+						bounds = area(item);
+						last = new Geometry { Position = p, Size = s, Margin = distance, Value = bounds, Valid = true };
+					}
+				}
+				if (!bounds.Contains(rect)) continue;
 				int i = 0;
 				while (i < result.Count && result[i].GetType() != item.GetType()) i++;
 				if (i == result.Count) result.Add(item);

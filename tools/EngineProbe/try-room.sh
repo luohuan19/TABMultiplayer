@@ -7,9 +7,9 @@ export DOCKER_HOST=unix:///var/run/docker.sock
 n=${1:-1}
 ticks=${2:-1800}
 usage() {
-    echo '用法 bash tools/try-room-v444.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
+    echo '用法 bash tools/try-room-v445.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
     echo '不限时开房请用云端房主窗口。' >&2
-    echo "查看状态 bash tools/try-room-v444.sh --status" >&2
+    echo "查看状态 bash tools/try-room-v445.sh --status" >&2
     exit 2
 }
 public_port=25565
@@ -165,7 +165,7 @@ if [[ $cpu_limit == 4 && $workers == 4 ]]; then
     # before parking the coordinator, just like other short passes.
     runtime_env+=(TABMP_PROBE_ELASTIC=1 TABMP_PROBE_SPIN_US=2000
                  TABMP_PROBE_BATCH_ROUTES=1 TABMP_PROBE_ROUTE_HEAP=1
-                 TABMP_PROBE_HANDLER_KEYS=1 TABMP_PROBE_LOCAL_MERGE=1
+                 TABMP_PROBE_HANDLER_KEYS=1 TABMP_PROBE_LOCAL_MERGE=1 TABMP_PROBE_GEOMETRY=1
                  TABMP_PROBE_COORD_US=500
                  TABMP_PROBE_RESEED=1 TABMP_PROBE_SHORT_CHECK=1 TABMP_PROBE_CLASSIFY=1)
 fi
@@ -200,7 +200,7 @@ while monotonic() < deadline:
 fi
 expected=${TABMP_ROOM_SHA256:-}
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || { echo '尚未配置房间包校验值。'; exit 2; }
-pkg=tools/TABMP-catchup.7-room-v444.zip
+pkg=tools/TABMP-catchup.7-room-v445.zip
 test "$(sha256sum "$pkg" | cut -d ' ' -f1)" = "$expected" || { echo '房间程序校验失败，未创建房间。'; exit 1; }
 image=$(cat tools/runtime-10/image.id)
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -215,14 +215,15 @@ probe() {
         -e WINEPREFIX=/home/probe/prefix -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mshtml= "$c" "$@"
 }
 room_timing() {
-    # Diag already samples every ten seconds. Export bounded numeric prefixes
-    # only, after the game exits. Prefer the moved log, never its replay copy.
+    # Keep two fixed startup messages separately from the rolling numeric
+    # tail. Prefer the moved log, never its replay copy.
     probe sh -s -- "$1" <<'TIMING'
 prefix='^[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} \[INF\] \[T[0-9]+\] '
 logic='stats: logic [0-9.]+ ticks/s, [0-9.]+ fps, game time x[0-9.]+ of wall, tick [0-9]+, entities [0-9]+, tick [0-9.]+ ms avg, paused=(True|False)'
 cost='stats\+: tick [0-9.]+ ms avg / [0-9]+ ms max over [0-9]+ ticks \(of it: waiting for the frame.s scene update [0-9.]+ ms, checksum [0-9.]+ ms\)'
 for log in "$1"/world-0/logs/TABMP_replay_woven_*.log "$1"/tmp*/0/bin/logs/TABMP_replay_woven_*.log; do
     [ -s "$log" ] || continue
+    LC_ALL=C grep -m 2 -E "${prefix}COVERAGE (geometry enabled|typed getters bound=(True|False))$(printf '\r')?$" "$log" || [ "$?" = 1 ]
     LC_ALL=C grep -oE "$prefix($logic|$cost)" "$log" | tail -240
     break
 done
@@ -362,7 +363,7 @@ cleanup() {
                     collected=
                     break
                 fi
-                if collected=$(bash tools/cloud-host-v444.sh collect "$cloud_id" </dev/null) &&
+                if collected=$(bash tools/cloud-host-v445.sh collect "$cloud_id" </dev/null) &&
                     [[ $collected == finished || -n $outcome || $status != 0 ]]; then
                     if [[ $expected == final ]] && ! {
                         cp -- "$base/latest" "$base/.finished" &&
@@ -555,15 +556,15 @@ echo "房间已就绪，用时 ${SECONDS} 秒。预计约 $(date -d "+10 minutes
 echo '可在启动器设置画面帧率上限。开局后按 Ctrl+Shift+I 切换帧率和主机延迟显示。'
 if (( public_mode )); then
     echo "本次公网入口 $public_ip:$public_port 已在主机监听，仍需云防火墙允许 TCP $public_port。"
-    echo '房主用 v4.4.4 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
+    echo '房主用 v4.4.5 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
     echo '可先点「只检查连接」。公网失败时，同一窗口可改选「自动 SSH 转发」，无需重开房间。'
     if (( invite )); then echo '队友选择房间号加入，输入本局房间号和密码。'
     else echo '队友用公网直连（TLS 加密）和各自的私有席位 ZIP。无需填写地址、端口或 SSH。'; fi
 elif (( ${#nb[@]} )); then
-    echo "房主打开 v4.4.4 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
+    echo "房主打开 v4.4.5 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
     echo "队友选择 NetBird 直连，填 $ip4，使用房主私发的对应席位 ZIP，无需运行 SSH。"
 else
-    echo '房主打开 v4.4.4 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
+    echo '房主打开 v4.4.5 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
 fi
 if (( !invite && (n > 1 || ${#nb[@]}) )); then
     for i in $(seq "$n"); do echo "scp mc:tabmp-check/current/seat-$i.zip ."; done

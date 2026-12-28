@@ -41,10 +41,47 @@ using TABMP.Game;
 using TABMP.MP;
 using TABMP.Sim;
 
-namespace DXVision { public class DXEntity { public Rectangle CellArea { get; set; } } }
+namespace DXVision
+{
+    public class DXEntity
+    {
+        public Rectangle CellArea { get; set; }
+        public PointF Position;
+        public SizeF Size;
+    }
+}
+class Settings
+{
+    public bool CanEnhanceNearBuildings { get; set; }
+    public int SameBuildingMargin { get; set; }
+    public int ResourceCollectionRadius { get; set; }
+}
+class ModInfo
+{
+    public const string ExpectedExeMd5 = "verified";
+    public static ModInfo Build = new ModInfo();
+    public string Id = "gog", Md5 = ExpectedExeMd5;
+}
 class Building : DXVision.DXEntity
 {
-    public Rectangle EnhancerCellArea { get; set; }
+    public Settings Params;
+    public Settings method_22() => Params;
+    public static int Reads;
+    Rectangle manual;
+    public Rectangle EnhancerCellArea
+    {
+        get
+        {
+            Reads++;
+            if (Params == null) return manual;
+            var r = Rectangle.Round(new RectangleF(Position, Size));
+            int d = Params.CanEnhanceNearBuildings ? Params.SameBuildingMargin :
+                Math.Max(Params.ResourceCollectionRadius, 0);
+            r.Inflate(d, d);
+            return r;
+        }
+        set => manual = value;
+    }
     public readonly List<Building> Cache = new();
     public IEnumerable<Building> UnderEnhancerBuilding => Cache;
 }
@@ -73,7 +110,8 @@ namespace TABMP.Game
         public static int Lookups;
         public static bool Alternate;
         public static Type T(string name) { Lookups++; return typeof(Building); }
-        public static MethodInfo M(string name) => typeof(Level).GetMethod(
+        public static MethodInfo M(string name) => name == "ZX.Entities.ZXEntity::method_22" ?
+            typeof(Building).GetMethod("method_22") : typeof(Level).GetMethod(
             Alternate ? "Alternate" : "method_51", BindingFlags.NonPublic | BindingFlags.Instance);
     }
 }
@@ -194,8 +232,63 @@ static class Test
         SimContext.InSim = false;
     }
 
+    static void Geometry()
+    {
+        Environment.SetEnvironmentVariable("TABMP_PROBE_COVERAGE", "1");
+        Environment.SetEnvironmentVariable("TABMP_PROBE_GEOMETRY", "1");
+        ReplayClock.Optimize = Session.LockstepRunning = typed = fast = true;
+        ReplayClock.NativeSeat = SimContext.InSim = SimContext.Active = G.Alternate = false;
+        Hud.LevelStateCurrent = Hud.Accessor;
+        Original.Patch(before);
+        Enhancers.Patch(after);
+        target.CellArea = new Rectangle(10, 10, 2, 2);
+        var first = new Bank { Params = new Settings(), Position = new PointF(10, 10), Size = new SizeF(2, 2) };
+        Hud.Current = new Level { Items = new() { first } };
+        Check(first);
+        int prior = Building.Reads;
+        Check(first);
+        if (Building.Reads != prior + 1) throw new Exception("identical geometry was recomputed");
+        first.Position = new PointF(11, 10);
+        Check();
+        first.Params.ResourceCollectionRadius = 1;
+        Check(first);
+        first.Params.CanEnhanceNearBuildings = true;
+        Check();
+        first.Params.SameBuildingMargin = 1;
+        Check(first);
+        first.Position = new PointF(10, 10);
+        first.Params.SameBuildingMargin = 0;
+        first.Size = new SizeF(1, 2);
+        Check();
+        first.Size = new SizeF(2, 2);
+        Check(first);
+        var second = new Market { Params = new Settings(), Position = first.Position, Size = first.Size };
+        Hud.Current.Items[0] = second;
+        Check(second);
+        Hud.Current.Items.Insert(0, null);
+        for (int i = 0; i < 130; ++i) Hud.Current.Items.Add(second);
+        Hud.Current.Items.Add(first);
+        Check(second, first);
+        Hud.Current.Items.Reverse();
+        Check(first, second);
+        first.Params = new Settings { ResourceCollectionRadius = -1 };
+        target.CellArea = new Rectangle(9, 9, 4, 4);
+        Check();
+        first.Params.ResourceCollectionRadius = 1;
+        Check(first);
+        Hud.Current.Items = new() { first };
+        ModInfo.Build.Md5 = "unknown";
+        Enhancers.Patch(after);
+        prior = Building.Reads;
+        Check(first);
+        Check(first);
+        if (Building.Reads != prior + 4) throw new Exception("unexpected cache on unknown build");
+        Environment.SetEnvironmentVariable("TABMP_PROBE_GEOMETRY", null);
+    }
+
     static void Main()
     {
+        Environment.SetEnvironmentVariable("TABMP_PROBE_GEOMETRY", null);
         target.Cache.Add(sentinel);
         Exercise(false, false);
         Exercise(true, false);
@@ -208,6 +301,7 @@ static class Test
         Exercise(true, false, enable: true, missing: true);
         if (Environment.GetEnvironmentVariable("TABMP_COVERAGE_BENCH") == "1")
             foreach (int n in new[] { 0, 8, 32 }) Measure(n);
+        Geometry();
     }
 
     // Optional isolated measurement. No wall-time threshold in correctness tests.

@@ -33,12 +33,35 @@ internal static class EntityChecks
     // computing two-dimensional bounds and offsets for every cell.
     internal static unsafe ulong Activity(int[,] grid)
     {
+        const ulong prime = 1099511628211UL;
+        const ulong square = unchecked(prime * prime);
+        const ulong fourth = unchecked(square * square);
+        const ulong eighth = unchecked(fourth * fourth);
         ulong hash = 1469598103934665603UL;
         int length = grid.Length;
         if (length == 0) return hash;
-        fixed (int* cells = &grid[grid.GetLowerBound(0), grid.GetLowerBound(1)])
-            for (int i = 0; i < length; i++)
-                hash = unchecked((hash ^ (uint)cells[i]) * 1099511628211UL);
+        int x = grid.GetLowerBound(0), y = grid.GetLowerBound(1);
+        fixed (int* cells = &grid[x, y])
+        {
+            int i = 0;
+            // Each quiet cell only multiplies the running hash. For eight
+            // consecutive zeros the same wraparound product takes one multiply.
+            // Keep the scalar path for unusual layouts and partial blocks.
+            if (IntPtr.Size == 8 && x == 0 && y == 0 && ((ulong)cells & 7) == 0)
+            {
+                for (; i <= length - 8; i += 8)
+                {
+                    ulong* pairs = (ulong*)(cells + i);
+                    if ((pairs[0] | pairs[1] | pairs[2] | pairs[3]) == 0)
+                        hash = unchecked(hash * eighth);
+                    else
+                        for (int j = 0; j < 8; j++)
+                            hash = unchecked((hash ^ (uint)cells[i + j]) * prime);
+                }
+            }
+            for (; i < length; i++)
+                hash = unchecked((hash ^ (uint)cells[i]) * prime);
+        }
         return hash;
     }
 

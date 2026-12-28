@@ -23,6 +23,9 @@ class NativePreferencesTests(TestCase):
         self.assertLess(new_room.index('JoinRoom.CheckHostComponents();'), new_room.index('Remote(host, "upload"'))
         self.assertIn('if (RoomComponents(assembly))', JOIN)
         self.assertIn('assembly.GetType("TABMP.Sim.RouteHeap") != null', JOIN)
+        self.assertIn('assembly.GetType("TABMP.Sim.Enhancers+Geometry") != null', JOIN)
+        self.assertLess(JOIN.index('Assembly.ReflectionOnlyLoad(typeof(System.Drawing.Rectangle).Assembly.FullName)'),
+                        JOIN.index('Assembly.ReflectionOnlyLoad(image)'))
         version = (HERE / 'NativeWorld.cs').read_text().split("const int Version = ", 1)[1].split(';', 1)[0]
         self.assertIn("version == " + version + ";", JOIN)
         self.assertIn('if (request.Rejoin) return Return(', JOIN)
@@ -31,18 +34,18 @@ class NativePreferencesTests(TestCase):
         self.assertIn('info.EnvironmentVariables["TABMP_NATIVE_ROOM"] = NativeRecall.Enabled ? "1" : "0";', JOIN)
         self.assertIn('if (request.Classic) info.EnvironmentVariables["TABMP_SEAT_CLASSIC"] = "1";', JOIN)
         self.assertIn('画面兼容模式', JOIN)
-        self.assertIn('无法加入 v4.4.3 及更早的房间', JOIN)
+        self.assertIn('无法加入 v4.4.4 及更早的房间', JOIN)
         for key in ('Ctrl+Shift+I', 'Ctrl+Shift+J', 'Ctrl+Shift+P', 'Shift+中键', '按住 ~', '空格'):
             self.assertIn(key, JOIN)
 
     def test_cloud_version_and_host_scripts(self):
         self.assertIn('AssemblyProduct("TABMP Cloud Room")', JOIN)
-        self.assertIn('AssemblyVersion("4.4.4.0")', JOIN)
-        self.assertIn('AssemblyFileVersion("4.4.4.0")', JOIN)
-        self.assertIn('AssemblyInformationalVersion("4.4.4")', JOIN)
-        self.assertIn('Text = "TABMP 云端房间 v4.4.4"', JOIN)
-        self.assertIn('Text = "TABMP 云端开房 v4.4.4"', HOST)
-        self.assertIn('TABMP v4.4.4 云端房间', (HERE / 'PerformanceSummary.cs').read_text())
+        self.assertIn('AssemblyVersion("4.4.5.0")', JOIN)
+        self.assertIn('AssemblyFileVersion("4.4.5.0")', JOIN)
+        self.assertIn('AssemblyInformationalVersion("4.4.5")', JOIN)
+        self.assertIn('Text = "TABMP 云端房间 v4.4.5"', JOIN)
+        self.assertIn('Text = "TABMP 云端开房 v4.4.5"', HOST)
+        self.assertIn('TABMP v4.4.5 云端房间', (HERE / 'PerformanceSummary.cs').read_text())
         self.assertIn('version.ProductName == "TABMP Cloud Room" && version.FileMajorPart >= 4', FORM)
         self.assertIn('{Txt.CloudRoom} v{version.FileMajorPart}.{version.FileMinorPart}', FORM)
         self.assertIn('version.FileBuildPart > 0 ? $".{version.FileBuildPart}" : ""', FORM)
@@ -52,10 +55,10 @@ class NativePreferencesTests(TestCase):
 
         start = (HERE / 'cloud-host.sh').read_text()
         room = (HERE / 'try-room.sh').read_text()
-        self.assertIn('bash tabmp-check/tools/cloud-host-v444.sh ', HOST)
-        self.assertIn('bash tools/try-room-v444.sh ', start)
-        self.assertIn('bash tools/cloud-host-v444.sh collect ', room)
-        self.assertIn('pkg=tools/TABMP-catchup.7-room-v444.zip', room)
+        self.assertIn('bash tabmp-check/tools/cloud-host-v445.sh ', HOST)
+        self.assertIn('bash tools/try-room-v445.sh ', start)
+        self.assertIn('bash tools/cloud-host-v445.sh collect ', room)
+        self.assertIn('pkg=tools/TABMP-catchup.7-room-v445.zip', room)
         for source in (HOST, start, room):
             self.assertNotIn('-v401.', source)
             self.assertNotIn('-v410.', source)
@@ -174,6 +177,11 @@ class Test {
         world.CreateType();
         Check(!RoomComponents(asm));
         module.DefineType("TABMP.Sim.RouteHeap").CreateType();
+        Check(!RoomComponents(asm));
+        var enhancers = module.DefineType("TABMP.Sim.Enhancers");
+        var geometry = enhancers.DefineNestedType("Geometry", TypeAttributes.NestedPrivate);
+        enhancers.CreateType();
+        geometry.CreateType();
         Check(RoomComponents(asm) == !previous);
         }
     }

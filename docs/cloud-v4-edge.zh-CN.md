@@ -124,13 +124,15 @@ export TABMP_ROOM_ENTRY_PUBLIC="$EDGE_PUBLIC"
 
 <a id="v443-的带宽和补传"></a>
 
-## v4.4.4 的带宽和补传
+<a id="v444-的带宽和补传"></a>
+
+## v4.4.5 的带宽和补传
 
 ### 上行只有 5 Mbps 时怎么设置
 
 房主和队友保留默认分发。房间主机将公共内容去重后发给分发机，每位玩家各自接收一份完整状态。主机在收到延迟确认时仍执行原有的恢复流程。各玩家的网络和分发机出口仍会影响体验。
 
-在游戏主机私有的 `try-room-v444.sh` 中，找到 `export TABMP_EDGE_UPLINK_KBPS`。例如游戏主机公网**上行**是 5 Mbps，把该行设为
+在游戏主机私有的 `try-room-v445.sh` 中，找到 `export TABMP_EDGE_UPLINK_KBPS`。例如游戏主机公网**上行**是 5 Mbps，把该行设为
 
 ```bash
 export TABMP_EDGE_UPLINK_KBPS=${TABMP_EDGE_UPLINK_KBPS:-5000}

@@ -18,15 +18,40 @@ internal static class EntityTests
     class Unit : Entity { }
     sealed class Worker : Unit { }
 
+    static void CheckActivity(int[,] grid)
+    {
+        ulong hash = 1469598103934665603UL;
+        foreach (int cell in grid) hash = unchecked((hash ^ (uint)cell) * 1099511628211UL);
+        if (EntityChecks.Activity(grid) != hash) throw new Exception("Activity order changed");
+    }
+
     internal static void Run()
     {
         foreach (var grid in new[] {new int[0,3], new int[3,0], new int[362,362],
-            new[,] {{-1,0,int.MaxValue},{int.MinValue,5,-7}},
-            (int[,])Array.CreateInstance(typeof(int), new[] { 3, 2 }, new[] { 2, -3 })})
+            new[,] {{-1,0,int.MaxValue},{int.MinValue,5,-7}}})
+            CheckActivity(grid);
+        // Move a single active cell through every half of each word and tail.
+        // Reuse the same array so previous ticks cannot mask changed activity.
+        for (int n = 1; n <= 33; n++)
         {
-            ulong hash = 1469598103934665603UL;
-            foreach (int cell in grid) hash = unchecked((hash ^ (uint)cell) * 1099511628211UL);
-            if (EntityChecks.Activity(grid) != hash) throw new Exception("Activity order changed");
+            var grid = new int[1,n];
+            for (int i = 0; i < n; i++)
+            {
+                grid[0,i] = (i & 1) == 0 ? int.MinValue : int.MaxValue;
+                CheckActivity(grid);
+                grid[0,i] = 0;
+            }
+            CheckActivity(grid);
+        }
+        var random = new Random(2107);
+        foreach (var grid in new[] { new int[37,53], new int[362,362],
+            (int[,])Array.CreateInstance(typeof(int), new[] { 13, 17 }, new[] { 2, -3 }) })
+        foreach (int percent in new[] { 1, 10, 50, 100, 0 })
+        {
+            for (int x = grid.GetLowerBound(0); x <= grid.GetUpperBound(0); x++)
+            for (int y = grid.GetLowerBound(1); y <= grid.GetUpperBound(1); y++)
+                grid[x,y] = random.Next(100) < percent ? random.Next(int.MinValue, int.MaxValue) : 0;
+            CheckActivity(grid);
         }
         var rows = new Checksum.Row[5];
         rows[1].Id = 1;
