@@ -23,6 +23,7 @@ internal static class AuthorityBenchmark
     internal static bool Cold { get; private set; }
     internal static bool Smooth { get; private set; }
     internal static int Workers { get; private set; }
+    internal static ProbeSnapshots Snapshots { get; private set; }
     internal static long Sorted, Skipped;
 
     static int Option(string name, int max)
@@ -35,6 +36,7 @@ internal static class AuthorityBenchmark
 
     internal static void Configure(Config cfg, bool benchmark)
     {
+        Snapshots = ReplayClock.Extending ? null : ProbeSnapshots.Open(cfg.MaxTicks);
         Workers = Option("WORKERS", 4);
         Baseline = Option("BASELINE", 1) == 1;
         Paced = benchmark && Option("PACED", 1) == 1;

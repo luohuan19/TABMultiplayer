@@ -115,6 +115,7 @@ public sealed partial class Session
             throw new InvalidOperationException($"Incomplete boundary at {tick}");
         if (tick == 0)
             File.WriteAllBytes(Path.Combine(_runDir, "probe-start.bin"), Checksum.Serialize(state));
+        AuthorityBenchmark.Snapshots?.Capture(_runDir, tick);
         return state.Hash;
     }
 

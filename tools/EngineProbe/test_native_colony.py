@@ -283,6 +283,7 @@ static class Program
         Check(receiver.Digest == sender.Digest);
         Check(client.Map.int_4.SequenceEqual(server.Map.int_4) && client.int_0.SequenceEqual(server.int_0));
         Check(client.int_6 == server.int_6 && client.float_0 == server.float_0 && client.int_34 == server.int_34);
+        Check(client.int_33 == server.int_33 && client.int_10 == server.int_10);
         Check(client.dictionary_2.OrderBy(p => p.Key).SequenceEqual(server.dictionary_2.OrderBy(p => p.Key)));
         Check(client.dictionary_7.OrderBy(p => p.Key).SequenceEqual(server.dictionary_7.OrderBy(p => p.Key)));
     }
@@ -298,7 +299,15 @@ static class Program
         client.int_6 = -999;
         server.int_40 = server.int_45 = 75;
         server.int_6 = 634;
-        server.int_34 = -13;
+        // A late five-seat save loaded with different export income and
+        // wood production despite identical entity bindings. Tick zero must
+        // overwrite each local value, including the differing private field.
+        server.int_10 = 3467;
+        server.int_33 = 1080;
+        server.int_34 = 62;
+        client.int_10 = 3466;
+        client.int_33 = 1082;
+        client.int_34 = 64;
         server.float_0 = 2.125f;
         server.dictionary_2[7] = 1;
         server.dictionary_2[2] = 3;
@@ -318,12 +327,16 @@ static class Program
         }
         client.Time = 1;
         Reject(() => Read(first, 0));
+        Check(client.int_10 == 3466 && client.int_33 == 1082 && client.int_34 == 64);
         client.Time = 0;
         Read(first, 0);
         client.int_6 -= 30;
+        client.int_33++;
+        client.int_34++;
         client.dictionary_2.Remove(7);
         client.dictionary_7.Clear();
         receiver.AfterSceneChanges();
+        Check(client.int_33 == 1080 && client.int_34 == 62);
         Check(client.int_6 == server.int_6 && client.dictionary_2[7] == 1 && client.dictionary_7[1] == 2);
         Check(receiver.Digest == sender.Digest);
         Reject(() => sender.AfterSceneChanges());
@@ -335,9 +348,12 @@ static class Program
         Check(quiet.Length < 64);
         client.Map.bool_1 = client.Map.bool_2 = false;
         client.int_6 = 12;
+        client.int_33 = 1082;
+        client.int_34 = 64;
         client.dictionary_2.Clear();
         client.dictionary_7.Clear();
         Read(quiet, 1);
+        server.int_34 = -13;
         Check(!client.Map.bool_1 && !client.Map.bool_2);
         server.dictionary_2.Remove(7);
         server.dictionary_2[2] = 2;

@@ -134,12 +134,13 @@ def check_dispatch(events, log):
         raise ValueError('Command execution error')
 
 
-def snapshot(data):
+def snapshot(data, *, expected_tick=-1):
+    """Decode Checksum.Serialize. Boundary saves always use tick -1."""
     if len(data) < HEADER.size:
         raise ValueError('Missing checkpoint header')
     tick, checksum, n = HEADER.unpack_from(data)
     offset = HEADER.size + n * 8
-    if tick != -1 or n < 1 or offset + 4 > len(data):
+    if tick != expected_tick or n < 1 or offset + 4 > len(data):
         raise ValueError('Invalid boundary snapshot')
     globals_ = struct.unpack_from(f'<{n}q', data, HEADER.size)
     count, = struct.unpack_from('<i', data, offset)

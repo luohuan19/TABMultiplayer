@@ -45,7 +45,7 @@ def prepare(root):
 
     lab = project / 'mod' / 'TABMP.LS2'
     (lab / 'TABMP' / 'Boot.cs').write_text(prefix + anchor + body, encoding='utf-8')
-    for name in (*probes, 'NullPlatform', 'ProbeRecording', 'Continuation', 'AuthorityProbe',
+    for name in (*probes, 'NullPlatform', 'ProbeRecording', 'ProbeSnapshots', 'Continuation', 'AuthorityProbe',
                  'AuthorityWire', 'AuthorityBenchmark', 'ViewDelta', 'ViewTrace', 'ViewLive', 'SpectatorFeed', 'SpectatorStats', 'EntityChecks', 'OrderTrace', 'Extension',
                  'AuthorityPacing', 'SeatPacing', 'SeatFrameStats', 'SeatFrameLimiter',
                  'DesktopSeat', 'SeatConnection', 'EdgeRepairStream', 'RoomProbe', 'MayorBallot', 'RoomMayors',
