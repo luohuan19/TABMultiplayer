@@ -58,7 +58,8 @@ class TileHooks(TestCase):
         prepare_tileperf.apply(self.lab)
         after = self.driver.read_text()
         self.assertEqual(after.count('Environment.GetEnvironmentVariable('), before.count('Environment.GetEnvironmentVariable('))
-        self.assertIn('ReplayClock.Optimize && count >= 8 * TileCellBlock && ThreadsWanted >= 4', after)
+        self.assertIn('ReplayClock.Optimize && ((count >= 8 * TileCellBlock && ThreadsWanted >= 4)', after)
+        self.assertIn('ThreadsWanted == 3 && TilePhase.ThreeWorkerCells && count >= 4 * TileCellBlock', after)
         self.assertIn('TileCells > 0 && ModInfo.Build?.Id == "gog" && ModInfo.Build.Md5 == ModInfo.ExpectedExeMd5', after)
         jobs = after.split('private static readonly Action<int> _readTileCells =')[1].split(
             'private static bool MapTileCells')[0]
@@ -105,10 +106,10 @@ class TileHooks(TestCase):
         subprocess.run(['dotnet', 'build', '--configuration', 'Release'], cwd=self.lab, check=True, timeout=90)
         binary = self.lab / 'bin/Release/net8.0/Test.dll'
 
-        def run(threads=4, elastic=1, barriers=0, schedule=None):
+        def run(threads=4, elastic=1, barriers=0, schedule=None, three=0):
             env = {k: v for k, v in os.environ.items() if not k.startswith('TABMP_PROBE_')}
             env.update(TILE_TEST_THREADS=str(threads), TABMP_PROBE_ELASTIC=str(elastic),
-                       TABMP_PROBE_BARRIER=str(barriers))
+                       TABMP_PROBE_BARRIER=str(barriers), TABMP_PROBE_THREE_CELLS=str(three))
             if schedule is not None:
                 env['TABMP_PROBE_TILE_SCHEDULE'] = str(schedule)
             return subprocess.run(['dotnet', binary], cwd=self.lab, check=True, timeout=90,
@@ -121,6 +122,10 @@ class TileHooks(TestCase):
         self.assertIn('part=cells calls=2 jobs=38 ', measured)
         self.assertIn('part=sort calls=1 ', measured)
         self.assertNotIn('part=cells ', run(threads=3, barriers=1))
+        self.assertIn('part=cells calls=2 jobs=38 ', run(threads=3, three=1, barriers=1))
+        self.assertIn('cells=True traces=ok', run(threads=3, three=1))
+        self.assertIn('cells=True traces=ok', run(threads=3, three=1, elastic=0, schedule=0))
+        self.assertIn('cells=False traces=ok', run(threads=2, three=1))
 
 
 ENTITY = r'''
@@ -147,7 +152,9 @@ ENTITY = r'''
 TEST = r'''
     class Test {
         static readonly int ThreadsWanted = int.Parse(Environment.GetEnvironmentVariable("TILE_TEST_THREADS") ?? "4");
-        static bool Enabled => ThreadsWanted >= 4;
+        static bool Three => ThreadsWanted == 3 && Environment.GetEnvironmentVariable("TABMP_PROBE_THREE_CELLS") == "1";
+        static bool Enabled => ThreadsWanted >= 4 || Three;
+        static int Cutoff => Three ? 2048 : 4096;
         static int sorts;
         static bool failSort;
         static ulong _orderSeed;
@@ -164,7 +171,7 @@ TEST = r'''
             else BuildTiles(7);
             if (sorts != ((fast || desktop) && sorted ? 0 : TilesUsed)) throw new Exception("incorrect fast path");
             var log = new System.Text.StringBuilder();
-            bool workers = !reference && fast && supported && Enabled && _shared.Count >= 4096;
+            bool workers = !reference && fast && supported && Enabled && _shared.Count >= Cutoff;
             for (int i = 0; i < _shared.Count; ++i) {
                 var unit = _shared[i];
                 if (unit.Reads != 1 || workers != unit.OnWorker) throw new Exception("cell read count or thread");
@@ -348,7 +355,7 @@ TEST = r'''
             // across the cutoff and an uneven final chunk.
             ReplayClock.Optimize = true;
             ReplayClock.SmoothSeat = false;
-            int[] sizes = {4095, 4096, 4097, 4609, 4096, 4095, 6217};
+            int[] sizes = {2047, 2048, 2049, 4095, 4096, 4097, 4609, 4096, 4095, 6217};
             for (int round = 0; round < 84; ++round) {
                 int count = sizes[round % sizes.Length];
                 if (count < _shared.Count) _shared.RemoveRange(count, _shared.Count - count);
@@ -374,7 +381,7 @@ TEST = r'''
                         var unit = _tileEnts[j];
                         int index = unit.Index;
                         int expected = (index + round) % 7 | (((index / 7 + round) % 9) << 6);
-                        if (unit.Reads != 1 || unit.OnWorker != (Enabled && count >= 4096) ||
+                        if (unit.Reads != 1 || unit.OnWorker != (Enabled && count >= Cutoff) ||
                             tile.Key != expected || _tileOf[index] != expected || unit.ID <= prev)
                             throw new Exception("stale key, generation or order");
                         prev = unit.ID;

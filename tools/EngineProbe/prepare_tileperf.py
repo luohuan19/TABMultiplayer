@@ -44,7 +44,8 @@ def apply(lab):
         raise ValueError('Unexpected tile indexing loop')
     serial = d[d.index(start) + len('\t\tint num2 = 0;\n'):d.index(end)]
     d = _replace(d, serial, '''		_markResident = null;
-		if (ReplayClock.Optimize && count >= 8 * TileCellBlock && ThreadsWanted >= 4 &&
+		if (ReplayClock.Optimize && ((count >= 8 * TileCellBlock && ThreadsWanted >= 4) ||
+			(ThreadsWanted == 3 && TilePhase.ThreeWorkerCells && count >= 4 * TileCellBlock)) &&
 			TileCells > 0 && ModInfo.Build?.Id == "gog" && ModInfo.Build.Md5 == ModInfo.ExpectedExeMd5)
 			ordered = MapTileCells(count, out num2);
 		else
@@ -112,6 +113,8 @@ COLONIST_TILES = '''internal static Func<DXEntity, bool> IsColonist;
 	private static int _colonistJob;
 	internal static readonly bool ScheduleResidents =
 		Environment.GetEnvironmentVariable("TABMP_PROBE_TILE_SCHEDULE") != "0";
+	internal static readonly bool ThreeWorkerCells =
+		Environment.GetEnvironmentVariable("TABMP_PROBE_THREE_CELLS") == "1";
 
 	// The coordinator owns these flags up to the existing colour barrier.
 	// No worker waits for another, and RunTile keeps its ID range and writes.

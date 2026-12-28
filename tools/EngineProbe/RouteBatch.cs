@@ -16,7 +16,10 @@ public static partial class Paths
 {
     [ThreadStatic] static Request current;
     static FieldInfo grid;
-    static bool batch, audit, allowMixed, mixedRoutes, dedupRoutes;
+    static FieldInfo threadResult;
+    static bool assistRoutes;
+    static int assistedBatches;
+    static bool batch, audit, allowMixed, mixedRoutes, dedupRoutes, allowBurst, burstRoutes;
     static int offered, used, errors, rejected, duplicates, saved;
 
     internal static void InstallRoutes(Harmony h)
@@ -26,6 +29,7 @@ public static partial class Paths
         batch = false;
         audit = mode == "audit";
         allowMixed = Environment.GetEnvironmentVariable("TABMP_PROBE_MIXED_ROUTES") == "1";
+        allowBurst = Environment.GetEnvironmentVariable("TABMP_PROBE_ROUTE_BURST") == "1";
         dedupRoutes = Environment.GetEnvironmentVariable("TABMP_PROBE_ROUTE_DEDUP") == "1" &&
                       typeof(PathFinderNode).IsValueType;
         try
@@ -37,6 +41,9 @@ public static partial class Paths
             if (result?.FieldType != typeof(List<PathFinderNode>) ||
                 (result.IsStatic && !result.IsDefined(typeof(ThreadStaticAttribute), false)))
                 throw new InvalidOperationException("Unknown or shared PathFinderFast._Result storage");
+            threadResult = result.IsStatic ? result : null;
+            assistRoutes = Environment.GetEnvironmentVariable("TABMP_PROBE_ROUTE_ASSIST") == "1" &&
+                           (threadResult == null || !threadResult.IsInitOnly);
             grid = AccessTools.Field(typeof(PathFinderFast), "mGrid");
             if (grid?.FieldType != typeof(uint[,]))
                 throw new InvalidOperationException("Unknown PathFinderFast.mGrid storage");
@@ -58,6 +65,7 @@ public static partial class Paths
         if (!batch) return;
         Log.Info($"NATIVE ROUTES audit={audit} searched={offered} accepted={used} stale={rejected} errors={errors}");
         if (dedupRoutes) Log.Info($"NATIVE ROUTE DEDUP duplicates={duplicates} saved={saved}");
+        if (assistRoutes) Log.Info($"NATIVE ROUTE ASSIST batches={assistedBatches}");
         if (audit && (errors != 0 || used == 0)) throw new InvalidOperationException("Route comparison failed or no samples");
     }
 
@@ -99,8 +107,8 @@ public static partial class Paths
         }
     }
 
-    const int Capacity = 16;
-    static readonly Job[] jobs = new Job[Capacity];
+    const int Capacity = 16, Lookahead = 48;
+    static readonly Job[] jobs = new Job[Lookahead];
     static readonly int[] uniqueRoutes = new int[Capacity];
     static int count;
     static uint[,] copy;
@@ -116,7 +124,9 @@ public static partial class Paths
         // A burst larger than one batch can spend more on speculative
         // searches than the live queue. Keep the original long, same-target
         // filter for the entire drain, even as the backlog shrinks.
-        mixedRoutes = batch && allowMixed && Pending <= Capacity;
+        int pending = batch && (allowMixed || allowBurst) ? Pending : 0;
+        mixedRoutes = batch && allowMixed && pending <= Capacity;
+        burstRoutes = batch && allowBurst && pending > Capacity;
     }
 
     static void ClearRoutes()
@@ -136,8 +146,12 @@ public static partial class Paths
         // Short cached requests usually never reach the finder. The busiest
         // wave also sends uncached requests to many different nearby cells.
         int minimum = mixedRoutes && !r.UseCache ? 10 : 80;
-        return Math.Abs((long)r.Origin.X - r.Destiny.X) >= minimum ||
-               Math.Abs((long)r.Origin.Y - r.Destiny.Y) >= minimum;
+        long x = Math.Abs((long)r.Origin.X - r.Destiny.X);
+        long y = Math.Abs((long)r.Origin.Y - r.Destiny.Y);
+        if (x >= minimum || y >= minimum) return true;
+        // A diagonal approach may be long despite both axes falling short.
+        // Both operands are now below minimum, so the square is safe.
+        return burstRoutes && r.UseCache && x * x + y * y >= minimum * minimum;
     }
 
     static void AddRoute(Request r)
@@ -149,10 +163,10 @@ public static partial class Paths
 
     static void Collect(Queue<Request> queue)
     {
-        int scanned = 0;
+        int scanned = 0, candidates = burstRoutes ? Lookahead : Capacity;
         foreach (var r in queue)
         {
-            if (count == Capacity || ++scanned > 48) break;
+            if (count == candidates || ++scanned > Lookahead) break;
             if (!Eligible(r) || r.Mask != current.Mask || (!mixedRoutes && r.Destiny != current.Destiny)) continue;
             AddRoute(r);
         }
@@ -233,6 +247,27 @@ public static partial class Paths
         }
     }
 
+    // The coordinator is inside the live finder's prefix. Use its fourth
+    // core only for raw jobs on a separate finder. A thread-static result
+    // list may still belong to the previous live call, so detach it before
+    // the workers start and restore the original on every exit.
+    static void RunSearches(int searches)
+    {
+        if (!assistRoutes || searches < 4 || TilePhase.Threads != 3)
+        {
+            TilePhase.ParallelFor(searches, Search, TilePhase.Threads);
+            return;
+        }
+        var original = threadResult?.GetValue(null);
+        threadResult?.SetValue(null, new List<PathFinderNode>());
+        try
+        {
+            TilePhase.ParallelFor(searches, Search, TilePhase.Threads, TilePhase.WaitPhase.Routes);
+            assistedBatches++;
+        }
+        finally { threadResult?.SetValue(null, original); }
+    }
+
     static void StartBatch(PathFinderFast pf)
     {
         ClearRoutes();
@@ -246,7 +281,9 @@ public static partial class Paths
         lock (_cache)
         {
             int keep = 1;
-            for (int i = 1; i < count; i++)
+            // Only selected misses occupy one of the 16 search slots. A
+            // dense prefix of cache hits can otherwise strand a long tail.
+            for (int i = 1; i < count && keep < Capacity; i++)
             {
                 if (LikelyHit(jobs[i].Request, keep)) continue;
                 var next = jobs[i];
@@ -270,7 +307,7 @@ public static partial class Paths
         estimate = expectedEstimate = pf.HeuristicEstimate;
         limit = pf.SearchLimit;
         int searches = dedupRoutes ? SelectRoutes() : count;
-        TilePhase.ParallelFor(searches, Search, TilePhase.Threads);
+        RunSearches(searches);
         offered += searches;
         duplicates += count - searches;
         // Copy before returning the first result. A live consumer can mutate
@@ -325,9 +362,20 @@ public static partial class Paths
         if (!Eligible(r) || !near || start != r.Origin || end != r.Destiny || mask != r.Mask) return true;
         if (pf.DebugProgress || pf.DebugFoundPath || pf.Formula != HeuristicFormula.Fast) return true;
         int at = 0;
-        while (at < count && jobs[at].Request != r) at++;
+        bool outstanding = false;
+        while (at < count && jobs[at].Request != r)
+        {
+            var job = jobs[at++];
+            var queued = job.Request;
+            if (burstRoutes && job.Ready && queued != null && !queued.Cancel &&
+                queued.Status != Request.TStatus.Finished) outstanding = true;
+        }
         if (at == count)
         {
+            // A newly inserted priority request, a different mask or an
+            // unexpected cache miss runs live without restarting the batch.
+            // Cancelled requests and completed cache hits never call Offer.
+            if (outstanding) return true;
             StartBatch(pf);
             at = 0;
         }

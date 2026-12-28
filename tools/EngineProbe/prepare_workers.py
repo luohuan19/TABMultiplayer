@@ -59,10 +59,12 @@ def apply(lab):
             'Action<DXEntity> update, int threads, bool near = false)')
     replace('ParallelFor(count, _tileJob, threads);',
             'ParallelFor(count, _tileJob, threads, near ? WaitPhase.Near : WaitPhase.Shared);')
-    replace('_next = 0;', '''// Only the GOG list classifier can borrow the coordinator. Each
-		// block owns its output and all gameplay callbacks still run later.
+    replace('_next = 0;', '''// Only independent classifier blocks and raw private finders
+		// can borrow the coordinator. All gameplay callbacks still run later.
 		// Reserve block zero before allowing any worker to claim a block.
-		bool assist = phase == WaitPhase.Classify && count >= 8 && _assistClassify && ReplayClock.Optimize;
+		bool assist = ReplayClock.Optimize && (
+			(phase == WaitPhase.Classify && count >= 8 && _assistClassify) ||
+			(phase == WaitPhase.Routes && count >= 4 && _workers.Length == 3));
 		_next = assist ? 1 : 0;''')
     replace('Volatile.Write(ref _pending, _workers.Length);', '''Volatile.Write(ref _pending, _elastic ? 1 : _workers.Length);
 		if (_elastic) Volatile.Write(ref _round, (long)unchecked(_gen + 1) << 32);''')
@@ -134,12 +136,12 @@ def apply(lab):
 		_job = null;
 		if (coordinatorFailure != null)
 			throw new InvalidOperationException(captureOwner != null ? "capture coordinator failed" :
-				"work on the classification coordinator failed", coordinatorFailure);''')
+				"coordinator work failed in " + phase, coordinatorFailure);''')
     path.write_text(source, encoding='utf-8')
 
 
 TIMING = r'''private static long _spinTicks = Stopwatch.Frequency / 2000;
-	public enum WaitPhase { Default, Shared, Near, Capture, Classify }
+	public enum WaitPhase { Default, Shared, Near, Capture, Classify, Routes }
 	private static bool _assistClassify;
 	private static long _coordinatorTicks, _nearCoordinatorTicks, _sharedCoordinatorTicks;
 	private static long _captureSpinTicks, _roundSpinTicks;

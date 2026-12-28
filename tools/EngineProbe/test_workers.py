@@ -88,6 +88,8 @@ class WorkerHooks(TestCase):
             run('capture', CLASSIFY='1', ELASTIC=elastic)
             run('classify', CLASSIFY='1', ELASTIC=elastic)
             run('classify3', CLASSIFY='1', ELASTIC=elastic)
+            for mode in ('routes3', 'routes2', 'routes4'):
+                run(mode, CLASSIFY='1', ELASTIC=elastic)
         run('classify-off', CLASSIFY='0', ELASTIC='1')
         run('classify3-off', CLASSIFY='0', ELASTIC='1')
         run('classify2', CLASSIFY='1', ELASTIC='1')
@@ -230,15 +232,19 @@ namespace TABMP {
                 if (done != prior + 5 || calls != 3) throw new Exception("Owner leaked into later generation");
                 return;
             }
-            if (args[0].StartsWith("classify")) {
-                int workers = args[0].StartsWith("classify3") ? 3 : args[0] == "classify2" ? 2 : 4;
-                bool enabled = args[0] == "classify" || args[0] == "classify3";
+            if (args[0].StartsWith("classify") || args[0].StartsWith("routes")) {
+                bool routes = args[0].StartsWith("routes");
+                int workers = routes ? int.Parse(args[0].Substring(6)) :
+                    args[0].StartsWith("classify3") ? 3 : args[0] == "classify2" ? 2 : 4;
+                bool enabled = routes ? workers == 3 : args[0] == "classify" || args[0] == "classify3";
+                var selected = routes ? TilePhase.WaitPhase.Routes : TilePhase.WaitPhase.Classify;
+                int threshold = routes ? 4 : 8;
                 Thread owner = Thread.CurrentThread;
                 for (int round = 0; round < 200; round++) {
                     ReplayClock.Optimize = round % 5 != 4;
-                    int count = round % 2 == 0 ? 31 : 7;
-                    var part = round % 3 == 0 ? TilePhase.WaitPhase.Shared : TilePhase.WaitPhase.Classify;
-                    bool assists = enabled && count >= 8 && ReplayClock.Optimize && part == TilePhase.WaitPhase.Classify;
+                    int count = round % 2 == 0 ? 31 : threshold - 1;
+                    var part = round % 3 == 0 ? TilePhase.WaitPhase.Shared : selected;
+                    bool assists = enabled && count >= threshold && ReplayClock.Optimize && part == selected;
                     var blocks = new int[count];
                     TilePhase.ParallelFor(count, i => {
                         bool coordinator = Thread.CurrentThread == owner;
@@ -256,11 +262,11 @@ namespace TABMP {
                         if (i == 0) throw new ApplicationException("owner");
                         Thread.SpinWait(200);
                         Interlocked.Increment(ref drained);
-                    }, workers, TilePhase.WaitPhase.Classify);
+                    }, workers, selected);
                     throw new Exception("Owner exception swallowed");
                 } catch (InvalidOperationException e) when (e.InnerException?.Message == "owner") {}
                 if (drained != 30) throw new Exception("Owner escaped before worker fence");
-                TilePhase.ParallelFor(16, i => Interlocked.Increment(ref drained), workers, TilePhase.WaitPhase.Classify);
+                TilePhase.ParallelFor(16, i => Interlocked.Increment(ref drained), workers, selected);
                 if (drained != 46) throw new Exception("Failed generation leaked");
                 return;
             }

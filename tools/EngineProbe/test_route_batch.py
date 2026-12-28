@@ -88,12 +88,28 @@ namespace TABMP.MP
 }
 static class TilePhase
 {
-    public static int Threads => 4;
+    public enum WaitPhase { Default, Routes }
+    public static int Threads = 4;
+    public static Action AfterOwner;
     public static bool InTile => false;
     public static bool Capture(Action a) => false;
-    // Complete jobs backwards on one worker so scratch reuse is deterministic.
-    public static void ParallelFor(int n, Action<int> body, int threads) =>
-        System.Threading.Tasks.Task.Run(() => { while (n > 0) body(--n); }).GetAwaiter().GetResult();
+    public static void ParallelFor(int n, Action<int> body, int threads, WaitPhase phase = WaitPhase.Default)
+    {
+        if (phase == WaitPhase.Default)
+        {
+            // Complete jobs backwards on one worker so scratch reuse is deterministic.
+            System.Threading.Tasks.Task.Run(() => { while (n > 0) body(--n); }).GetAwaiter().GetResult();
+            return;
+        }
+        // Reserve the first search for the caller inside the live finder prefix.
+        var workers = Enumerable.Range(1, threads).Select(first => new System.Threading.Thread(() => {
+            for (int i = first; i < n; i += threads) body(i);
+        })).ToArray();
+        foreach (var worker in workers) worker.Start();
+        try { body(0); }
+        finally { foreach (var worker in workers) worker.Join(); }
+        AfterOwner?.Invoke();
+    }
 }
 static class SimContext
 {
@@ -130,7 +146,7 @@ namespace Algorithms
         public List<PathFinderNode> Search(Point a, Point b)
         {
             bool live = mGrid == Map;
-            if (live) Live++; else Workers++;
+            if (live) Live++; else System.Threading.Interlocked.Increment(ref Workers);
             if (!live && a.X == 50) throw new InvalidOperationException("worker failed");
             var scratch = (List<PathFinderNode>)(_Result ??= new List<PathFinderNode>());
             scratch.Clear();
@@ -215,6 +231,10 @@ static class Test
             return request;
         }
         Environment.SetEnvironmentVariable("TABMP_PROBE_MIXED_ROUTES", "0");
+        const string Assist = "TABMP_PROBE_ROUTE_ASSIST";
+        Environment.SetEnvironmentVariable(Assist, null);
+        const string Burst = "TABMP_PROBE_ROUTE_BURST";
+        Environment.SetEnvironmentVariable(Burst, null);
         const string Dedup = "TABMP_PROBE_ROUTE_DEDUP";
 #if UNSAFE_SCRATCH
         Environment.SetEnvironmentVariable(Dedup, "1");
@@ -465,6 +485,136 @@ static class Test
         Require(Paths.Counts.Searched == before.Searched + 1 && Paths.Counts.Accepted == before.Accepted + 16 &&
                 Paths.Counts.Duplicates == before.Duplicates + 15 && PathFinderFast.Live == live + 1,
                 "duplicate crossed the snapshot boundary");
+
+        // A cache-heavy prefix must not strand the long tail. A cached
+        // diagonal can cross the distance threshold on neither axis.
+        foreach (string flag in new[] { "0", "1" })
+        {
+            Paths.Clear();
+            trace.Clear();
+            Environment.SetEnvironmentVariable(Burst, flag);
+            Install("1");
+            before = Paths.Counts;
+            live = PathFinderFast.Live;
+            var head = Add(0);
+            var hits = Enumerable.Range(1, 24).Select(i => Add(1)).ToArray();
+            foreach (var request in hits) request.UseCache = true;
+            var diagonal = Add(180);
+            diagonal.Origin = new(180, 73);
+            diagonal.UseCache = true;
+            Add(181).Origin = new(181, 73); // uncached: keep the old cutoff
+            Add(110).Mask = 2;
+            Add(100); Add(132);
+            Paths.Process();
+            int selected = flag == "1" ? 4 : 2;
+            Require(Paths.Counts.Searched == before.Searched + selected &&
+                    Paths.Counts.Accepted == before.Accepted + selected &&
+                    PathFinderFast.Live == live + 6 - selected && trace.Count == 30 &&
+                    hits.All(r => r.Path == head.Path), "cache hits occupied burst slots or changed the live cache");
+        }
+
+        // One high-priority search inserted after dispatch must run immediately
+        // without invalidating or rescheduling the rest of the first batch.
+        Environment.SetEnvironmentVariable(Burst, "1");
+        foreach (string mode in new[] { "1", "audit" })
+        {
+            Paths.Clear();
+            trace.Clear();
+            Install(mode);
+            before = Paths.Counts;
+            live = PathFinderFast.Live;
+            for (int i = 0; i < 32; i++)
+            {
+                var next = Add(i);
+                if (i == 0) next.OnPathFound += _ => Add(42, true);
+            }
+            Paths.Process();
+            after = Paths.Counts;
+            Require(after.Searched - before.Searched == 32 && after.Accepted - before.Accepted == 32 &&
+                    after.Errors == before.Errors && PathFinderFast.Live - live == (mode == "audit" ? 33 : 1),
+                    "burst repeated work or skipped live solver");
+            Require(trace.Count == 33 && trace[0] == "0/1" && trace[1] == "42/2" &&
+                    trace.Skip(2).SequenceEqual(Enumerable.Range(1, 31).Select(i => $"{i}/{i + 2}")),
+                    "burst reordered priority callbacks or reseeds");
+        }
+
+        // Cancelled and live-cache hit requests never reach the finder.
+        // Neither should pin a previous snapshot across the next batch.
+        Paths.Clear();
+        Install("1");
+        trace.Clear();
+        before = Paths.Counts;
+        var burst = Enumerable.Range(0, 32).Select(i => Add(i)).ToArray();
+        burst[0].OnPathFound += r => {
+            Paths.Cancel(burst[1].UserData);
+            burst[2].UseCache = true;
+            burst[3].Destiny = new(178, 0);
+        };
+        Paths.Process();
+        after = Paths.Counts;
+        Require(burst[1].Status == Request.TStatus.Cancelled && burst[2].Path == burst[0].Path &&
+                burst[3].Path.Last().X == 178 && trace.Count == 31 && trace[1] == "2/3" &&
+                after.Searched == before.Searched + 32 && after.Accepted == before.Accepted + 29 &&
+                after.Stale == before.Stale + 1, "burst ignored cancel, live cache hit or stale target");
+
+        // Alternating masks used to trigger 270 searches for 32 requests.
+        // Keep the first mask's batch and solve the interleaved requests live.
+        Paths.Clear();
+        trace.Clear();
+        before = Paths.Counts;
+        live = PathFinderFast.Live;
+        for (int i = 0; i < 32; i++) Add(i).Mask = (uint)(1 + i % 2);
+        Paths.Process();
+        Require(Paths.Counts.Searched == before.Searched + 16 &&
+                Paths.Counts.Accepted == before.Accepted + 16 && PathFinderFast.Live == live + 16 &&
+                trace.Count == 32, "alternating masks restarted live batches");
+
+        // Run for both the thread-static and the per-instance finder variants.
+        var finder = DXVision.DXWorldGrid.LiveFinder;
+        var scratch = typeof(PathFinderFast).GetField("_Result",
+            BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance);
+        void CheckOwner(string flag, int threads, bool expect, bool interrupt = false, bool duplicate = false)
+        {
+            Paths.Clear();
+            trace.Clear();
+            raw.Clear();
+            TilePhase.Threads = threads;
+            Environment.SetEnvironmentVariable(Assist, flag);
+            Install("1");
+            var original = finder.Search(new(41, 0), new(190, 0));
+            var saved = original.ToArray();
+            int entered = 0, failures = Paths.Counts.Errors, oldLive = PathFinderFast.Live;
+            bool intact = false;
+            TilePhase.AfterOwner = () => {
+                entered++;
+                intact = original.SequenceEqual(saved);
+                if (interrupt) throw new InvalidOperationException("interrupted barrier");
+            };
+            int[] starts = { 11, 12, 13, duplicate ? 13 : 14 };
+            foreach (int x in starts) Add(x);
+            Paths.Process();
+            TilePhase.AfterOwner = null;
+            Require(entered == (expect ? 1 : 0) && (!expect || intact), "owner used live result storage");
+            Require(ReferenceEquals(scratch.GetValue(finder), original), "live scratch not restored");
+            Require(Paths.Counts.Errors - failures == (interrupt ? 1 : 0) &&
+                    PathFinderFast.Live - oldLive == (interrupt ? 1 : 0), "owner failure did not fall back");
+            Require(interrupt ? ReferenceEquals(raw[0], original) : original.SequenceEqual(saved),
+                    "lost or damaged live scratch");
+            Require(raw.Select(path => path[0].X).SequenceEqual(starts) &&
+                    trace.SequenceEqual(starts.Select((x, i) => $"{x}/{i + 1}")), "owner lost results or callbacks");
+        }
+        CheckOwner(null, 3, false);
+        CheckOwner("1", 3, true);
+        CheckOwner("0", 3, false);
+        CheckOwner("1", 4, false);
+        CheckOwner("1", 3, false, duplicate: true); // only three unique searches
+        CheckOwner("1", 3, true, interrupt: true);
+        CheckOwner("1", 3, true);
+
+        scratch.SetValue(finder, null);
+        Add(11); Add(12); Add(13); Add(14);
+        Paths.Process();
+        Require(scratch.GetValue(finder) == null, "null live scratch was not restored");
     }
 }
 '''
