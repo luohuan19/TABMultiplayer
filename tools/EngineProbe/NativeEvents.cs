@@ -20,7 +20,11 @@ internal sealed class NativeEvents
 {
     const int MaxCount = 2048, MaxBytes = 128 * 1024, MaxText = 768, MaxVariants = 48;
     const int MaxDuration = 600000, SoundBacklog = MaxCount * 4, MaxBacklog = SoundBacklog + MaxCount;
-    enum Kind : byte { Alert = 1, Message, Marker, Effect, Timed, Variants, Limited, Distant, Subject, Veteran, Desertion, Wonder }
+    enum Kind : byte
+    {
+        Alert = 1, Message, Marker, Effect, Timed, Variants, Limited, Distant, Subject,
+        Veteran, EntityVoice, Wonder, Structure, Trained, Defense
+    }
     static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
     static readonly string[] Notifications = {
         "UnitsAttacked", "ResearchCompeted", "NewUnitsAvailable", "NewTechnologiesAvailable",
@@ -40,12 +44,20 @@ internal sealed class NativeEvents
         Team = G.M("ZX.Entities.ZXEntity::get_Team"), Selectable = G.M("ZX.Entities.ZXEntity::method_12"),
         CanSelect = G.M("ZX.Components.CSelectable::get_Enabled"),
         Promotion = G.M("ZX.Entities.Human::method_41"), Economy = G.M("ZX.ZXLevelState::method_89"),
-        InterfaceSound = G.M("Class51::method_22"), Voice = G.M("Class51::method_14"),
+        Placement = G.M("ZX.Commands.Build::smethod_6"), Demolition = G.M("ZX.Commands.Destroy::vmethod_13"),
+        Training = G.M("ZX.Commands.Train::vmethod_14"), Death = G.M("ZX.Components.CLife::method_2"),
+        GroupSound = G.M("Class51::method_22"), Voice = G.M("Class51::method_14"),
+        EntityVariants = G.M("Class51::method_16"),
         Effect = G.M("Class51::method_18"), Timed = G.M("Class51::method_19"),
         Variants = G.M("Class51::method_20"), Distant = G.M("Class51::method_21");
     static readonly object Player = Enum.Parse(Team.ReturnType, "Player");
     static volatile NativeEvents publisher;
     [ThreadStatic] static int wrapped;
+    [ThreadStatic] static DXEntity speaker;
+    static readonly Type Zombie = G.T("ZX.Entities.Zombie"),
+        Tower = G.T("ZX.Entities.AttackTower"), Shocking = G.T("ZX.Entities.ShockingTower"),
+        Executor = G.T("ZX.Entities.Executor"), Ballista = G.T("ZX.Entities.Ballista"),
+        Portable = G.T("ZX.Entities.MachineWeaponPortable"), MachineGun = G.T("ZX.Entities.MachineGun");
 
     struct Item
     {
@@ -58,8 +70,9 @@ internal sealed class NativeEvents
         internal byte[] Text;
         internal string LocalText;
         internal ulong[] Names;
-        internal bool Sound => Code >= Kind.Effect && Code <= Kind.Desertion && Code != Kind.Subject;
-        internal bool Positional => Code >= Kind.Effect && Code <= Kind.Distant;
+        internal bool Sound => Positional || Code == Kind.Veteran || Code == Kind.EntityVoice ||
+                               Code == Kind.Structure || Code == Kind.Trained;
+        internal bool Positional => Code == Kind.Defense || Code >= Kind.Effect && Code <= Kind.Distant;
         internal int Bytes => Code == Kind.Wonder ? 26 : 24 + (Code == Kind.Subject ? 16 : 0) +
             (Text?.Length ?? 0) + (Names?.Length ?? (Single != 0 ? 1 : 0)) * 8;
     }
@@ -67,10 +80,11 @@ internal sealed class NativeEvents
     readonly bool publishing;
     readonly Queue<Item> pending = new Queue<Item>();
     readonly List<Item> received = new List<Item>();
+    readonly List<Item> shots = new();
     readonly Queue<Item> wonderCues = new();
     Dictionary<ulong, string> names = new(), ui = new(), voices = new();
     bool provisionalEffects = true;
-    readonly long[] checkCatalogAt = new long[(int)Kind.Desertion + 1];
+    readonly long[] checkCatalogAt = new long[(int)Kind.EntityVoice + 1];
     readonly Dictionary<(Kind, ulong), (ulong[] Ids, List<string> Files)> groups = new();
     readonly ulong[] sortedIds = new ulong[MaxVariants];
     long last = -1, messages, alerts, effects, unavailable;
@@ -78,6 +92,7 @@ internal sealed class NativeEvents
     // Positional effects only. Count at the wire boundary and again at the
     // original mixer so alerts, voices and HUD cues cannot mask silent weapons.
     long positional, emptyGroups, mixerCalls, mixerAccepted, soundMissing, soundErrors;
+    long defenses, defenseAccepted, structures, structureAccepted;
     readonly int[] groupSamples = Environment.GetEnvironmentVariable("TABMP_PROBE_AUDIO") == "1" ? new int[9] : null;
 
     internal static void Install(Harmony h, bool publishing)
@@ -97,10 +112,12 @@ internal sealed class NativeEvents
         // The two entity overloads forward to these positional ones.
         Hook(Effect, nameof(At));
         Hook(Timed, nameof(AtTimed));
+        h.Patch(EntityVariants, prefix: new HarmonyMethod(typeof(NativeEvents), nameof(EnterSpeaker)),
+            finalizer: new HarmonyMethod(typeof(NativeEvents), nameof(LeaveSpeaker)));
         Hook(Variants, nameof(AtVariants));
         Hook(Distant, nameof(AtDistant));
-        Hook(InterfaceSound, nameof(Promoted));
-        Hook(Voice, nameof(Deserted));
+        Hook(GroupSound, nameof(GroupCue));
+        Hook(Voice, nameof(VoiceCue));
         try
         {
             h.Patch(G.M("Class54::method_71"), prefix: new HarmonyMethod(typeof(NativeEvents), nameof(BeginWonder)),
@@ -150,7 +167,7 @@ internal sealed class NativeEvents
         G.F("Class51::dictionary_2")?.GetValue(null) as Dictionary<string, List<string>>;
 
     Dictionary<ulong, string> Bank(Kind kind) =>
-        kind == Kind.Veteran ? ui : kind == Kind.Desertion ? voices : names;
+        kind == Kind.Veteran ? ui : kind == Kind.EntityVoice ? voices : names;
 
     static bool Index(ref Dictionary<ulong, string> bank, List<string> entries,
                       Dictionary<ulong, string> previous = null)
@@ -254,7 +271,7 @@ internal sealed class NativeEvents
         {
             var catalog = ManagerCatalog();
             if (catalog == null) return;
-            string folder = kind == Kind.Veteran ? "Interface" : kind == Kind.Desertion ? "UnitVoices" : "Effects";
+            string folder = kind == Kind.Veteran ? "Interface" : kind == Kind.EntityVoice ? "UnitVoices" : "Effects";
             var previous = Bank(kind);
             var resolved = kind == Kind.Effect && provisionalEffects ? new Dictionary<ulong, string>() : previous;
             bool logical = false;
@@ -276,7 +293,7 @@ internal sealed class NativeEvents
                     }
             }
             if (kind == Kind.Veteran) ui = resolved;
-            else if (kind == Kind.Desertion) voices = resolved;
+            else if (kind == Kind.EntityVoice) voices = resolved;
             else { names = resolved; provisionalEffects = false; }
             Log.Info($"NATIVE EVENTS localEffects={names.Count} managerCatalog=1 refreshed=1 bank={folder} entries={resolved.Count}");
         }
@@ -391,7 +408,7 @@ internal sealed class NativeEvents
             if (id != 0) source.Push(new Item { Code = kind, Position = pos, Number = ms, Single = id });
             return;
         }
-        if (source.groupSamples != null) source.SampleGroup(kind, variants);
+        if (source.groupSamples != null) source.SampleGroup(kind == Kind.Defense ? Kind.Variants : kind, variants);
         if (variants == null || variants.Count == 0)
         {
             // The silent authority may have only empty sound directories.
@@ -440,15 +457,33 @@ internal sealed class NativeEvents
 
     static void At(object __0, PointF __1, string __2) => Audio(Kind.Effect, __0, __1, __2, null);
     static void AtTimed(object __0, PointF __1, string __2, int __3) => Audio(Kind.Timed, __0, __1, __2, null, __3);
-    static void AtVariants(object __0, PointF __1, List<string> __2, bool __3) =>
-        Audio(__3 ? Kind.Limited : Kind.Variants, __0, __1, null, __2);
+    // The entity overload forwards synchronously to the positional one.
+    // Carry the source down that call only, including nested and failed calls.
+    static void EnterSpeaker(DXEntity __1, out DXEntity __state)
+    {
+        __state = speaker;
+        speaker = __1;
+    }
+    static void LeaveSpeaker(DXEntity __state) => speaker = __state;
+    static bool Defense(DXEntity e) => e != null && (Tower.IsInstanceOfType(e) ||
+        Shocking.IsInstanceOfType(e) || Executor.IsInstanceOfType(e) || Ballista.IsInstanceOfType(e) ||
+        Portable.IsInstanceOfType(e) || MachineGun.IsInstanceOfType(e));
+
+    static void AtVariants(object __0, PointF __1, List<string> __2, bool __3)
+    {
+        // Only the camera-gated moans are reconstructed on each desktop.
+        // Death, giant footsteps and weapon hits still belong to the server.
+        if (__3 && Zombie.IsInstanceOfType(speaker)) return;
+        Audio(__3 ? Kind.Limited : Defense(speaker) ? Kind.Defense : Kind.Variants, __0, __1, null, __2);
+    }
     static void AtDistant(object __0, PointF __1, List<string> __2) => Audio(Kind.Distant, __0, __1, null, __2);
 
-    // These two announcements do not use positional effects or method_26.
-    // Never echo ordinary HUD clicks, a second voice for the player's
-    // orders, or music. Check the actual caller only on eligible requests.
-    // In particular, patching Human.method_41 itself fails on GOG's filter.
-    static bool From(MethodInfo expected)
+    // Observe the outer list request before the manager shuffles it. Only
+    // the nearest game caller counts. In particular, Class51's exclusive
+    // voice method can itself call its regular list method. Never echo a
+    // HUD click or a unit's acknowledgement of another player's command.
+    // Human.method_41 and CLife.method_2 have unpatchable exception filters.
+    static bool From(MethodInfo hook, MethodInfo expected, MethodInfo alternative = null)
     {
         try
         {
@@ -457,26 +492,38 @@ internal sealed class NativeEvents
             {
                 var frame = trace.GetFrame(i);
                 var method = frame?.GetMethod();
-                if (method == expected || (frame != null && method?.DeclaringType == null &&
-                    Harmony.GetOriginalMethodFromStackframe(frame) == expected)) return true;
+                if (frame != null && method?.DeclaringType == null)
+                    method = Harmony.GetOriginalMethodFromStackframe(frame);
+                if (method == null || method == hook || method.DeclaringType == typeof(NativeEvents)) continue;
+                if (method == expected || method == alternative) return true;
+                if (method.DeclaringType?.Assembly == Team.DeclaringType.Assembly) return false;
             }
         }
         catch (Exception) { } // Unsupported runtime: leave local playback alone.
         return false;
     }
 
-    static void Promoted(object __0, List<string> __1)
+    static void GroupCue(object __0, List<string> __1)
     {
         var source = Source;
-        if (source != null && Interface.Equals(__0) && __1?.Count > 0 && From(Promotion))
+        if (source == null || __1 == null || __1.Count == 0) return;
+        if (Interface.Equals(__0) && From(GroupSound, Promotion))
             source.Group(Kind.Veteran, __1);
+        // A successful Build can request both creation and selection, in
+        // that order. A failed placement requests neither. Capture actual
+        // requests, including a deferred retry after clearing the site.
+        else if (Effects.Equals(__0) && From(GroupSound, Placement, Demolition))
+            source.Group(Kind.Structure, __1);
+        else if (Voices.Equals(__0) && From(GroupSound, Training))
+            source.Group(Kind.Trained, __1);
     }
 
-    static void Deserted(object __0, object __1, List<string> __2)
+    static void VoiceCue(object __0, object __1, List<string> __2)
     {
         var source = Source;
-        if (source != null && Voices.Equals(__0) && EntityVoice.Equals(__1) && __2?.Count > 0 && From(Economy))
-            source.Group(Kind.Desertion, __2);
+        if (source != null && Voices.Equals(__0) && EntityVoice.Equals(__1) && __2?.Count > 0 &&
+            From(Voice, Economy, Death))
+            source.Group(Kind.EntityVoice, __2);
     }
 
     // Class55.method_7 uses a detached telescope template. The other
@@ -590,7 +637,7 @@ internal sealed class NativeEvents
     static Item Parse(BinaryReader r)
     {
         var e = new Item { Code = (Kind)r.ReadByte() };
-        if (e.Code < Kind.Alert || e.Code > Kind.Wonder) throw new InvalidDataException("Unknown native event");
+        if (e.Code < Kind.Alert || e.Code > Kind.Defense) throw new InvalidDataException("Unknown native event");
         if (e.Code == Kind.Wonder)
         {
             e.Number = r.ReadByte();
@@ -657,7 +704,15 @@ internal sealed class NativeEvents
         if (count > MaxCount || r.BaseStream.Length - r.BaseStream.Position > MaxBytes)
             throw new InvalidDataException("Native event section too large");
         received.Clear();
-        for (int i = 0; i < count; i++) received.Add(Parse(r));
+        shots.Clear();
+        // During a wave, impacts may fill all mixer channels before a tower
+        // shot is considered. Let the local mixer consider those shots first
+        // within this tick, retaining its camera, volume and cooldown rules.
+        for (int i = 0; i < count; i++)
+        {
+            var item = Parse(r);
+            (item.Code == Kind.Defense ? shots : received).Add(item);
+        }
         if (r.BaseStream.Position != r.BaseStream.Length) throw new InvalidDataException("Unexpected event data");
         if (tick <= last) return;
         last = tick;
@@ -668,7 +723,8 @@ internal sealed class NativeEvents
         {
             for (int i = 0; i < retries + count; i++)
             {
-                var e = i < retries ? wonderCues.Dequeue() : received[i - retries];
+                int index = i - retries;
+                var e = index < 0 ? wonderCues.Dequeue() : index < shots.Count ? shots[index] : received[index - shots.Count];
                 if (e.Positional) positional++;
                 try { Play(e, i < retries); }
                 catch (Exception ex)
@@ -691,10 +747,15 @@ internal sealed class NativeEvents
     void Report(long tick)
     {
         if (tick == 0 || tick % 300 == 299)
+        {
+            if (!publishing)
+                Log.Info($"NATIVE AUDIO defense={defenses} defenseAccepted={defenseAccepted} " +
+                         $"structures={structures} structureAccepted={structureAccepted}");
             Log.Info($"NATIVE EVENTS tick={tick} messages={messages} alerts={alerts} effects={effects} unavailable={unavailable} " +
                      $"droppedSounds={droppedSounds} droppedNotices={droppedNotices} " +
                      $"positional={positional} emptyGroups={emptyGroups} mixerCalls={mixerCalls} " +
                      $"mixerAccepted={mixerAccepted} soundMissing={soundMissing} soundErrors={soundErrors}");
+        }
     }
 
     // Class51 returns zero for declined requests (e.g. outside the local
@@ -755,7 +816,9 @@ internal sealed class NativeEvents
         }
         if (e.Positional && !DXWorldGrid.ExistCell(DXWorldGrid.CellFromPoint(e.Position))) { unavailable++; return; }
         // Check a provisional directory once when playback actually starts.
-        if (e.Positional && provisionalEffects && checkCatalogAt[(int)Kind.Effect] == 0) ResolveBank(Kind.Effect);
+        var kind = e.Positional || e.Code == Kind.Structure ? Kind.Effect :
+                   e.Code == Kind.Trained ? Kind.EntityVoice : e.Code;
+        if (kind == Kind.Effect && provisionalEffects && checkCatalogAt[(int)kind] == 0) ResolveBank(kind);
         if (e.Code <= Kind.Timed)
         {
             if (!names.TryGetValue(e.Single, out string single) && last >= checkCatalogAt[(int)Kind.Effect])
@@ -784,7 +847,6 @@ internal sealed class NativeEvents
         ulong key = 14695981039346656037UL;
         for (int i = 0; i < count; i++)
             key = unchecked((key ^ sortedIds[i]) * 1099511628211UL);
-        var kind = e.Positional ? Kind.Effect : e.Code;
         var groupKey = (kind, key);
         if (!groups.TryGetValue(groupKey, out var group))
         {
@@ -818,10 +880,25 @@ internal sealed class NativeEvents
         }
         var list = group.Files;
         object player = Sounds.GetValue(null);
-        if (e.Code == Kind.Veteran) InterfaceSound.Invoke(player, new object[] { Interface, list });
-        else if (e.Code == Kind.Desertion) Voice.Invoke(player, new object[] { Voices, EntityVoice, list });
+        if (e.Code == Kind.Veteran) GroupSound.Invoke(player, new object[] { Interface, list });
+        else if (e.Code == Kind.Structure)
+        {
+            structures++;
+            if (GroupSound.Invoke(player, new object[] { Effects, list }) is int id && id != 0) structureAccepted++;
+        }
+        else if (e.Code == Kind.Trained) GroupSound.Invoke(player, new object[] { Voices, list });
+        else if (e.Code == Kind.EntityVoice) Voice.Invoke(player, new object[] { Voices, EntityVoice, list });
         else if (e.Code == Kind.Distant) Mixed(Distant.Invoke(player, new object[] { Effects, e.Position, list }));
-        else Mixed(Variants.Invoke(player, new object[] { Effects, e.Position, list, e.Code == Kind.Limited }));
+        else
+        {
+            object result = Variants.Invoke(player, new object[] { Effects, e.Position, list, e.Code == Kind.Limited });
+            if (e.Code == Kind.Defense)
+            {
+                defenses++;
+                if (result is int id && id != 0) defenseAccepted++;
+            }
+            Mixed(result);
+        }
         effects++;
     }
 

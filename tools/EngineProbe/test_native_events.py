@@ -27,6 +27,12 @@ class NativeEventTests(TestCase):
                 "ZX.Entities.ZXEntity::method_12": "",
                 "ZX.Components.CSelectable::get_Enabled": "",
                 "ZX.Entities.ZXEntity::get_Team": "",
+                "ZX.Commands.Build::smethod_6": "ZX.Entities.ZXEntity|ZX.Commands.ZXCommandTarget|System.Type|System.Boolean|System.Boolean|DXVision.DXEntityTemplate",
+                "ZX.Commands.Destroy::vmethod_13": "ZX.Entities.ZXEntity|ZX.Commands.ZXCommandTarget",
+                "ZX.Commands.Train::vmethod_14": "ZX.Entities.ZXEntity",
+                "ZX.Components.CLife::method_2": "",
+                "ZX.Entities.Zombie::OnUpdate": "",
+                "Class51::method_16": "ZX.ZXSoundCategory|DXVision.DXEntity|System.Collections.Generic.List`1<System.String>|System.Boolean",
                 "ZX.Entities.Human::method_41": "System.Int32",
                 "ZX.ZXLevelState::method_89": "System.Int32",
                 "Class51::method_14": "ZX.ZXSoundCategory|ZX.ZXUniqueSoundType|System.Collections.Generic.List`1<System.String>",
@@ -37,7 +43,8 @@ class NativeEventTests(TestCase):
                 "Class51::method_22": "ZX.ZXSoundCategory|System.Collections.Generic.List`1<System.String>"
             }.items():
                 self.assertIn(f"S\t{name}\t{signature}", rows, suffix + " " + name)
-            for name in ('TheAcademy', 'TheCrystalPalace', 'TheGreatTelescope',
+            for name in ('Zombie', 'AttackTower', 'ShockingTower', 'Ballista', 'Executor',
+                         'MachineGun', 'MachineWeaponPortable', 'TheAcademy', 'TheCrystalPalace', 'TheGreatTelescope',
                          'TheSpire', 'TheTransmutator', 'TheVictorious'):
                 self.assertTrue(any(r.startswith(f'T\tZX.Entities.{name}\t') for r in rows))
 
@@ -181,6 +188,13 @@ namespace TABMP.Game
         public Info Stats;
         public Info method_22() => Stats;
     }
+    class AttackTower : Actor { }
+    class Ballista : AttackTower { }
+    class Executor : Actor { }
+    class ShockingTower : Actor { }
+    class MachineWeaponPortable : Actor { }
+    class MachineGun : MachineWeaponPortable { }
+    class Zombie : Actor { }
     class Info
     {
         public string Name { get; init; }
@@ -264,11 +278,24 @@ namespace TABMP.Game
         public void method_67() { }
         public void method_69(DXEntity e, string s, Color c, DXProjectImage image) => Add("select"+s+e.Cell.X);
         public void method_14(Category c, Unique u, List<string> items) => Add(c.ToString()+u+items.First());
-        public void method_22(Category c, List<string> items) { Mixed.Add(items); Add(c+items.First()); }
+        public int method_22(Category c, List<string> items) { Mixed.Add(items); Add(c+items.First()); return 7; }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void method_41(Action<object,List<string>> call, List<string> items) => call(Category.Interface, items);
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void method_89(Action<object,object,List<string>> call, List<string> items) =>
+            call(Category.UnitVoices, Unique.EntityVoice, items);
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public void smethod_6(Action<object,List<string>> call, List<string> creation, List<string> selected)
+        {
+            call(Category.Effects, creation);
+            call(Category.Effects, selected);
+        }
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public void vmethod_13(Action<object,List<string>> call, List<string> items) => call(Category.Effects, items);
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public void vmethod_14(Action<object,List<string>> call, List<string> items) => call(Category.UnitVoices, items);
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        public void method_2(Action<object,object,List<string>> call, List<string> items) =>
             call(Category.UnitVoices, Unique.EntityVoice, items);
         public void method_68(Point? p, string s, Color c, DXProjectImage image) => Add(s + image?.ID + p?.X);
         public void method_70(Point p, string s, DXProjectImage image, int ms) => Add(s + ms);
@@ -289,6 +316,8 @@ namespace TABMP.Game
             Mixed.Add(s);
             if (Shuffle) s.Reverse(); // deterministic stand-in for method_5's in-place shuffle
         }
+        public void method_16(Action<object,PointF,List<string>,bool> call, bool limited) =>
+            call(Category.Effects, new PointF(1, 1), new List<string> { "One.ogg" }, limited);
         public int method_20(Category c, PointF p, List<string> s, bool mode) { Mix(s); Add(s.First() + mode); return 11; }
         public int method_21(Category c, PointF p, List<string> s) { Mix(s); Add(s.Last()); return 0; }
     }
@@ -463,9 +492,9 @@ class Tests
         Player.dictionary_2 = new() { ["Effects"] = new() { "First" } };
         var receiver = new NativeEvents(false);
         var source = new NativeEvents(true);
-        var promoted = typeof(NativeEvents).GetMethod("Promoted", G.All)
+        var promoted = typeof(NativeEvents).GetMethod("GroupCue", G.All)
             .CreateDelegate<Action<object,List<string>>>();
-        var deserted = typeof(NativeEvents).GetMethod("Deserted", G.All)
+        var deserted = typeof(NativeEvents).GetMethod("VoiceCue", G.All)
             .CreateDelegate<Action<object,object,List<string>>>();
         var player = Player.class51_0;
         int initial = G.CatalogLookups;
@@ -506,6 +535,113 @@ class Tests
             Player.Mixed.Clear();
         }
         Player.dictionary_2 = null;
+    }
+
+    static void SharedCues()
+    {
+        var sound = typeof(NativeEvents).GetMethod("AtVariants", G.All)
+            .CreateDelegate<Action<object,PointF,List<string>,bool>>();
+        var effects = new NativeEvents(true);
+        Driver.InTick = true;
+        object[] outer = { new Zombie(), null };
+        Call("EnterSpeaker", outer);
+        Player.class51_0.method_16(sound, true);
+        Check(BitConverter.ToUInt16(Send(effects, 0), 0) == 0, "server camera doubled a local moan");
+        Player.class51_0.method_16(sound, false);
+        object[] inner = { new Executor(), null };
+        Call("EnterSpeaker", inner);
+        try { sound(Category.Effects, new PointF(1, 1), new List<string> { "Two.ogg" }, false); }
+        finally { Call("LeaveSpeaker", inner[1]); }
+        Player.class51_0.method_16(sound, true);
+        Call("LeaveSpeaker", outer[1]);
+        Player.class51_0.method_16(sound, true);
+        byte[] shots = Send(effects, 1);
+        Check(BitConverter.ToUInt16(shots, 0) == 3, "suppressed other effects or leaked source");
+        Driver.InTick = false;
+        var viewer = new NativeEvents(false);
+        Reject(viewer, 0, shots.Take(shots.Length - 1).ToArray());
+        Check(Player.Seen.Count == 0, "partial batch played a shot");
+        Receive(viewer, 0, shots);
+        Receive(viewer, 0, shots);
+        Check(Player.Seen.SequenceEqual(new[] { "Two.oggFalse", "One.oggFalse", "One.oggTrue" }) &&
+            Log.Samples.Last().Contains("defense=1 defenseAccepted=1"), "tower priority, limit or duplicate");
+        Player.Seen.Clear();
+        Player.Mixed.Clear();
+        var group = typeof(NativeEvents).GetMethod("GroupCue", G.All)
+            .CreateDelegate<Action<object,List<string>>>();
+        var voice = typeof(NativeEvents).GetMethod("VoiceCue", G.All)
+            .CreateDelegate<Action<object,object,List<string>>>();
+        var player = Player.class51_0;
+        var source = new NativeEvents(true);
+        var host = new NativeEvents(false);
+        var teammate = new NativeEvents(false);
+        var create = new List<string> { "local/One.ogg" };
+        var select = new List<string> { "Two.ogg" };
+        var speech = new List<string> { "Leave.ogg" };
+        player.smethod_6(group, create, select);
+        player.vmethod_13(group, select);
+        player.vmethod_14(group, speech);
+        player.method_2(voice, speech);
+        SimContext.InSim = true;
+        // A matching category is insufficient without a confirmed caller.
+        group(Category.Effects, select);
+        group(Category.UnitVoices, speech);
+        voice(Category.UnitVoices, Unique.EntityVoice, speech);
+        player.smethod_6(group, null, new());
+        player.smethod_6(group, create, select);
+        player.vmethod_13(group, select);
+        SimContext.InSim = false;
+        Driver.InTick = true;
+        player.vmethod_14(group, speech);
+        player.method_2(voice, speech);
+        Driver.InTick = false;
+        byte[] packet = Send(source, 0);
+        Check(BitConverter.ToUInt16(packet, 0) == 5 && !Encoding.UTF8.GetString(packet).Contains(".ogg"),
+            "wrong number of shared cues or remote filename");
+        // A malformed final list must not partially play earlier requests.
+        var bad = packet.ToArray();
+        Array.Clear(bad, bad.Length - 8, 8);
+        Reject(host, 0, bad);
+        bad = packet.ToArray();
+        bad[3] = 49;
+        Reject(host, 0, bad);
+        Check(Player.Seen.Count == 0, "played invalid cue batch");
+        foreach (var seat in new[] { host, teammate })
+        {
+            Receive(seat, 0, packet);
+            Receive(seat, 0, packet);
+            Check(Player.Seen.SequenceEqual(new[] {
+                "EffectsOne.ogg", "EffectsTwo.ogg", "EffectsTwo.ogg",
+                "UnitVoicesLeave.ogg", "UnitVoicesEntityVoiceLeave.ogg"
+            }) && !SimContext.Visual, "original building and unit calls: " + string.Join(",", Player.Seen));
+            Check(Log.Samples.Last().Contains("structures=3 structureAccepted=3") &&
+                Log.Report.Contains("effects=5 unavailable=0") &&
+                Log.Report.Contains("positional=0 emptyGroups=0 mixerCalls=0"), "cues inflated weapon counters");
+            Player.Seen.Clear();
+            Player.Mixed.Clear();
+        }
+        // Cross-bank names remain unavailable. A client may join before the
+        // logical manager list arrives, then regain both banks independently.
+        Player.dictionary_2 = new() { ["Interface"] = new() { "One.ogg", "Leave.ogg" } };
+        var late = new NativeEvents(false);
+        Receive(late, 0, packet);
+        Check(Player.Seen.Count == 0, "accepted shared cues from the wrong category");
+        Player.dictionary_2["Effects"] = new() { "One.ogg", "Two.ogg" };
+        Player.dictionary_2["UnitVoices"] = speech;
+        for (int tick = 1; tick <= 30; tick++)
+        {
+            SimContext.InSim = true;
+            player.smethod_6(group, create, speech);
+            player.vmethod_14(group, speech);
+            player.method_2(voice, select);
+            SimContext.InSim = false;
+            Receive(late, tick, Send(source, tick));
+        }
+        Check(Player.Seen.SequenceEqual(new[] { "EffectsOne.ogg", "UnitVoicesLeave.ogg" }),
+            "deferred catalog refresh mixed banks or replayed obsolete cues");
+        Player.dictionary_2 = null;
+        Player.Seen.Clear();
+        Player.Mixed.Clear();
     }
 
     static void AudioDiagnostics()
@@ -685,7 +821,7 @@ class Tests
         var late = new NativeEvents(false);
         int initial = G.CatalogLookups;
         Player.dictionary_2["Sounds/Interface"] = new() { "Level.ogg" };
-        var promoted = typeof(NativeEvents).GetMethod("Promoted", G.All)
+        var promoted = typeof(NativeEvents).GetMethod("GroupCue", G.All)
             .CreateDelegate<Action<object,List<string>>>();
         Player.Mixed.Clear();
         SimContext.InSim = true;
@@ -805,6 +941,7 @@ class Tests
         LateCatalog();
         PartialCatalog();
         LateAnnouncements();
+        SharedCues();
         AudioDiagnostics();
         SoundCounters();
         NoticeLanguage();
@@ -967,9 +1104,9 @@ class Tests
             "stale or unavailable actor should leave a normal cell notice");
         for (int i=13; i<=17; i++) Send(source, i);
         Player.Seen.Clear();
-        var promoted = typeof(NativeEvents).GetMethod("Promoted", G.All)
+        var promoted = typeof(NativeEvents).GetMethod("GroupCue", G.All)
             .CreateDelegate<Action<object,List<string>>>();
-        var deserted = typeof(NativeEvents).GetMethod("Deserted", G.All)
+        var deserted = typeof(NativeEvents).GetMethod("VoiceCue", G.All)
             .CreateDelegate<Action<object,object,List<string>>>();
         var player = Player.class51_0;
         player.method_41(promoted, new() { "Level.ogg" });

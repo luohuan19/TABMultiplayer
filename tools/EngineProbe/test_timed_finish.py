@@ -39,7 +39,7 @@ using System.IO;
 using System.Linq;
 
 class Session {
-    class Stopwatch {
+    internal class Stopwatch {
         public static long Time;
         public const long Frequency = 1000;
         readonly long start = Time;
@@ -83,8 +83,10 @@ class Session {
     static class EndGame { public static bool Active => false; }
     static class Log {
         public static readonly List<string> Timings = new();
+        public static readonly List<string> Phases = new();
         public static void Info(string line) {
             if (line.StartsWith("AUTH TIMING ")) Timings.Add(line);
+            if (line.StartsWith("AUTH PHASES ") || line.StartsWith("AUTH SLOW ")) Phases.Add(line);
         }
     }
     static class Mayors { public static int RoomRound; public static byte[] RoomChoice(int i) => new byte[1]; }
@@ -214,7 +216,16 @@ class Session {
         if (tick + 1 == winAt) nativeWorld.Result = "Won";
         long first = roomTiming.Now;
         int logic = tick < 300 ? 7 : 9;
-        Stopwatch.Time += logic + 3 + (tick == 3 ? 300 : 0);
+        roomTiming.BeginPhase();
+        Stopwatch.Time += 2 + (tick == 3 ? 300 : 0);
+        roomTiming.Split(RoomPhase.Physics);
+        Stopwatch.Time += 1;
+        roomTiming.Split(RoomPhase.Colony);
+        roomTiming.BeginPhase();
+        Stopwatch.Time += logic - 2;
+        roomTiming.Split(RoomPhase.Shared);
+        Stopwatch.Time += 2;
+        roomTiming.Split(RoomPhase.Paths);
         long second = roomTiming.Now;
         Stopwatch.Time += 2;
         roomTiming.Frame(first, second, logic);
@@ -241,6 +252,50 @@ class Session {
             "AUTH TIMING ticks=300 logicUs=7000 physicsOrdersUs=4000 deferredUs=2000 publishUs=6000 otherUs=1000 totalUs=20000 maxUs=319000",
             "AUTH TIMING ticks=600 logicUs=9000 physicsOrdersUs=3000 deferredUs=2000 publishUs=6000 otherUs=1000 totalUs=21000 maxUs=21000"
         }));
+        string Costs(int physics, int shared) =>
+            $"physicsUs={physics} colonyUs=1000 ordersUs=0 beginUs=0 localUs=0 tilesUs=0 sharedUs={shared} " +
+            "spritesUs=0 systemsUs=0 pathsUs=2000 interpUs=0 checksumUs=0";
+        Check(Log.Phases.SequenceEqual(new[] {
+            "AUTH PHASES ticks=300 " + Costs(3000, 5000),
+            "AUTH SLOW ticks=300 tick=3 totalUs=319000 logicUs=7000 deferredUs=2000 publishUs=6000 " + Costs(302000, 5000),
+            "AUTH PHASES ticks=600 " + Costs(2000, 7000),
+            "AUTH SLOW ticks=600 tick=300 totalUs=21000 logicUs=9000 deferredUs=2000 publishUs=6000 " + Costs(2000, 7000)
+        }));
+        // No extra line on an exact boundary. A one-tick tail has no
+        // contribution from the first 300 ticks or the final ACK drain.
+        Log.Timings.Clear();
+        Log.Phases.Clear();
+        Run(0, timer:"301");
+        Check(Log.Timings.Count == 2 && Log.Phases.Count == 4);
+        Check(Log.Timings[1] == "AUTH TIMING ticks=301 logicUs=9000 physicsOrdersUs=3000 deferredUs=2000 publishUs=6000 otherUs=1000 totalUs=21000 maxUs=21000");
+        Check(Log.Phases[2] == "AUTH PHASES ticks=301 " + Costs(2000, 7000));
+        Check(Log.Phases[3] == "AUTH SLOW ticks=301 tick=300 totalUs=21000 logicUs=9000 deferredUs=2000 publishUs=6000 " + Costs(2000, 7000));
+        Log.Timings.Clear();
+        Log.Phases.Clear();
+        Run(0, stop:true);
+        Check(Log.Timings.Single() == "AUTH TIMING ticks=6 logicUs=7000 physicsOrdersUs=53000 deferredUs=2000 publishUs=6000 otherUs=1000 totalUs=69000 maxUs=319000");
+        Check(Log.Phases.SequenceEqual(new[] {
+            "AUTH PHASES ticks=6 " + Costs(52000, 5000),
+            "AUTH SLOW ticks=6 tick=3 totalUs=319000 logicUs=7000 deferredUs=2000 publishUs=6000 " + Costs(302000, 5000)
+        }));
+        Log.Timings.Clear();
+        Log.Phases.Clear();
+        var sample = new AuthorityTiming(Stopwatch.StartNew());
+        sample.Flush();
+        sample.Frame(0, 0, 0);
+        sample.Flush();
+        Check(Log.Timings.Count == 0 && Log.Phases.Count == 0);
+        Stopwatch.Time += 10;
+        sample.Frame(0, 8, 7);
+        sample.Finish(1, 0);
+        // Tick two failed before publication. Its partial values must
+        // never leak into the summary during cleanup.
+        Stopwatch.Time += 500;
+        sample.Frame(10, 500, 480);
+        sample.Flush();
+        sample.Flush();
+        Check(Log.Timings.Single() == "AUTH TIMING ticks=1 logicUs=7000 physicsOrdersUs=1000 deferredUs=2000 publishUs=0 otherUs=0 totalUs=10000 maxUs=10000");
+        Check(Log.Phases.Count == 2);
     }
     public static void Main() {
         CheckTimingWindows();

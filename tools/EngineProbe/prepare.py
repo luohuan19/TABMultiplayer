@@ -23,6 +23,7 @@ import prepare_power
 import prepare_paths
 import prepare_deferred
 import prepare_enhancers
+import prepare_phases
 
 
 def prepare(root):
@@ -50,7 +51,7 @@ def prepare(root):
                  'AuthorityPacing', 'SeatPacing', 'SeatFrameStats', 'SeatFrameLimiter',
                  'DesktopSeat', 'SeatConnection', 'EdgeRepairStream', 'RoomProbe', 'MayorBallot', 'RoomMayors',
                  'CloudImport', 'CloudSave', 'RoomPassword', 'ResumeStream', 'FrozenStats', 'FrozenDisplay',
-                 'NativePacket', 'NativeColony', 'NativeVisual', 'NativeInfection', 'NativeGrid', 'NativeOrders', 'NativeOrderBinding', 'NativeSlot',
+                 'NativePacket', 'NativeColony', 'NativeVisual', 'NativeWalls', 'NativeZombieAudio', 'NativeInfection', 'NativeGrid', 'NativeOrders', 'NativeOrderBinding', 'NativeSlot',
                  'NativeEvents', 'NativeNoticeText', 'NativeEffects', 'NativeWonder', 'NativeEnd', 'NativeResult',
                  'NativeReturns', 'NativeRecall', 'RouteBatch',
                  'NativeAnimation', 'NativeCamera', 'NativePlayTest', 'NativeMayors', 'NativeWorld', 'NativeDecode', 'NativePacing', 'NativeSeat', 'NativeRecovery',
@@ -195,8 +196,17 @@ def prepare(root):
                'if (_autoDone || (Cfg.Mode != Mode.Host && !(CloudImport.Creating && _replayLoadStarted)) ||')
     patch_once(session, '_runDir = Path.Combine(RunsDir(), "rec-" + text +',
                '_runDir = CloudImport.Creating ? Cfg.Continue : Path.Combine(RunsDir(), "rec-" + text +')
+    # Each offline generator has a fresh profile. Its survival progression
+    # does not belong to the host. Only ignore that room-local admission
+    # check for a validated new map. Never mutate the game account or theme.
+    patch_once(session, 'object obj = Prop(theme, "Locked");',
+               'object obj = Prop(theme, "Locked");\n'
+               '\t\t\tif (CloudImport.Creating && obj is true)\n'
+               '\t\t\t{\n'
+               '\t\t\t\tLog.Info($"CLOUD MAP using selected theme={Cfg.NewTheme} despite fresh profile");\n'
+               '\t\t\t\tobj = false;\n'
+               '\t\t\t}')
     for error in ('Log.Warn($"Game setup: map theme {Cfg.NewTheme}',
-                  'Log.Warn("Game setup: map theme " + Prop(theme, "Name")',
                   'Log.Error("Game setup: starting the new game failed",',
                   'Log.Error("Saving the start state failed",'):
         line, = (line for line in session.read_text(encoding='utf-8').splitlines()
@@ -483,6 +493,7 @@ def prepare(root):
     prepare_paths.install_batches(lab / 'TABMP.Sim/Paths.cs')
     prepare_deferred.apply(lab / 'TABMP.Sim/Deferred.cs', patches)
     prepare_enhancers.apply(lab / 'TABMP.Sim/Enhancers.cs')
+    prepare_phases.apply(driver)
 
     # The generic object reader only creates value types. The engine's AI
     # snapshot is a class. Supply that specific destination during restore,

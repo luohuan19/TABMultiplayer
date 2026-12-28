@@ -7,9 +7,9 @@ export DOCKER_HOST=unix:///var/run/docker.sock
 n=${1:-1}
 ticks=${2:-1800}
 usage() {
-    echo '用法 bash tools/try-room-v442.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
+    echo '用法 bash tools/try-room-v443.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
     echo '不限时开房请用云端房主窗口。' >&2
-    echo "查看状态 bash tools/try-room-v442.sh --status" >&2
+    echo "查看状态 bash tools/try-room-v443.sh --status" >&2
     exit 2
 }
 public_port=25565
@@ -199,7 +199,7 @@ while monotonic() < deadline:
 fi
 expected=${TABMP_ROOM_SHA256:-}
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || { echo '尚未配置房间包校验值。'; exit 2; }
-pkg=tools/TABMP-catchup.7-room-v442.zip
+pkg=tools/TABMP-catchup.7-room-v443.zip
 test "$(sha256sum "$pkg" | cut -d ' ' -f1)" = "$expected" || { echo '房间程序校验失败，未创建房间。'; exit 1; }
 image=$(cat tools/runtime-10/image.id)
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -242,6 +242,8 @@ state="$state updates=[0-9]+ created=[0-9]+ removed=[0-9]+ poses=[0-9]+ bytes=[0
 state="$state workMs=[0-9]+([.,][0-9]+)?( (positions|models|world|pack|merge|capture|emit)Ms=[0-9]+([.,][0-9]+)?)+( (row|colony|model|grid)Bytes=[0-9]+)*"
 final='AUTH FINAL slot=[1-6] ack=[0-9]+ duplicates=[0-9]+ failure=none'
 timing='AUTH TIMING ticks=[0-9]+ logicUs=[0-9]+ physicsOrdersUs=[0-9]+ deferredUs=[0-9]+ publishUs=[0-9]+ otherUs=[0-9]+ totalUs=[0-9]+ maxUs=[0-9]+'
+phases='physicsUs=[0-9]+ colonyUs=[0-9]+ ordersUs=[0-9]+ beginUs=[0-9]+ localUs=[0-9]+ tilesUs=[0-9]+ sharedUs=[0-9]+ spritesUs=[0-9]+ systemsUs=[0-9]+ pathsUs=[0-9]+ interpUs=[0-9]+ checksumUs=[0-9]+'
+timing="$timing|AUTH PHASES ticks=[0-9]+ $phases|AUTH SLOW ticks=[0-9]+ tick=[0-9]+ totalUs=[0-9]+ logicUs=[0-9]+ deferredUs=[0-9]+ publishUs=[0-9]+ $phases"
 events='NATIVE EVENTS tick=[0-9]+ messages=[0-9]+ alerts=[0-9]+ effects=[0-9]+ unavailable=[0-9]+ droppedSounds=[0-9]+ droppedNotices=[0-9]+'
 events="$events positional=[0-9]+ emptyGroups=[0-9]+ mixerCalls=[0-9]+ mixerAccepted=[0-9]+ soundMissing=[0-9]+ soundErrors=[0-9]+"
 end='AUTH COMPLETE ticks=[1-9][0-9]* slot=0'
@@ -359,7 +361,7 @@ cleanup() {
                     collected=
                     break
                 fi
-                if collected=$(bash tools/cloud-host-v442.sh collect "$cloud_id" </dev/null) &&
+                if collected=$(bash tools/cloud-host-v443.sh collect "$cloud_id" </dev/null) &&
                     [[ $collected == finished || -n $outcome || $status != 0 ]]; then
                     if [[ $expected == final ]] && ! {
                         cp -- "$base/latest" "$base/.finished" &&
@@ -552,15 +554,15 @@ echo "房间已就绪，用时 ${SECONDS} 秒。预计约 $(date -d "+10 minutes
 echo '可在启动器设置画面帧率上限。开局后按 Ctrl+Shift+I 切换帧率和主机延迟显示。'
 if (( public_mode )); then
     echo "本次公网入口 $public_ip:$public_port 已在主机监听，仍需云防火墙允许 TCP $public_port。"
-    echo '房主用 v4.4.2 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
+    echo '房主用 v4.4.3 的 JoinRoom.exe，选公网直连（TLS 加密），SSH 别名 mc，席位 1，ZIP 留空。SSH 只取票。'
     echo '可先点「只检查连接」。公网失败时，同一窗口可改选「自动 SSH 转发」，无需重开房间。'
     if (( invite )); then echo '队友选择房间号加入，输入本局房间号和密码。'
     else echo '队友用公网直连（TLS 加密）和各自的私有席位 ZIP。无需填写地址、端口或 SSH。'; fi
 elif (( ${#nb[@]} )); then
-    echo "房主打开 v4.4.2 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
+    echo "房主打开 v4.4.3 的 JoinRoom.exe，选游戏目录、NetBird 直连，地址 $ip4，别名 mc，席位 1，留空 ZIP 和端口。"
     echo "队友选择 NetBird 直连，填 $ip4，使用房主私发的对应席位 ZIP，无需运行 SSH。"
 else
-    echo '房主打开 v4.4.2 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
+    echo '房主打开 v4.4.3 的 JoinRoom.exe，选游戏目录、自动 SSH、别名 mc、席位 1，留空 ZIP。'
 fi
 if (( !invite && (n > 1 || ${#nb[@]}) )); then
     for i in $(seq "$n"); do echo "scp mc:tabmp-check/current/seat-$i.zip ."; done

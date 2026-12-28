@@ -22,24 +22,26 @@ class NativePreferencesTests(TestCase):
         self.assertLess(new_room.index('JoinRoom.CheckHostComponents();'), new_room.index('Remote(host, "new"'))
         self.assertLess(new_room.index('JoinRoom.CheckHostComponents();'), new_room.index('Remote(host, "upload"'))
         self.assertIn('if (RoomComponents(assembly))', JOIN)
+        version = (HERE / 'NativeWorld.cs').read_text().split("const int Version = ", 1)[1].split(';', 1)[0]
+        self.assertIn("version == " + version + ";", JOIN)
         self.assertIn('if (request.Rejoin) return Return(', JOIN)
         self.assertIn('return Launch(request, game, null, seat, modBytes, port, progress, report, previous);', JOIN)
         self.assertIn('Launch(request, game, archive, seat, modBytes, port, progress, report);', JOIN)
         self.assertIn('info.EnvironmentVariables["TABMP_NATIVE_ROOM"] = NativeRecall.Enabled ? "1" : "0";', JOIN)
         self.assertIn('if (request.Classic) info.EnvironmentVariables["TABMP_SEAT_CLASSIC"] = "1";', JOIN)
         self.assertIn('画面兼容模式', JOIN)
-        self.assertIn('无法加入 v4.4.1 及更早的房间', JOIN)
+        self.assertIn('无法加入 v4.4.2 及更早的房间', JOIN)
         for key in ('Ctrl+Shift+I', 'Ctrl+Shift+J', 'Ctrl+Shift+P', 'Shift+中键', '按住 ~', '空格'):
             self.assertIn(key, JOIN)
 
     def test_cloud_version_and_host_scripts(self):
         self.assertIn('AssemblyProduct("TABMP Cloud Room")', JOIN)
-        self.assertIn('AssemblyVersion("4.4.2.0")', JOIN)
-        self.assertIn('AssemblyFileVersion("4.4.2.0")', JOIN)
-        self.assertIn('AssemblyInformationalVersion("4.4.2")', JOIN)
-        self.assertIn('Text = "TABMP 云端房间 v4.4.2"', JOIN)
-        self.assertIn('Text = "TABMP 云端开房 v4.4.2"', HOST)
-        self.assertIn('TABMP v4.4.2 云端房间', (HERE / 'PerformanceSummary.cs').read_text())
+        self.assertIn('AssemblyVersion("4.4.3.0")', JOIN)
+        self.assertIn('AssemblyFileVersion("4.4.3.0")', JOIN)
+        self.assertIn('AssemblyInformationalVersion("4.4.3")', JOIN)
+        self.assertIn('Text = "TABMP 云端房间 v4.4.3"', JOIN)
+        self.assertIn('Text = "TABMP 云端开房 v4.4.3"', HOST)
+        self.assertIn('TABMP v4.4.3 云端房间', (HERE / 'PerformanceSummary.cs').read_text())
         self.assertIn('version.ProductName == "TABMP Cloud Room" && version.FileMajorPart >= 4', FORM)
         self.assertIn('{Txt.CloudRoom} v{version.FileMajorPart}.{version.FileMinorPart}', FORM)
         self.assertIn('version.FileBuildPart > 0 ? $".{version.FileBuildPart}" : ""', FORM)
@@ -49,10 +51,10 @@ class NativePreferencesTests(TestCase):
 
         start = (HERE / 'cloud-host.sh').read_text()
         room = (HERE / 'try-room.sh').read_text()
-        self.assertIn('bash tabmp-check/tools/cloud-host-v442.sh ', HOST)
-        self.assertIn('bash tools/try-room-v442.sh ', start)
-        self.assertIn('bash tools/cloud-host-v442.sh collect ', room)
-        self.assertIn('pkg=tools/TABMP-catchup.7-room-v442.zip', room)
+        self.assertIn('bash tabmp-check/tools/cloud-host-v443.sh ', HOST)
+        self.assertIn('bash tools/try-room-v443.sh ', start)
+        self.assertIn('bash tools/cloud-host-v443.sh collect ', room)
+        self.assertIn('pkg=tools/TABMP-catchup.7-room-v443.zip', room)
         for source in (HOST, start, room):
             self.assertNotIn('-v401.', source)
             self.assertNotIn('-v410.', source)
@@ -154,6 +156,7 @@ class Test {
 
     static void Check(bool ok) { if (!ok) throw new Exception("Desktop preference invariant"); }
     static void TestComponents() {
+        foreach (bool previous in new[] { true, false }) {
         var asm=AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("RoomFixture"), AssemblyBuilderAccess.Run);
         var module=asm.DefineDynamicModule("RoomFixture");
         Check(!RoomComponents(asm));
@@ -162,7 +165,14 @@ class Test {
         module.DefineType("TABMP.MP.NativePacket").CreateType();
         Check(!RoomComponents(asm));
         module.DefineType("TABMP.MP.NativeRecall").CreateType();
-        Check(RoomComponents(asm));
+        Check(!RoomComponents(asm));
+        var world = module.DefineType("TABMP.MP.NativeWorld");
+        var field = world.DefineField("Version", typeof(int), FieldAttributes.Assembly | FieldAttributes.Literal |
+            FieldAttributes.Static | FieldAttributes.HasDefault);
+        field.SetConstant(previous ? 0x47564154 : 0x48564154);
+        world.CreateType();
+        Check(RoomComponents(asm) == !previous);
+        }
     }
     static void TestTransfer() {
         var cloud = new ProcessStartInfo();

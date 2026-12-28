@@ -34,9 +34,10 @@ class TileHooks(TestCase):
         self.assertIn('id <= previousId) ordered = false;', after)
         self.assertIn('if (!ordered) TilePhase.ParallelFor(_allCount, _sortTile, ThreadsWanted);', after)
         colour = 'TilePhase.RunColour(array[i], num, _runOrder, _tileEnts, body, ThreadsWanted'
-        self.assertEqual(after.count(colour + ', near: near);'), 1)
+        scheduled = colour + ', near: near, residents: _markResident == null ? null : _residentCells);'
+        self.assertEqual(after.count(scheduled), 1)
         self.assertEqual(before.split('private static void RunPass')[1],
-                         after.split('private static void RunPass')[1].replace(colour + ', near: near);', colour + ');'))
+                         after.split('private static void RunPass')[1].replace(scheduled, colour + ');'))
         phase = self.phase.read_text()
         for counter in ('OpsCaptured', 'TilesRun'):
             self.assertIn('else Interlocked.Increment(ref ' + counter + ');', phase)
@@ -104,15 +105,18 @@ class TileHooks(TestCase):
         subprocess.run(['dotnet', 'build', '--configuration', 'Release'], cwd=self.lab, check=True, timeout=90)
         binary = self.lab / 'bin/Release/net8.0/Test.dll'
 
-        def run(threads=4, elastic=1, barriers=0):
+        def run(threads=4, elastic=1, barriers=0, schedule=None):
             env = {k: v for k, v in os.environ.items() if not k.startswith('TABMP_PROBE_')}
             env.update(TILE_TEST_THREADS=str(threads), TABMP_PROBE_ELASTIC=str(elastic),
                        TABMP_PROBE_BARRIER=str(barriers))
+            if schedule is not None:
+                env['TABMP_PROBE_TILE_SCHEDULE'] = str(schedule)
             return subprocess.run(['dotnet', binary], cwd=self.lab, check=True, timeout=90,
                                   env=env, text=True, stdout=subprocess.PIPE).stdout
 
         for threads, elastic in ((1, 1), (2, 0), (3, 1), (4, 0), (4, 1), (6, 1)):
             self.assertIn(f'cells={threads >= 4} traces=ok', run(threads, elastic))
+        self.assertIn('cells=True traces=ok', run(schedule=0))
         measured = run(barriers=1)
         self.assertIn('part=cells calls=2 jobs=38 ', measured)
         self.assertIn('part=sort calls=1 ', measured)
@@ -227,6 +231,61 @@ TEST = r'''
             Round(new[] {9}, "8,9");
             Round(Array.Empty<int>(), "");
             TilePhase.IsColonist = null;
+        }
+        static void ResidentCells() {
+            // A resident is the first unit of an unordered block. Its
+            // marker must survive the complement used for the sort flag.
+            Grow(4609);
+            bool schedule = Enabled && Environment.GetEnvironmentVariable("TABMP_PROBE_TILE_SCHEDULE") != "0";
+            bool present = true;
+            int workers = 0, coordinator = 0;
+            TilePhase.IsColonist = e => {
+                if (SimContext.Entered) Interlocked.Increment(ref workers);
+                else coordinator++;
+                return present && (e.Index == 512 || e.Index == 1024 || e.Index == 4608);
+            };
+            foreach (var e in _shared) e.Raw = new Point((e.Index % 5) * 3 * TileCells, 0);
+            _shared[512].ID = 511;
+            foreach (var mode in new[] {0, 1, 2, 3, 0}) {
+                present = mode != 1;
+                _tileRev = mode == 2;
+                _orderSeed = mode == 3 ? 5UL : 0UL;
+                workers = coordinator = 0;
+                Run(true, false);
+                bool marked = schedule && mode < 2;
+                if (marked && (workers != _shared.Count || coordinator != 0))
+                    throw new Exception("duplicate or missing resident classification");
+                if (!marked && (workers != 0 || coordinator == 0))
+                    throw new Exception("unsupported resident scheduling");
+                if (marked) foreach (var tile in _colourTiles[0]) {
+                    if (tile == null) continue;
+                    bool wanted = present && (tile.Key == 6 || tile.Key == 9 || tile.Key == 12);
+                    if (tile.HasColonist != wanted) throw new Exception("stale resident mask");
+                }
+            }
+            if (schedule) {
+                // 922 + 922 + 921 outweighs both independent tiles. The
+                // serial job moves first, then the other two keep rank order.
+                var order = new int[] {0,1,2,3,4};
+                var visits = new List<int>();
+                var commits = new List<int>();
+                SimContext.NextId = 0;
+                TilePhase.RunColour(_colourTiles[0], 5, order, _tileEnts, e => {
+                    int rank = e.Index % 5;
+                    if (rank >= 2) visits.Add(rank);
+                    if (!TilePhase.TryNextSimId(out long id) || (id-1)%5 != rank)
+                        throw new Exception("compaction changed ID stride");
+                    TilePhase.Capture(() => commits.Add(rank));
+                }, ThreadsWanted, residents: _residentCells);
+                if (order[0] != 2 || order[1] != 0 || order[2] != 1 ||
+                    visits.Count != 2765 || commits.Count != _shared.Count)
+                    throw new Exception("resident job priority or count");
+                foreach (var trace in new[] {visits, commits})
+                    for (int i = 1; i < trace.Count; ++i)
+                        if (trace[i-1] > trace[i]) throw new Exception("resident or commit order");
+            }
+            TilePhase.IsColonist = null;
+            _shared.Clear();
         }
         static void Grow(int n) {
             while (_shared.Count < n) {
@@ -373,6 +432,7 @@ TEST = r'''
             TilePhase.ParallelFor(1, i=>{}, ThreadsWanted);
             if (Environment.GetEnvironmentVariable("TABMP_PROBE_BARRIER") == "1") { Diagnostics(); return; }
             ColonistOrder();
+            ResidentCells();
             Compare(true);
             foreach (int n in new[] {1, 4095, 4096, 4097, 4609, 6217}) {
                 Grow(n);

@@ -325,46 +325,101 @@ public sealed partial class Session
 
     // Only Serve owns a clock. Benchmarks, followers and extensions also
     // call AuthorityStep, but have no live room window to account for.
-    AuthorityTiming roomTiming;
+    internal AuthorityTiming roomTiming;
 
-    sealed class AuthorityTiming
+    internal enum RoomPhase { Physics, Colony, Orders, Begin, Local, Tiles, Shared, Sprites, Systems, Paths,
+                              Interp, Checksum, Deferred, Publish, Count }
+
+    internal sealed class AuthorityTiming
     {
         const int Window = 300;
         readonly Stopwatch clock;
-        long firstFrame, deferred, publish, total, peak;
-        double logic;
+        readonly long[] frame = new long[(int)RoomPhase.Count], sums = new long[(int)RoomPhase.Count],
+            slow = new long[(int)RoomPhase.Count];
+        long frameElapsed, firstFrame, total, peak, peakTick, phaseStart, completed;
+        int samples;
+        double logic, frameLogic, peakLogic;
 
         internal AuthorityTiming(Stopwatch clock) { this.clock = clock; }
         internal long Now => clock.ElapsedTicks;
+
+        // The synchronous room driver records boundaries around whole passes,
+        // never inside an entity or on a worker. No sampling or extra barrier.
+        internal void BeginPhase() => phaseStart = Now;
+        internal void Split(RoomPhase phase)
+        {
+            long now = Now;
+            frame[(int)phase] += now - phaseStart;
+            phaseStart = now;
+        }
 
         // The first frame runs exactly one tick synchronously. Its residual
         // includes physics, command execution and the driver's housekeeping.
         // The locked second frame only drains the completed tick's boundary.
         internal void Frame(long first, long second, double logicMs)
         {
-            firstFrame += second - first;
-            deferred += Now - second;
-            logic += logicMs;
+            frameElapsed = second - first;
+            frame[(int)RoomPhase.Deferred] += Now - second;
+            frameLogic = logicMs;
         }
 
-        internal void Publish(long start) => publish += Now - start;
+        internal void Publish(long start) => frame[(int)RoomPhase.Publish] += Now - start;
 
-        static long MeanUs(long ticks) => (long)(ticks * 1000000.0 / Stopwatch.Frequency / Window);
+        long MeanUs(long ticks) => (long)(ticks * 1000000.0 / Stopwatch.Frequency / samples);
+
+        static string Breakdown(long[] sample, int count)
+        {
+            long Us(RoomPhase part) => (long)(sample[(int)part] * 1000000.0 / Stopwatch.Frequency / count);
+            return $"physicsUs={Us(RoomPhase.Physics)} colonyUs={Us(RoomPhase.Colony)} ordersUs={Us(RoomPhase.Orders)} " +
+                   $"beginUs={Us(RoomPhase.Begin)} localUs={Us(RoomPhase.Local)} tilesUs={Us(RoomPhase.Tiles)} " +
+                   $"sharedUs={Us(RoomPhase.Shared)} spritesUs={Us(RoomPhase.Sprites)} systemsUs={Us(RoomPhase.Systems)} " +
+                   $"pathsUs={Us(RoomPhase.Paths)} interpUs={Us(RoomPhase.Interp)} checksumUs={Us(RoomPhase.Checksum)}";
+        }
 
         internal void Finish(long ticks, long begin)
         {
             long work = Now - begin;
+            // Only a finished tick contributes to the window. A failure in
+            // publication can leave Frame and Split populated for the next tick.
+            completed = ticks;
+            firstFrame += frameElapsed;
+            logic += frameLogic;
             total += work;
-            peak = Math.Max(peak, work);
-            if (ticks % Window != 0) return;
-            long frameUs = MeanUs(firstFrame), deferredUs = MeanUs(deferred);
-            long logicUs = Math.Min(frameUs, (long)(logic * 1000 / Window));
-            long publishUs = MeanUs(publish), totalUs = MeanUs(total);
+            // Keep all components of the same slow tick, not a sum of
+            // unrelated maxima. Tick IDs on the wire start at zero.
+            if (work > peak || samples == 0)
+            {
+                peak = work;
+                peakTick = ticks - 1;
+                peakLogic = frameLogic;
+                Array.Copy(frame, slow, frame.Length);
+            }
+            for (int i = 0; i < frame.Length; i++)
+            {
+                sums[i] += frame[i];
+                frame[i] = 0;
+            }
+            if (++samples == Window) Flush();
+        }
+
+        internal void Flush()
+        {
+            if (samples == 0) return;
+            long ticks = completed;
+            long frameUs = MeanUs(firstFrame), deferredUs = MeanUs(sums[(int)RoomPhase.Deferred]);
+            long logicUs = Math.Min(frameUs, (long)(logic * 1000 / samples));
+            long publishUs = MeanUs(sums[(int)RoomPhase.Publish]), totalUs = MeanUs(total);
             long otherUs = totalUs - frameUs - deferredUs - publishUs;
             long maxUs = (long)(peak * 1000000.0 / Stopwatch.Frequency);
             Log.Info($"AUTH TIMING ticks={ticks} logicUs={logicUs} physicsOrdersUs={frameUs - logicUs} " +
                 $"deferredUs={deferredUs} publishUs={publishUs} otherUs={otherUs} totalUs={totalUs} maxUs={maxUs}");
-            firstFrame = deferred = publish = total = peak = 0;
+            Log.Info($"AUTH PHASES ticks={ticks} " + Breakdown(sums, samples));
+            long PeakUs(RoomPhase part) => (long)(slow[(int)part] * 1000000.0 / Stopwatch.Frequency);
+            Log.Info($"AUTH SLOW ticks={ticks} tick={peakTick} totalUs={maxUs} logicUs={(long)(peakLogic * 1000)} " +
+                $"deferredUs={PeakUs(RoomPhase.Deferred)} publishUs={PeakUs(RoomPhase.Publish)} " + Breakdown(slow, 1));
+            Array.Clear(sums, 0, sums.Length);
+            firstFrame = total = peak = 0;
+            samples = 0;
             logic = 0;
         }
     }
@@ -590,6 +645,7 @@ public sealed partial class Session
         }
         finally
         {
+            roomTiming?.Flush();
             roomTiming = null;
             foreach (var peer in peers) peer?.Dispose();
         }

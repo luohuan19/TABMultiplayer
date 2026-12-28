@@ -315,10 +315,11 @@ internal static class ViewDelta
             int bits, copies;
             internal int Size => bits + Math.Min(copies, 25);
             internal void Break() { bits = Size; copies = 0; }
+            internal void Copy() => copies++;
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal void Add(uint x, uint y, bool compact = false)
             {
-                if ((x | y) == 0) { copies++; return; }
+                if ((x | y) == 0) { Copy(); return; }
                 Break();
                 x = Zig(unchecked((int)x));
                 y = Zig(unchecked((int)y));
@@ -426,6 +427,19 @@ internal static class ViewDelta
                 else
                 {
                     ref Trail p = ref prior[i];
+                    // An unchanged row with five zero shifts has the same
+                    // copy cost in all three predictors and no active tag.
+                    // Clear the output slot: a roster edit may have shifted
+                    // a stationary row over another actor's old trail.
+                    if (phase >= 0 && (x | y) == 0 && p.Idle)
+                    {
+                        dest = default;
+                        raw.Copy();
+                        residual.Copy();
+                        phased.Copy();
+                        i++;
+                        continue;
+                    }
                     dest.A = p.B;
                     dest.B = p.C;
                     dest.C = p.D;
@@ -437,10 +451,9 @@ internal static class ViewDelta
                         var estimate = Estimate(ref p, phase);
                         uint rx = unchecked(x - estimate.X), ry = unchecked(y - estimate.Y);
                         phased.Add(rx, ry, compact);
-                        bool idle = p.Idle;
-                        if (stable && (!idle || (x | y) != 0))
+                        if (stable)
                         {
-                            if (idle)
+                            if ((x | y) != 0 && p.Idle)
                             {
                                 waking[wakes++] = j;
                                 activeBits += IndexBits;

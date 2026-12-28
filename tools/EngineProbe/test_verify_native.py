@@ -122,11 +122,21 @@ class ReceiptTests(unittest.TestCase):
         timing = ('AUTH TIMING ticks=300 logicUs=53102 physicsOrdersUs=13420 deferredUs=3210 '
                   'publishUs=5210 otherUs=220 totalUs=75162 maxUs=140040')
         numeric.insert(3, timing)
+        phases = ('physicsUs=234 colonyUs=1000 ordersUs=0 beginUs=0 localUs=35 tilesUs=50 sharedUs=42000 '
+                  'spritesUs=300 systemsUs=0 pathsUs=2000 interpUs=0 checksumUs=239')
+        average = 'AUTH PHASES ticks=300 ' + phases
+        peak = 'AUTH SLOW ticks=300 tick=127 totalUs=140040 logicUs=90000 deferredUs=100 publishUs=5000 ' + phases
+        numeric[4:4] = [average, peak]
+        # Serve flushes the last 60 completed samples after the final ACKs.
+        numeric[-1:-1] = [line.replace('ticks=300', 'ticks=360').replace('tick=127', 'tick=359')
+                          for line in (timing, average, peak)]
         binding = f'NATIVE BEGIN source=True count=7025 rows={D}'
         numeric.insert(0, binding)
         self.save(moved, numeric[:2] + ['unrelated event'] * 150 +
                   [events + ' private', events.replace('effects=7', 'effects=private'),
                    timing + ' private', timing.replace('logicUs=53102', 'logicUs=private'),
+                   average + ' private', peak.replace('tick=127', 'tick=private'),
+                   average.replace('sharedUs=42000', 'sharedUs=private'), peak + ' name=private',
                    binding + ' private', binding.replace('True', 'False'),
                    'AUTH FINAL slot=2 ack=0 duplicates=0 failure=private',
                    numeric[2] + ' private', numeric[2] + ' note=private',

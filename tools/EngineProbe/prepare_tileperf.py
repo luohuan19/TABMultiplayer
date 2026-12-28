@@ -43,7 +43,8 @@ def apply(lab):
     if d.count(start) != 1 or d.count(end) != 1 or d.index(end) < d.index(start):
         raise ValueError('Unexpected tile indexing loop')
     serial = d[d.index(start) + len('\t\tint num2 = 0;\n'):d.index(end)]
-    d = _replace(d, serial, '''		if (ReplayClock.Optimize && count >= 8 * TileCellBlock && ThreadsWanted >= 4 &&
+    d = _replace(d, serial, '''		_markResident = null;
+		if (ReplayClock.Optimize && count >= 8 * TileCellBlock && ThreadsWanted >= 4 &&
 			TileCells > 0 && ModInfo.Build?.Id == "gog" && ModInfo.Build.Md5 == ModInfo.ExpectedExeMd5)
 			ordered = MapTileCells(count, out num2);
 		else
@@ -59,7 +60,7 @@ def apply(lab):
     # The sprite and position passes select their existing 2x2 groups in
     # RunPass. Pass the same flag through without changing any run order.
     colour = 'TilePhase.RunColour(array[i], num, _runOrder, _tileEnts, body, ThreadsWanted'
-    d = _replace(d, colour + ');', colour + ', near: near);')
+    d = _replace(d, colour + ');', colour + ', near: near, residents: _markResident == null ? null : _residentCells);')
 
     # SysColonists hands out destinations in turn. The game lock protects
     # its cursor but two tiles can still claim each other's destinations.
@@ -75,10 +76,15 @@ def apply(lab):
 			for (int rank = 0; rank < _t; ++rank)
 				if (_run[rank].HasColonist) RunTile(_run[rank]);
 		}''')
+    p = _replace(p, 'Action<DXEntity> update, int threads, bool near = false)',
+                 'Action<DXEntity> update, int threads, bool near = false, bool[] residents = null)')
     p = _replace(p, '_update = update;', '''_update = update;
+		int jobs = count;
 		// Explicit reverse and shuffle diagnostics also run on one worker.
 		_colonistJob = !near && count > 1 && ReplayClock.Optimize && IsColonist != null
-			? FindColonistJob(count) : -1;''')
+			? FindColonistJob(count, residents, ref jobs) : -1;''')
+    p = _replace(p, 'ParallelFor(count, _tileJob, threads, near ?',
+                 'ParallelFor(jobs, _tileJob, threads, near ?')
 
     # All jobs in a worker generation are complete before the coordinator
     # drains the lists. Keep a worker-local diagnostic count even on failure.
@@ -104,11 +110,44 @@ def apply(lab):
 
 COLONIST_TILES = '''internal static Func<DXEntity, bool> IsColonist;
 	private static int _colonistJob;
+	internal static readonly bool ScheduleResidents =
+		Environment.GetEnvironmentVariable("TABMP_PROBE_TILE_SCHEDULE") != "0";
 
 	// The coordinator owns these flags up to the existing colour barrier.
 	// No worker waits for another, and RunTile keeps its ID range and writes.
-	private static int FindColonistJob(int count)
+	private static int FindColonistJob(int count, bool[] residents, ref int jobs)
 	{
+		if (residents != null)
+		{
+			// All resident tiles constitute ONE serial job. Queue it by
+			// total size, not by the largest member. Only compact the job
+			// list: rank, ID stride and the post-barrier drain use count.
+			int group = -1, weight = 0, kept = 0;
+			for (int i = 0; i < count; ++i)
+			{
+				int rank = _runOrder[i];
+				Tile tile = _run[rank];
+				tile.HasColonist = residents[tile.Key];
+				if (!tile.HasColonist) continue;
+				if (group < 0) group = i;
+				weight += tile.Count;
+			}
+			if (group < 0 || weight == _run[_runOrder[group]].Count) return -1;
+			int owner = _runOrder[group];
+			for (int i = group + 1; i < count; ++i)
+			{
+				int rank = _runOrder[i];
+				if (!_run[rank].HasColonist) _runOrder[group + 1 + kept++] = rank;
+			}
+			jobs = group + 1 + kept;
+			while (group > 0 && _run[_runOrder[group - 1]].Count < weight)
+			{
+				_runOrder[group] = _runOrder[group - 1];
+				--group;
+			}
+			_runOrder[group] = owner;
+			return group;
+		}
 		int first = -1, found = 0;
 		for (int i = 0; i < count; ++i)
 		{
@@ -130,6 +169,9 @@ COLONIST_TILES = '''internal static Func<DXEntity, bool> IsColonist;
 
 
 CELL_JOBS = '''private const int TileCellBlock = 512;
+	private const int ResidentFlag = 1 << 12;
+	private static readonly bool[] _residentCells = new bool[ResidentFlag];
+	private static Func<DXEntity, bool> _markResident;
 
 	// The checked GOG build reads _Cell and _ID without lazy writes. The
 	// shared list is complete at this barrier. Workers never update an
@@ -139,6 +181,7 @@ CELL_JOBS = '''private const int TileCellBlock = 512;
 		int start = block * TileCellBlock;
 		int end = Math.Min(start + TileCellBlock, _shared.Count);
 		int width = TileCells;
+		var resident = _markResident;
 		bool ordered = true;
 		// Include the pair across the block boundary in the strict ID check.
 		ulong previous = start == 0 ? 0 : _shared[start - 1].ID;
@@ -152,7 +195,11 @@ CELL_JOBS = '''private const int TileCellBlock = 512;
 			int x = Math.Max(0, cell.X), y = Math.Max(0, cell.Y);
 			int column = width == 16 ? x >> 4 : x / width;
 			int row = width == 16 ? y >> 4 : y / width;
-			_tileOf[j] = Math.Min(62, column) | (Math.Min(62, row) << 6);
+			int key = Math.Min(62, column) | (Math.Min(62, row) << 6);
+			// The low 12 bits hold a key. Keep this bit in the worker's
+			// private range until the existing cell barrier has completed.
+			if (resident != null && resident(unit)) key |= ResidentFlag;
+			_tileOf[j] = key;
 		}
 		// Keys are nonnegative. Tag only this worker's first key rather
 		// than updating a shared flag or allocating a second results array.
@@ -161,6 +208,8 @@ CELL_JOBS = '''private const int TileCellBlock = 512;
 
 	private static bool MapTileCells(int count, out int extent)
 	{
+		if (!_tileRev && _orderSeed == 0 && TilePhase.ScheduleResidents)
+			_markResident = TilePhase.IsColonist;
 		TilePhase.ParallelFor((count + TileCellBlock - 1) / TileCellBlock, _readTileCells, ThreadsWanted);
 		bool ordered = true;
 		for (int start = 0; start < count; start += TileCellBlock)
@@ -170,9 +219,15 @@ CELL_JOBS = '''private const int TileCellBlock = 512;
 			ordered = false;
 		}
 		extent = 0;
+		if (_markResident != null) Array.Clear(_residentCells, 0, _residentCells.Length);
 		for (int j = 0; j < count; ++j)
 		{
 			int key = _tileOf[j];
+			if (key >= ResidentFlag)
+			{
+				_tileOf[j] = key -= ResidentFlag;
+				_residentCells[key] = true;
+			}
 			_tileCount[key]++;
 			int column = key & 63, row = key >> 6;
 			if (column >= extent) extent = column + 1;

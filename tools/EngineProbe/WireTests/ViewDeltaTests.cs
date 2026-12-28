@@ -727,6 +727,50 @@ internal static class ViewDeltaTests
         }
     }
 
+    // Compare the exact bytes on both sides of the 32-bit format threshold.
+    // Removing five moving actors remaps idle rows onto nonempty scratch slots.
+    static void IdleTrails()
+    {
+        foreach (int firstGap in new[] { 24, 25, 26 })
+        {
+            var history = new ViewDelta.MotionHistory();
+            var reader = new ViewDelta.Reader();
+            Snapshot previous = null;
+            var rows = Enumerable.Range(0, firstGap + 101).Select(i => Unit((ulong)i + 5)).ToArray();
+            for (int tick = 1; tick <= 7; tick++)
+            {
+                var prefix = Enumerable.Range(0, tick == 7 ? 0 : 5)
+                    .Select(i => Unit((ulong)i, 1, (uint)tick));
+                var frame = Frame(tick, prefix.Concat(rows).ToArray());
+                var bytes = Motion(previous, frame, history);
+                reader.ApplyMotion(bytes, 0, bytes.Length);
+                previous = frame;
+            }
+
+            // Five +1 displacements on phase 3. Standard coding costs
+            // 5 * 9 + 4 * 24 + min(firstGap,25) bits, active costs
+            // 6 * 19 + 5 * 4. A 31-bit saving must keep the old format.
+            var fields = new List<(uint, int)> { ((uint)firstGap, 19) };
+            for (int i = firstGap; i < rows.Length; i += 25)
+            {
+                rows[i].X++;
+                fields.Add(((uint)Math.Min(i + 25, rows.Length), 19));
+                fields.Add((2, 4));
+            }
+            var next = Frame(8, rows);
+            var expected = Motion(previous, next);
+            if (firstGap >= 25)
+            {
+                expected = MotionBits(previous, next, fields.ToArray());
+                expected[3] = (byte)'5';
+            }
+            var actual = Motion(previous, next, history);
+            Check(actual.SequenceEqual(expected), "idle trail costs or remap, gap " + firstGap);
+            reader.ApplyMotion(actual, 0, actual.Length);
+            Match(reader, next);
+        }
+    }
+
     static void MotionPrediction()
     {
         var history = new ViewDelta.MotionHistory();
@@ -967,6 +1011,7 @@ internal static class ViewDeltaTests
         MotionHistoryGuard();
         MotionPhases();
         ActiveMotion();
+        IdleTrails();
         MotionPrediction();
         Poses();
         Sequence();

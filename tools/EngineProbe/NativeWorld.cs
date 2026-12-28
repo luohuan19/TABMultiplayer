@@ -20,7 +20,7 @@ namespace TABMP.MP;
 // from the scene. The separate browser reader never receives this stream.
 internal sealed partial class NativeWorld
 {
-    internal const int Version = 0x47564154; // TAV revision 16, final survival score
+    internal const int Version = 0x48564154; // TAV revision 17, structure and unit cues
     const int Lifetime = 1, Shape = 2, Appearance = 4, Queue = 8;
     const int MaxRaw = 16 * 1024 * 1024;
     const int MaxRetainedRaw = NativePacket.MaxPacketBytes;
@@ -42,6 +42,11 @@ internal sealed partial class NativeWorld
     readonly NativeGarrison garrison = new NativeGarrison();
     readonly NativeEvents events;
     readonly NativeEffects effects;
+    partial void WallChanged(DXEntity entity, bool retired);
+    partial void DrawWalls();
+    partial void TrackZombie(DXEntity entity, bool retired);
+    partial void PlayZombies(int iteration, int time, bool returning);
+
     readonly HashSet<NativeVisual> infected = new();
     readonly ViewDelta.MotionHistory motion = new ViewDelta.MotionHistory();
     byte[] unpackBuffer = Array.Empty<byte>();
@@ -235,6 +240,7 @@ internal sealed partial class NativeWorld
     {
         if (e == null || e.Disposed || e.ID != id || TypeTag(e.GetType()) != tag)
             throw new InvalidDataException($"Cannot bind actor {id:X} tag={tag:X8} type={e?.GetType().Name}");
+        if (!source) TrackZombie(e, false);
         return new Actor(e, tag);
     }
 
@@ -682,6 +688,8 @@ internal sealed partial class NativeWorld
         if (entity.ID != actor.Id) throw new InvalidDataException("Unannounced display identity change");
         selection.Retire(entity);
         if (actor.Visual.InfectedView) infected.Remove(actor.Visual);
+        WallChanged(entity, true);
+        TrackZombie(entity, true);
         actor.Visual.Retire();
         if (actor.Holder != null) NativeGarrison.Retire(actor.Holder);
         if (entity.InScene) entity.RemoveFromScene();
@@ -792,6 +800,7 @@ internal sealed partial class NativeWorld
                 var view = a.Visual;
                 bool was = view.InfectedView;
                 view.Read(r);
+                WallChanged(a.Entity, false);
                 if (was != view.InfectedView)
                 {
                     if (was) infected.Remove(view);
@@ -846,6 +855,7 @@ internal sealed partial class NativeWorld
         supply.Read(r, tick);
         garrison.Read(r, returning, created != births || removed != deaths);
         events.Read(r, tick);
+        PlayZombies(game.IAIterationInt, game.GameTimeInt, returning);
         if (stream.Position != stream.Length) throw new InvalidDataException("Trailing native data");
         Sections(rowEnd, colonyEnd, modelEnd, stream.Position);
         mapWork += Stopwatch.GetTimestamp() - afterModels;
@@ -914,6 +924,7 @@ internal sealed partial class NativeWorld
         }
         if (!finishedPose) Present(progress);
         effects.Draw();
+        DrawWalls();
         // The server only sends changes to a building. A local scene may
         // attach its art later, even for cured smoke borrowed from the save.
         foreach (var view in infected) view.DrawInfection();

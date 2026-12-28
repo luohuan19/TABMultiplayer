@@ -177,15 +177,37 @@ class IsolatedBuild(TestCase):
             self.assertIn('?? _cloudSlot ?? RecSave', seat)
             self.assertIn('CloudImport.Creating && _replayLoadStarted', seat)
             self.assertIn('_runDir = CloudImport.Creating ? Cfg.Continue :', seat)
+            guard = 'if (CloudImport.Creating && obj is true)'
+            self.assertNotIn(guard, (root / 'mod/TABMP.LS2/TABMP.MP/Session.cs').read_text())
+            self.assertEqual(seat.count(guard), 1)
+            missing = seat.index('Game setup: map theme {Cfg.NewTheme}')
+            self.assertLess(seat.index('if (CloudImport.Creating) Environment.Exit(3);', missing),
+                            seat.index(guard))
             locked = seat.index('is locked for this account')
-            self.assertLess(seat.index('if (CloudImport.Creating) Environment.Exit(3);', locked),
-                            seat.index('SetProp(p, "ThemeType"'))
+            self.assertIn('obj = false;', seat[seat.index(guard):locked])
+            self.assertLess(locked, seat.index('SetProp(p, "ThemeType"'))
+            cloud = (mod / 'CloudImport.cs').read_text()
+            self.assertIn('Creating => Active && Phase == "new"', cloud)
+            self.assertIn('cfg.NewTheme = Choice("theme", 1, 6);', cloud)
+            self.assertIn('map.Theme != Cfg.NewTheme', cloud)
             recording = (mod / 'ProbeRecording.cs').read_text()
             self.assertIn('!CloudImport.ValidInput(cfg.Continue)', recording)
             self.assertLess(recording.index('CloudImport.TryPrepare(session)'), recording.index('SetLocalPaused(false)'))
             self.assertIn('if (ReplayClock.Seat) CheckSeatSaveDirectory(path);', seat)
             self.check_room_actions(mod, root / 'mod/TABMP.LS2')
             driver = (mod / 'TABMP.Sim/Driver.cs').read_text()
+            # The original build, benchmark and followers never start the
+            # room clock. Keep the existing sampling conditions unchanged.
+            self.assertNotIn('roomTiming', (root / 'mod/TABMP.LS2/TABMP.Sim/Driver.cs').read_text())
+            self.assertIn('var live = Session.Instance?.roomTiming;', driver)
+            self.assertNotIn('Profiler.On = true;', driver)
+            self.assertEqual(re.findall(r'live\?\.Split\(Session.RoomPhase\.(\w+)\);', driver),
+                             ['Physics', 'Colony', 'Orders', 'Begin', 'Local', 'Tiles', 'Shared',
+                              'Sprites', 'Systems', 'Paths', 'Interp', 'Checksum'])
+            for phase, anchor in [('Physics', 'PhysicsBefore(g, s, i)'), ('Colony', 'LevelStats.Tick();'),
+                                  ('Shared', 'RunPass(n, _tileUpdate);'), ('Paths', 'Paths.Process();'),
+                                  ('Checksum', 'Checksum.Take(n);')]:
+                self.assertLess(driver.index(anchor), driver.index('live?.Split(Session.RoomPhase.' + phase + ');'))
             self.assertLess(driver.index('DeferredRanFor = i;'), driver.index('s.SeatBoundary(i)'))
             self.assertLess(driver.index('s.SeatBoundary(i)'), driver.index('if (!ls.CanRun(i))'))
             join = driver.index('if (ReplayClock.SmoothSeat && !instance.AllowSeatExtra(i)) break;')
