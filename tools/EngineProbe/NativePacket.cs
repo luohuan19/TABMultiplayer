@@ -17,13 +17,16 @@ internal static class NativePacket
     // Leave space for controls in the resume ring, including a final marker.
     internal const int WindowBytes = HistoryBytes - MaxPacketBytes;
     const int EmptyFrame = 18; // tick, hash, ushort order count
-    // Standard prefix = frame, optional candidate pair and at most six
-    // orders. Keep the original size check on the entire 1 MiB packet.
+    // Reuse the budget for six maximum-sized orders. Each order includes
+    // 19 bytes of header in the prefix and one receipt in the world suffix.
+    internal const int OrderLimit = 16;
     internal const int SelectionLimit = 4096;
     internal const uint BonusSlot = 0x31534E42, GarrisonSlot = 0x31524147, MercenarySlot = 0x3143524D; // BNS1, GAR1, MRC1
     internal const int SlotBytes = 12;
     internal const int HudBytes = 69;
-    internal const int MaxStandard = EmptyFrame + 12 + 368 + 6 * (19 + HudBytes + 8 * SelectionLimit + SlotBytes);
+    internal const int OrderOverhead = 20;
+    internal const int OrderBytes = 6 * (OrderOverhead + HudBytes + 8 * SelectionLimit + SlotBytes);
+    internal const int MaxStandard = EmptyFrame + 12 + 368 + OrderBytes - 6;
     const int Suffix = 8; // version + 20-bit length, CRC-32
     const uint Tag = 0x4E400000, LengthMask = MaxPacketBytes - 1;
     const uint StartTag = 0x4F000000, StartMask = 0x00FFFFFF;

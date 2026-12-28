@@ -60,7 +60,7 @@ internal static class NativeDispatch
 
     static int Count(List<NetCommand> orders)
     {
-        if (orders == null || orders.Count > AuthorityWire.MaxPlayers)
+        if (orders == null || orders.Count > NativePacket.OrderLimit)
             throw new InvalidDataException("Invalid native order count");
         for (int i = 0; i < orders.Count; i++)
             if (orders[i] == null) throw new InvalidDataException("Missing native order");
@@ -186,8 +186,8 @@ internal static class NativeDispatch
     internal static string[] Unpack(List<NetCommand> orders, byte[] frame, out int length)
         => Unpack(orders, frame, out length, out _);
 
-    // Each slot submits at most one order per tick. Track the position of
-    // actual game refusals independently of the translated display text.
+    // Slots can repeat. Track each refusal by its command's position,
+    // independently of the translated display text.
     internal static string[] Unpack(List<NetCommand> orders, byte[] frame, out int length, out int refusals)
     {
         refusals = 0;
@@ -212,6 +212,31 @@ internal static class NativeDispatch
             messages[i] = Message(kind, reason);
         }
         return messages;
+    }
+
+    // The HUD has a single notice line. Keep the first two distinct
+    // reasons in click order and retain the full per-order list for logs.
+    internal struct Notice
+    {
+        string first, second;
+        bool more;
+        internal int Count { get; private set; }
+        internal bool Sound { get; private set; }
+
+        internal void Add(string message, bool sound)
+        {
+            Count++;
+            Sound |= sound;
+            if (first == null) first = message;
+            else if (first != message)
+            {
+                if (second == null) second = message;
+                else if (second != message) more = true;
+            }
+        }
+
+        internal string Text => Count < 2 ? first :
+            $"{Count} 条操作有提示。{first}{second}" + (more ? "…" : "");
     }
 
     static string Message(CmdKind kind, Reason reason)

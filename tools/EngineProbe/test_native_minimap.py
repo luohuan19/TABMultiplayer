@@ -113,6 +113,7 @@ namespace TABMP.Sim { static class SimContext { public static bool InSim; } }
 namespace TABMP.MP
 {
     static class AuthorityWire { public const int MaxPlayers = 6, NativeSelectionLimit = 4096; }
+    static class NativePacket { public const int OrderLimit = 16; }
     static class Replay { public static bool Active; public static int ModifierBits() => 7; }
     static class Feedback
     {

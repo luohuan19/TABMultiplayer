@@ -519,10 +519,52 @@ class Program
         for (int i=0;i<16;i++)
             Check(NativeDispatch.Unpack(six,large,out length).Length==6 && length==96000, "Wrong receipt boundary");
         Check(GC.GetAllocatedBytesForCurrentThread()-before < large.Length, "Copied world while reading receipts");
+        MultiOrderReceipts();
         Replay.Execute(Order(unit:9), 0);
         Check(Run(Order())[0]==null, "Non-authority observation leaked");
         GroupDiagnostics();
         ChangedSlot();
+    }
+
+    static void MultiOrderReceipts()
+    {
+        // Repeated clicks have identical bytes and seats. The last sound
+        // must be attributed to order 16 even when observed out of order.
+        var burst = Enumerable.Range(0,16).Select(i => {
+            var cmd = Order();
+            cmd.Player = (byte)(i % 3 == 0 ? 2 : 1);
+            cmd.IssueTime = cmd.Seq = (uint)(i+41);
+            return cmd;
+        }).ToList();
+        var excess = burst.Append(Order()).ToList();
+        try { NativeDispatch.Begin(1002,excess); throw new Exception("Accepted 17 commands"); }
+        catch (InvalidDataException) {}
+        NativeDispatch.Begin(1002,burst);
+        using (NativeDispatch.Observe(burst[15])) using (NativeDispatch.Invoking()) NativeDispatch.GameError();
+        using (NativeDispatch.Observe(burst[11])) NativeDispatch.Reject(NativeDispatch.Reason.Target);
+        using (NativeDispatch.Observe(burst[1])) using (NativeDispatch.Invoking()) NativeDispatch.GameError();
+        var receipts = NativeDispatch.Receipts(1002,burst);
+        var frame = new byte[] { 42, 0xd0 }.Concat(receipts).ToArray();
+        var messages = NativeDispatch.Unpack(burst,frame,out int used,out int sounds);
+        Check(used == 2 && receipts.Length == 16 && messages.Length == 16 && sounds == 0x8002 &&
+              messages.Count(m => m != null) == 3 && messages[1].Contains("拒绝") &&
+              messages[11].Contains("目标") && messages[15].Contains("拒绝"), "Multi-order receipt attribution");
+        NativeDispatch.Notice notice = default;
+        Check(notice.Text == null && !notice.Sound, "Unsolicited order notice");
+        notice.Add(messages[11], false);
+        Check(notice.Text == messages[11] && !notice.Sound, "Single order notice");
+        notice.Add(messages[11], false);
+        notice.Add(messages[15], true);
+        Check(notice.Count == 3 && notice.Sound && notice.Text.StartsWith("3 ") &&
+            notice.Text.EndsWith(messages[11] + messages[15]), "Repeated or lost feedback");
+        notice.Add("第三项", false);
+        Check(notice.Count == 4 && notice.Sound && notice.Text.EndsWith("…") &&
+            !notice.Text.Contains("第三项"), "Unbounded feedback");
+        try { NativeDispatch.Unpack(excess,frame,out _); throw new Exception("Accepted excess receipts"); }
+        catch (InvalidDataException) {}
+        frame[^1]=0;
+        try { NativeDispatch.Unpack(burst,frame,out _); throw new Exception("Accepted damaged last receipt"); }
+        catch (InvalidDataException) {}
     }
 
     static void PlacementRecovery()

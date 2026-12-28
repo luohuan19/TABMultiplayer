@@ -213,6 +213,208 @@ static partial class Program
             Require(ReferenceEquals(timings.Report(), timings.Report()));
         }
 
+        static void MultiOrderCodec()
+        {
+            Require(NativePacket.OrderLimit == 16 && NativePacket.OrderBytes == 6 * (20 + 69 + 4096 * 8 + 12));
+            NetCommand Command(int player, uint sequence, CmdKind kind = CmdKind.RepairAll, byte[] data = null) =>
+                new() { Player = (byte)player, Seq = sequence, IssueTime = sequence,
+                        Kind = (ushort)kind, Data = data ?? Array.Empty<byte>() };
+            void Decode(List<NetCommand> batch, bool native = true, uint start = 0)
+            {
+                using var reader = new BinaryReader(new MemoryStream(Complete(21, Hash, batch)));
+                uint sequence = start;
+                var result = Receive(reader, 21, 3, ref sequence, out ulong hash, room: true, native: native);
+                Require(result.Count == batch.Count && sequence == start + batch.Count && hash == Hash &&
+                        reader.BaseStream.Position == reader.BaseStream.Length);
+                for (int i = 0; i < result.Count; i++)
+                    Require(result[i].Player == batch[i].Player && result[i].Seq == batch[i].Seq &&
+                            result[i].Data.AsSpan().SequenceEqual(batch[i].Data));
+            }
+            var burst = new List<NetCommand>();
+            for (uint i = 1; i <= 16; i++) burst.Add(Command(i % 3 == 0 ? 1 : 3, 100 + i));
+            Decode(burst, start: 100);
+            burst.Add(Command(2, 117));
+            Reject(() => Decode(burst, start: 100));
+            foreach (int second in new[] { 1, 2 })
+            {
+                var pair = new List<NetCommand> { Command(2, 1), Command(second, 2) };
+                Decode(pair);
+                Reject(() => Decode(pair, native: false));
+            }
+            foreach (var bad in new[] { Command(0, 2), Command(4, 2), Command(1, 1), Command(2, 3),
+                                        Command(2, 2, CmdKind.ChooseMayor, MayorPayload()) })
+                Reject(() => Decode(new() { Command(1, 1), bad }));
+            Reject(() => Decode(new() { Command(1, 0) }, start: uint.MaxValue));
+            var skew = Command(3, 1);
+            skew.IssueTime++;
+            Reject(() => Decode(new() { skew }));
+            var mayor = Command(3, 1, CmdKind.ChooseMayor, MayorPayload());
+            Decode(new() { mayor });
+            Reject(() => Decode(new() { mayor, Command(1, 2) }));
+
+            // The seventh header fits if the receiver forgets the receipt
+            // per command. Shrinking the last selection by two frees only
+            // 16 bytes, four short of an empty RepairAll plus its receipt.
+            var max = NativePacket.WithSlot(Selection(4096), NativePacket.BonusSlot, Hash);
+            var large = new List<NetCommand>();
+            for (uint i = 1; i <= 6; i++) large.Add(Command(2, i, CmdKind.HudExecute, max));
+            Decode(large);
+            large[5].Data = NativePacket.WithSlot(Selection(4094), NativePacket.BonusSlot, Hash);
+            large.Add(Command(1, 7));
+            Reject(() => Decode(large));
+            large[5].Data = NativePacket.WithSlot(Selection(4093), NativePacket.BonusSlot, Hash);
+            Decode(large);
+        }
+
+        static void MergeOrders()
+        {
+            Pair((host1, client1) => Pair((host2, client2) =>
+            {
+                using var one = new Peer(host1, 1, 0, room: true, players: 2, native: true);
+                using var two = new Peer(host2, 2, 0, room: true, players: 2, native: true);
+                var peers = new[] { two, one }; // Deliberately reversed to exercise the tie breaker.
+                using var first = new BinaryWriter(client1.GetStream());
+                using var second = new BinaryWriter(client2.GetStream());
+                byte[] Frame(int tick) => NativePacket.Append(Complete(tick, Hash, Empty), tick, Hash, new byte[] { 1 });
+                List<NetCommand> Collect(long tick, int delay = 0)
+                {
+                    var batch = new List<NetCommand>();
+                    CollectNative(peers, tick, delay, batch);
+                    Require(one.Failure == null && two.Failure == null);
+                    return batch;
+                }
+                foreach (var peer in peers) { peer.Start(); peer.Publish(0, Hash, Frame(0)); }
+                Ack(first, 0, Hash);
+                Ack(second, 0, Hash);
+                Wait(() => one.VerifiedTick == 0 && two.VerifiedTick == 0);
+                // A later arrival from slot 2 was queued on the desktop
+                // before slot 1 clicked. Never compare machine clock origins.
+                long old = Stopwatch.GetTimestamp() - 30 * Stopwatch.Frequency;
+                var clock = Stopwatch.StartNew();
+                Wait(() => clock.ElapsedMilliseconds >= 3);
+                Submit(first, 1, CmdKind.HudExecute, Selection(1));
+                Wait(() => one.PendingAtBoundary == 1);
+                Submit(second, 1, CmdKind.HudRightClick, Selection(2), old);
+                Submit(first, 2, CmdKind.RepairAll, Array.Empty<byte>(), old);
+                Submit(first, 3, CmdKind.ChooseMayor, MayorPayload());
+                Wait(() => one.PendingAtBoundary == 2 && two.PendingAtBoundary == 1);
+                NetCommand vote = null;
+                Wait(() => (vote = one.TakeVote()) != null);
+                Require(vote.Seq == 3 && one.TakeVote() == null && Collect(3, 3).Count == 0);
+                var merged = Collect(4, 3);
+                Require(merged.Count == 3 && merged[0].Player == 2 && merged[0].Seq == 1 &&
+                        merged[1].Player == 1 && merged[1].Seq == 1 && merged[2].Player == 1 && merged[2].Seq == 2 &&
+                        merged[0].IssueTime < merged[1].IssueTime && merged[1].IssueTime == merged[2].IssueTime);
+                Require(Collect(4, 3).Count == 0);
+
+                // Freeze the two queue heads at the same millisecond
+                // without depending on kernel packet scheduling.
+                Submit(second, 2, CmdKind.RepairAll, Array.Empty<byte>());
+                Submit(first, 4, CmdKind.RepairAll, Array.Empty<byte>());
+                Wait(() => one.PendingAtBoundary == 1 && two.PendingAtBoundary == 1);
+                one.Peek(5, 0).IssueTime = two.Peek(5, 0).IssueTime;
+                var tie = Collect(5);
+                Require(tie.Count == 2 && tie[0].Player == 1 && tie[1].Player == 2);
+
+                // Only slot 1 has verified frame 1. An ineligible queue
+                // head must not stall the other seat, nor be consumed.
+                one.Publish(1, Hash, Frame(1));
+                Ack(first, 1, Hash);
+                Wait(() => one.VerifiedTick == 1);
+                Submit(first, 5, CmdKind.RepairAll, Array.Empty<byte>());
+                Submit(second, 3, CmdKind.RepairAll, Array.Empty<byte>());
+                Wait(() => one.PendingAtBoundary == 1 && two.PendingAtBoundary == 1);
+                var ready = Collect(4, 3);
+                Require(ready.Count == 1 && ready[0].Player == 2 && one.PendingAtBoundary == 1);
+                var later = Collect(5, 3);
+                Require(later.Count == 1 && later[0].Player == 1);
+
+                // Simultaneous bursts must leave a FIFO tail for the next frame.
+                for (uint i = 1; i <= 10; i++)
+                {
+                    Submit(first, 5 + i, CmdKind.RepairAll, Array.Empty<byte>());
+                    Submit(second, 3 + i, CmdKind.RepairAll, Array.Empty<byte>());
+                }
+                Wait(() => one.PendingAtBoundary == 10 && two.PendingAtBoundary == 10);
+                var burst = Collect(6);
+                Require(burst.Count == 16 && one.PendingAtBoundary + two.PendingAtBoundary == 4);
+                burst.AddRange(Collect(7));
+                uint a = 5, b = 3;
+                foreach (var cmd in burst) Require(cmd.Seq == (cmd.Player == 1 ? ++a : ++b));
+                Require(a == 15 && b == 13 && Collect(8).Count == 0);
+
+                var max = NativePacket.WithSlot(Selection(4096), NativePacket.BonusSlot, Hash);
+                for (uint id = 16; id <= 22; id++) Submit(first, id, CmdKind.HudExecute, max);
+                Submit(first, 23, CmdKind.RepairAll, Array.Empty<byte>());
+                Wait(() => one.PendingAtBoundary == 8);
+                var full = Collect(9);
+                Require(full.Count == 6 && full[5].Seq == 21 && one.PendingAtBoundary == 2);
+                var tail = Collect(10);
+                Require(tail.Count == 2 && tail[0].Seq == 22 && tail[1].Seq == 23 && Collect(11).Count == 0);
+            }));
+        }
+
+        static void BatchAcks()
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var tokens = new[] { Guid.NewGuid(), Guid.NewGuid() };
+            var world = new byte[32];
+            var peers = new Peer[2];
+            using var one = new SeatConnection(LoopbackSeat(listener, tokens[0], 1, 2), 111, world, true, true);
+            using var two = new SeatConnection(LoopbackSeat(listener, tokens[1], 2, 2), 111, world, true, true);
+            AdmitRoom(listener, tokens, peers, 111, world, 0, _ => { }, 5000, recover: true, native: true);
+            using var first = peers[0];
+            using var second = peers[1];
+            first.Start();
+            second.Start();
+            uint sequence = 0;
+            void Frame(int tick, int expected)
+            {
+                var orders = new List<NetCommand>();
+                CollectNative(peers, tick, 0, orders);
+                Require(orders.Count == expected);
+                foreach (var order in orders) order.IssueTime = order.Seq = ++sequence;
+                // Alternate acceptance and refusal receipts. Both free a
+                // slot, only for the player that submitted the command.
+                var suffix = new byte[1 + orders.Count];
+                for (int i = 0; i < orders.Count; i++) suffix[i + 1] = (byte)(i % 2 == 0 ? 0xd0 : 0xd7);
+                var packet = NativePacket.Append(Complete(tick, Hash, orders), tick, Hash, suffix);
+                foreach (var peer in peers) peer.Publish(tick, Hash, packet);
+                foreach (var seat in new[] { one, two })
+                {
+                    Wait(() => seat.Buffered == 1);
+                    string timings = seat.OrderReport();
+                    Require(seat.TryReceive(out long index, out ulong hash, out var decoded, out var data) &&
+                            index == tick && hash == Hash && decoded.Count == orders.Count &&
+                            data.AsSpan().SequenceEqual(suffix) && timings == seat.OrderReport());
+                    for (int i = 0; i < orders.Count; i++)
+                        Require(decoded[i].Player == orders[i].Player && decoded[i].Seq == orders[i].Seq &&
+                                decoded[i].Data.AsSpan().SequenceEqual(orders[i].Data));
+                    Require(seat.Ack(index, hash));
+                }
+                Wait(() => first.VerifiedTick == tick && second.VerifiedTick == tick);
+            }
+            Frame(0, 0);
+            for (int i = 1; i <= 11; i++) Require(one.Submit(CmdKind.HudRightClick, Selection(i)));
+            for (int i = 1; i <= 5; i++) Require(two.Submit(CmdKind.HudExecute, Selection(i)));
+            Wait(() => first.PendingAtBoundary == 11 && second.PendingAtBoundary == 5);
+            Frame(1, 16);
+            Require(one.OrderReport().StartsWith(" orderReplyMs=11/") && two.OrderReport().StartsWith(" orderReplyMs=5/"));
+            Require(one.PendingBytes == 0 && two.PendingBytes == 0 && one.Outstanding == 0 && two.Outstanding == 0);
+            string live = one.OrderReport();
+            first.SaveHeartbeat(paused: true, manual: true);
+            Wait(() => first.PendingVoteReplies == 0 && one.HostPaused && one.CanQueueOrders);
+            for (int i = 0; i < 20; i++) Require(one.Submit(CmdKind.RepairAll, Array.Empty<byte>()));
+            Wait(() => first.PendingAtBoundary == 16);
+            Require(one.Unsent == 4 && one.PendingBytes == 20 * 15);
+            Frame(2, 16);
+            Wait(() => first.PendingAtBoundary == 4);
+            Require(one.InFlight == 4 && one.Unsent == 0 && one.PendingBytes == 4 * 15 && one.PauseBacklog);
+            Frame(3, 4);
+            Require(one.PendingBytes == 0 && !one.PauseBacklog && one.Outstanding == 0 && one.OrderReport() == live);
+        }
+
         static void Session(bool native)
         {
             using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -431,7 +633,7 @@ static partial class Program
             Require(seat.OrderReport() == "");
             Manual();
             byte[] group = Selection(NativeSelectionLimit);
-            int size = group.Length + 11;
+            int size = group.Length + 15; // timed input includes the desktop queue age
             int groups = SeatConnection.PauseByteLimit / size;
             for (int i = 0; i < groups; ++i) Require(seat.Submit(CmdKind.HudRightClick, group, Flash));
             Require(!seat.Submit(CmdKind.HudRightClick, group, Flash) && seat.QueueFull);
@@ -624,6 +826,9 @@ static partial class Program
             Codec();
             SlotIdentity();
             LargeSelection();
+            MultiOrderCodec();
+            MergeOrders();
+            BatchAcks();
             Session(false);
             Session(true);
             PauseBurst();

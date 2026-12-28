@@ -13,6 +13,8 @@ class NativeEventTests(TestCase):
         for suffix in ('', '.steam'):
             rows = (mod / f'TABMP.namemap{suffix}.tsv').read_text().splitlines()
             self.assertTrue(any(row.startswith('F\tClass51::dictionary_2\t') for row in rows))
+            for field in ('dxtable_0', 'dxlanguageType_0'):
+                self.assertTrue(any(row.startswith('F\tClass39::' + field + '\t') for row in rows))
             for name, signature in {
                 "Class54::method_69": "DXVision.DXEntity|System.String|System.Drawing.Color|DXVision.DXProjectImage",
                 "Class54::method_71": "ZX.Entities.ZXEntity",
@@ -44,6 +46,7 @@ class NativeEventTests(TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copyfile(Path(__file__).with_name('NativeEvents.cs'), root / 'NativeEvents.cs')
+            shutil.copyfile(Path(__file__).with_name('NativeNoticeText.cs'), root / 'NativeNoticeText.cs')
             (root / 'Program.cs').write_text(HARNESS)
             (root / 'Tests.csproj').write_text(
                 '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
@@ -138,6 +141,21 @@ namespace TABMP.Sim
     }
     class Driver { public static bool InTick; }
 }
+namespace TABMP.MP
+{
+    static class NativeWonder
+    {
+        internal static bool Enabled;
+        internal static int Attempts;
+        internal static bool TryShow(string id, string name, string description, string bonus)
+        {
+            if (SimContext.InSim || !SimContext.Visual) throw new Exception("Outside display");
+            Attempts++;
+            if (Enabled) Player.Seen.Add($"card:{id}|{name}|{description}|{bonus}");
+            return Enabled;
+        }
+    }
+}
 namespace TABMP.Game
 {
     class Log
@@ -210,6 +228,14 @@ namespace TABMP.Game
     class Player
     {
         public static readonly Player class51_0 = new();
+        public static string dxlanguageType_0 = "CHS";
+        public static TextTable dxtable_0;
+        public class TextTable
+        {
+            // Deliberately use a different order from GOG.
+            public Dictionary<string, int> Cols { get; } = new() { ["Text_EN"] = 2, ["Text_CHS"] = 0, ["Text_FR"] = 1 };
+            public Dictionary<string, string[]> Rows { get; } = new();
+        }
         public static Dictionary<string, List<string>> dictionary_2;
         public static Player smethod_2() => class51_0;
         public Dictionary<string, Info> dictionary_0 = new();
@@ -611,11 +637,21 @@ class Tests
         Check(Player.Seen.SequenceEqual(new[] { "窥视者 · 揭开地图", "cue:Finish.ogg", "建成", "学院 · +100 XP",
             "cue:Level.ogg" }), "wonder order or transfer: " + string.Join(",", Player.Seen));
         table[telescope.Name] = new() { Name = "Beholder", Description = "Shows the map" };
-        local.Stats = new() { Name = "Academy" };
+        local.Stats = new() { Name = "Academy", Description = "Educate soldiers" };
         Player.Seen.Clear();
         Receive(teammate, 0, batch);
         Check(Player.Seen[0] == "Beholder · Shows the map" && Player.Seen[3] == "Academy · +100 XP",
             "a teammate inherited the wrong language");
+        Player.Seen.Clear();
+        NativeWonder.Enabled = true;
+        var cards = new NativeEvents(false);
+        Receive(cards, 0, batch);
+        Receive(cards, 0, batch);
+        Check(Player.Seen.SequenceEqual(new[] {
+            "card:TheGreatTelescope|Beholder|Shows the map|", "cue:Finish.ogg", "建成",
+            "card:TheAcademy|Academy|Educate soldiers|+100 XP", "cue:Level.ogg" }),
+            "incorrect local art, description or cue, or duplicate fallback");
+        NativeWonder.Enabled = false;
         Player.Seen.Clear();
         using var checkpoint = new MemoryStream();
         NativeEvents.WriteEmpty(new BinaryWriter(checkpoint), 0);
@@ -664,6 +700,7 @@ class Tests
         Check(G.CatalogLookups == initial + 1 && Player.Seen.SequenceEqual(
             new[] { "InterfaceLevel.ogg", "Academy · +100 XP" }), "early, cross-bank or duplicate wonder");
         var cooldown = Player.Mixed.Single();
+        int attempts = NativeWonder.Attempts;
         Player.Seen.Clear();
         Player.dictionary_2["Sounds/Interface"].Add("Finish.ogg");
         for (int i = 4; i < 33; i++) Receive(late, i, Send(source, i));
@@ -671,7 +708,8 @@ class Tests
         var due = Send(source, 33);
         Receive(late, 33, due);
         Receive(late, 33, due);
-        Check(G.CatalogLookups == initial + 2 && Player.Seen.SequenceEqual(new[] { "cue:Finish.ogg" }),
+        Check(G.CatalogLookups == initial + 2 && NativeWonder.Attempts == attempts &&
+            Player.Seen.SequenceEqual(new[] { "cue:Finish.ogg" }),
             "one-shot cue lost on empty frame or notification repeated");
         Player.Seen.Clear();
         for (int i = 34; i < 63; i++) Receive(late, i, Send(source, i));
@@ -703,6 +741,63 @@ class Tests
         Check(Player.Seen.Count == 0 && created == Wonder.Created && !SimContext.Visual,
             "spawned a preview or accepted a mismatched template");
     }
+    static void NoticeLanguage()
+    {
+        var server = new NativeEvents(true);
+        var seat = new NativeEvents(false);
+        var p = new Point(3, 4);
+        var unit = new Actor { ID = 75, Template = new() { ID = 21 }, Cell = p, InScene = true };
+        DXGame.Current.Member = unit;
+        SimContext.InSim = true;
+        Call("EntityMessage", unit, "Unit ready!", Color.Green, null, false);
+        Call("Unwrap", true);
+        Call("CellMessage", p, "Danger!", Color.Red, new DXProjectImage(), false);
+        Call("Unwrap", true);
+        Call("MapMarker", p, "Danger!", null, 100);
+        foreach (string s in new[] { "Danger! (custom)", "Unknown", "Ambiguous", "Unsafe", "Large", "Unit {0}", "Ranger Bob" })
+            Call("PlainMessage", s, Color.White, null);
+        SimContext.InSim = false;
+        var packet = Send(server, 0);
+        Check(Encoding.UTF8.GetString(packet).Contains("Unit ready!"), "changed authoritative text");
+        Receive(seat, 0, packet);
+        Check(Player.Seen[0] == "selectUnit ready!3", "missing local resources");
+        Player.Seen.Clear();
+        Player.dxtable_0 = new();
+        var rows = Player.dxtable_0.Rows;
+        rows["ready"] = new[] { "单位就绪！", "Unité prête !", "Unit ready!" };
+        rows["danger"] = new[] { "危险！", "Danger !", "Danger!" };
+        rows["other"] = new[] { "危险！", "Danger !", "Danger!" };
+        rows["first"] = new[] { "一", "", "Ambiguous" };
+        rows["second"] = new[] { "二", "", "Ambiguous" };
+        rows["third"] = rows["first"];
+        rows["unsafe"] = new[] { "\u202etest", "", "Unsafe" };
+        rows["long"] = new[] { new string('大', 257), "", "Large" };
+        rows["format"] = new[] { "单位 {0}", "", "Unit {0}" };
+        rows["name"] = new[] { "游侠", "", "Ranger" };
+        rows["short"] = new[] { "简短" };
+        Receive(seat, 1, packet);
+        Receive(seat, 1, packet);
+        Check(Player.Seen.SequenceEqual(new[] { "select单位就绪！3", "危险！1013", "Danger!100",
+            "Danger! (custom)", "Unknown", "Ambiguous", "Unsafe", "Large", "Unit {0}", "Ranger Bob" }),
+            "notice language or metadata: " + string.Join(",", Player.Seen));
+        Player.Seen.Clear();
+        Player.dxlanguageType_0 = "FR";
+        NativeNoticeText.Prepare();
+        Check(NativeNoticeText.Local("Unit ready!") == "Unité prête !" &&
+              NativeNoticeText.Local("危险！") == "Danger !", "client locale");
+        Player.dxlanguageType_0 = "EN";
+        NativeNoticeText.Prepare();
+        Check(NativeNoticeText.Local("危险！") == "Danger!" &&
+              NativeNoticeText.Local("Danger!") == "Danger!", "English client");
+        Player.dxlanguageType_0 = "missing";
+        NativeNoticeText.Prepare();
+        Check(NativeNoticeText.Local("危险！") == "危险！", "missing language");
+        Player.dxlanguageType_0 = "CHS";
+        Player.dxtable_0 = new();
+        NativeNoticeText.Prepare();
+        Check(NativeNoticeText.Local("Danger!") == "Danger!", "stale language table");
+        DXGame.Current.Member = null;
+    }
     static void Main()
     {
         NativeEvents.Install(new HarmonyLib.Harmony(), true);
@@ -712,6 +807,7 @@ class Tests
         LateAnnouncements();
         AudioDiagnostics();
         SoundCounters();
+        NoticeLanguage();
         var ballot = new NativeEvents(true);
         var voter = new NativeEvents(false);
         NativeEvents.ElectionResult(0, 1);

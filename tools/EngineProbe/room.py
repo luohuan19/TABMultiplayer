@@ -14,8 +14,11 @@ import uuid
 import zipfile
 
 import authority
+from benchmark import check_journal
 from check_replay import ROW, check_clock
 from roundtrip import read_hud, snapshot
+
+NATIVE_SOURCE = r'NATIVE BEGIN source=True count=[1-9]\d* rows=[A-F0-9]{16}'
 
 
 def import_clr_crash(code, console):
@@ -395,8 +398,7 @@ def verify_room_start(log, players, checksum=None, events=()):
         raise ValueError('Initial verification does not match the authority')
     missing = [int(slot) for slot in offline.split(',')] if offline else []
     if (int(confirmed) + len(missing) != players or missing != sorted(set(missing)) or
-            (missing and (max(missing) > players or len(engine_events(
-                log, r'NATIVE BEGIN source=True count=[1-9]\d* rows=[A-F0-9]{16}')) != 1))):
+            (missing and (max(missing) > players or len(engine_events(log, NATIVE_SOURCE)) != 1))):
         raise ValueError('Incorrect native admission accounting')
 
 
@@ -435,7 +437,14 @@ def verify(room, ticks, players, server_workers=0, smooth=False, *, managed=Fals
 def verify_journal(result, log, ticks, players):
     snapshot((result / 'probe-replayed.bin').read_bytes())
     data = (result / 'commands.bin').read_bytes()
-    events = read_hud(data, ticks, room=True) if data else []
+    # Audit a finite native run with the same bounds used to replay it.
+    # Empty rooms and legacy room recordings keep their existing checks.
+    if data and engine_events(log, NATIVE_SOURCE):
+        events = check_journal(data, ticks, native=True)
+        if any(player > players for _, player, _, _ in events):
+            raise ValueError('Native command from a seat outside the room')
+    else:
+        events = read_hud(data, ticks, room=True) if data else []
     hashes = result / 'hashes.bin'
     if hashes.stat().st_size != ROW.size * ticks:
         raise ValueError('Wrong number of checksums')

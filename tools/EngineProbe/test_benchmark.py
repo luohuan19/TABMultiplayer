@@ -36,6 +36,10 @@ def order(tick=1, player=1, kind=2, seq=1, payload=bytes(69)):
     return BATCH.pack(tick, 0, 1) + COMMAND.pack(player, kind, seq, seq, len(payload)) + payload
 
 
+def batch(*commands):
+    return BATCH.pack(1, 0, len(commands)) + b''.join(command[BATCH.size:] for command in commands)
+
+
 class BenchmarkTest(TestCase):
     def test_native_fanout_requires_exact_receipts(self):
         line = ('NATIVE FANOUT seats=5 rttMs=40 ticks=360 bytes=18350000 acks=1800 '
@@ -560,6 +564,8 @@ class BenchmarkTest(TestCase):
         both = BATCH.pack(1, 0, 2) + repair[BATCH.size:] + second[BATCH.size:]
         expected = [(1, 1, 6, 1), (1, 2, 8, 2)]
         self.assertEqual(check_journal(both, 2, native=True), expected)
+        self.assertEqual(check_journal(batch(repair, order(seq=2)), 2, native=True),
+                         [(1, 1, 6, 1), (1, 1, 2, 2)])
         (self.journal / 'commands.bin').write_bytes(both)
         work = self.root / 'work'
         work.mkdir()
@@ -571,9 +577,58 @@ class BenchmarkTest(TestCase):
         for bad in (b'', both[:-1], order(kind=6, payload=b'x'), order(kind=8, payload=cancel[:-1]),
                     order(kind=8, payload=bytes(13)), order(kind=6, payload=b'', player=0),
                     order(kind=7), order(kind=6, payload=b'', seq=2), order() + second,
-                    BATCH.pack(1, 1, 1) + repair[BATCH.size:],
-                    BATCH.pack(1, 0, 2) + repair[BATCH.size:] + order(seq=2)[BATCH.size:]):
+                    BATCH.pack(1, 1, 1) + repair[BATCH.size:]):
             with self.subTest(data=bad), self.assertRaises(ValueError):
+                check_journal(bad, 2, native=True)
+
+    def test_native_bursts_replay_in_acceptance_order_across_ticks(self):
+        players = (6, 2, 6, 6, 3, 1, 2, 2, 5, 4, 1, 1, 5, 4, 3, 3)
+        orders = [order(player=p, seq=i) for i, p in enumerate(players, 1)]
+        data = batch(*orders) + order(tick=2, player=1, seq=17)
+        events = [(1, p, 2, i) for i, p in enumerate(players, 1)] + [(2, 1, 2, 17)]
+        self.assertEqual(check_journal(data, 3, native=True), events)
+        log = [f'PROBE HUD tick={t} player={p} kind={k} seq={s}' for t, p, k, s in events]
+        self.assertEqual(timed_orders(events, '\n'.join(log)), events)
+        with self.assertRaises(ValueError):
+            timed_orders(events, '\n'.join([log[1], log[0], *log[2:]]))
+        trace = self.root / 'burst.csv'
+        trace.write_text(FIELDS + ''.join(f'{t},{p},{k},{s},1,0,0,0,0,0,0,0\n' for t, p, k, s in events))
+        first, = read_commands(trace, events, [(1, 1), (16, 17), (1, 18)])
+        self.assertEqual(first[:4], events[0])
+
+        for bad in (batch(*orders, order(seq=17)), batch(order(), order(seq=2, player=0)),
+                    batch(order(), order(seq=2, player=7)), batch(order(), order()),
+                    batch(order(), order(seq=3)), batch(*orders) + order(tick=2, seq=1),
+                    BATCH.pack(1, 0, 1) + COMMAND.pack(1, 2, 2, 1, 69) + bytes(69),
+                    BATCH.pack(1, 0, 1) + COMMAND.pack(1, 2, 1, 2, 69) + bytes(69)):
+            with self.subTest(size=len(bad)), self.assertRaises(ValueError):
+                check_journal(bad, 3, native=True)
+        for players in ((3, 2), (2, 2)):
+            data = batch(order(player=players[0]), order(player=players[1], seq=2))
+            self.assertEqual(len(check_journal(data, 2, native=True)), 2)
+            with self.assertRaises(ValueError):
+                check_journal(data, 2)
+        self.assertEqual(len(check_journal(batch(order(), order(player=6, seq=2)), 2)), 2)
+
+    def test_native_burst_budget_includes_each_dispatch_receipt(self):
+        def bound(seq, count=4096):
+            payload = struct.pack('<i', count) + bytes(8 * count + 61) + struct.pack('<4sQI', b'BNS1', 2, 0)
+            return order(player=1, kind=1, seq=seq, payload=payload)
+
+        def cancel(size):
+            identity = struct.pack('<QiB', 5, 1, size) + b'a' * size
+            return order(player=2, kind=8, seq=7, payload=identity)
+
+        full = [bound(i) for i in range(1, 7)]
+        self.assertEqual(len(check_journal(batch(*full), 2, native=True)), 6)
+        # Remove five entity IDs (40 bytes). A seventh order with a 20-byte
+        # payload fits exactly, even though the journal omits all receipts.
+        partial = [*full[:5], bound(6, 4091)]
+        exact = batch(*partial, cancel(7))
+        self.assertEqual(len(exact) - BATCH.size + 7, 6 * (20 + 69 + 4096 * 8 + 12))
+        self.assertEqual(len(check_journal(exact, 2, native=True)), 7)
+        for bad in (batch(*partial, cancel(8)), batch(*full, order(kind=6, seq=7, payload=b''))):
+            with self.assertRaisesRegex(ValueError, 'byte limit'):
                 check_journal(bad, 2, native=True)
 
     def test_native_journal_selection_uses_v4_limits_and_still_checks_coordinates(self):

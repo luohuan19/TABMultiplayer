@@ -503,7 +503,15 @@ internal sealed class NativeFire
 
         internal void BindFade()
         {
-            if (!initialized || to.Actor == 0 || faded != null) return;
+            if (!initialized || to.Actor == 0) return;
+            // A checkpoint may replace a matching seed corpse between
+            // Apply and Draw. Never restore our tint onto a retired object.
+            if (faded != null)
+            {
+                if (Bound()) return;
+                faded = null;
+                owner = null;
+            }
             var actor = DXGame.Current.GetEntityByID(to.Actor);
             if (!Corpse(actor) || actor.Template?.ID != to.Model) return;
             owner = actor;

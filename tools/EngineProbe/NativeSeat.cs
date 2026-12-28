@@ -30,6 +30,7 @@ public sealed partial class Session
     NativeWorld nativeWorld;
     readonly NativeCatchUp nativeCatchUp = new NativeCatchUp();
     bool nativeSmooth;
+    bool showingResult;
     internal bool SmoothPan => nativeSmooth && SeatRunning && !NativeInterrupted();
     static readonly bool testBallotOnly = Environment.GetEnvironmentVariable("TABMP_SEAT_BALLOT_ONLY") == "1";
 
@@ -75,6 +76,7 @@ public sealed partial class Session
     int markerFailures;
     void NativeOrderFrame(long tick, List<NetCommand> orders, string[] errors, int refusals, DXGame game)
     {
+        NativeDispatch.Notice notice = default;
         for (int i = 0; i < orders.Count; i++)
         {
             var order = orders[i];
@@ -89,11 +91,7 @@ public sealed partial class Session
             else if (errors[i] != null)
             {
                 if (order.Player == ticket.Slot)
-                {
-                    ShowNotice(errors[i], 3500);
-                    if (!ReplayClock.TestSeat && (refusals & (1 << i)) != 0)
-                        NativeEvents.OrderRefused();
-                }
+                    notice.Add(errors[i], (refusals & (1 << i)) != 0);
             }
             else
             {
@@ -107,6 +105,13 @@ public sealed partial class Session
                 }
             }
         }
+        if (notice.Count == 0) return;
+        if (notice.Count > 1)
+            for (int i = 0; i < orders.Count; i++)
+                if (orders[i].Player == ticket.Slot && errors[i] != null)
+                    Log.Info($"NATIVE ORDER tick={tick} seq={orders[i].Seq} {errors[i]}");
+        ShowNotice(notice.Text, notice.Count > 1 ? 5000 : 3500);
+        if (notice.Sound && !ReplayClock.TestSeat) NativeEvents.OrderRefused();
     }
 
     void NativeOffer(long tick)
@@ -124,6 +129,11 @@ public sealed partial class Session
     {
         try
         {
+            if (showingResult)
+            {
+                if (!NativeResult.Update()) ExitNative();
+                return;
+            }
             if (seat == null) JoinSeat();
             if (seat.Failure != null) throw new IOException(seat.Failure);
             if (Driver.TicksRun != 0 || Driver.InTick || SimContext.InSim || PhysicsStep.Pending ||
@@ -220,6 +230,7 @@ public sealed partial class Session
                         allowCorrection: playing && smooth && !paused && checkedTick != _lastTick && !seat.Draining);
             using (SeatStats.Measure(SeatFrameStats.Part.NativeHud))
             {
+                NativeWonder.Update(game);
                 if (checkedTick >= 0) NativeParticipantsFrame();
                 OrderMarkers.Frame();
             }
@@ -245,11 +256,26 @@ public sealed partial class Session
         Log.Info(text);
         File.WriteAllText(Path.Combine(_runDir, "native.txt"), text);
         CloseSeat();
-        End("native display complete");
-        Diag.Shutdown("native display complete");
         File.WriteAllText(Path.Combine(_recDir, "verified.txt"), (checkedTick + 1).ToString(CultureInfo.InvariantCulture));
         NativeRecall.Complete(_recDir);
+        NativeWonder.Clear();
+        // Release the server seat before the player reads the final panel.
+        // Keep the display loop alive, without opening a new connection or
+        // letting a click fall through to local command execution.
+        if (nativeWorld.Result != null && !ReplayClock.TestSeat)
+        {
+            ProbeSubmit = (kind, data) => { };
+            showingResult = NativeResult.TryShow(nativeWorld.Result);
+            if (showingResult) return;
+        }
         NativeEnd.Show(nativeWorld.Result);
+        ExitNative();
+    }
+
+    void ExitNative()
+    {
+        End("native display complete");
+        Diag.Shutdown("native display complete");
         Environment.Exit(0);
     }
 }

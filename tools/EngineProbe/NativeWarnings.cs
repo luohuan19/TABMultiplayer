@@ -24,11 +24,12 @@ internal sealed class NativeWarnings
     const string Event = "ZX.GameSystems.ZXLevelEvent", Marker = "ZX.ZXMiniMapIndicator",
         Swarm = Marker + "InfectedSwarn", Info = Marker + "Info";
     static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+    static readonly char[] LineBreak = { '\r', '\n' };
     static readonly Type EventType = G.T(Event), SwarmType = G.T(Swarm), InfoType = G.T(Info);
     static readonly FieldInfo Schedule = G.F("ZX.ZXLevelState::list_6"),
         Indicators = G.F("ZX.ZXLevelState::dxconcurrentList_0"),
         Current = G.F("Class54::zxlevelEvent_0"),
-        Id = G.F(Event + "::int_9"), Visible = G.F(Event + "::bool_3"),
+        Id = G.F(Event + "::int_9"), Visible = G.F(Event + "::bool_3"), Script = G.F(Event + "::string_2"),
         Triggered = G.F(Event + "::int_0"), Start = G.F(Event + "::int_1"),
         Notified = G.F(Event + "::int_8"), Cell = G.F(Marker + "::point_0"),
         Text = G.F(Marker + "::string_0"), Title = G.F(Marker + "::string_1"),
@@ -119,7 +120,7 @@ internal sealed class NativeWarnings
         if (item.GetType() != EventType) return fallback;
         try
         {
-            if (!string.IsNullOrEmpty((string)G.F(Event + "::string_2").GetValue(item))) return fallback;
+            if (!string.IsNullOrEmpty((string)Script.GetValue(item))) return fallback;
             var generators = G.F(Event + "::list_0");
             var ids = G.F(Event + "::list_1");
             if (!generators.FieldType.IsGenericType ||
@@ -419,6 +420,18 @@ internal sealed class NativeWarnings
             $"shown={(reading ? selected != null : next.Focus >= 0)}");
     }
 
+    static string LocalWarning(string value, bool caption = false)
+    {
+        // The stock formatter writes a heading followed by generator names.
+        // Keep those names, the line endings and the authority's directions.
+        int end = caption ? value.IndexOfAny(LineBreak) : -1;
+        string heading = end < 0 ? value : value.Substring(0, end);
+        string local = NativeNoticeText.Local(heading);
+        if (local == heading) return value;
+        string result = Bounded(end < 0 ? local : local + value.Substring(end));
+        return result.Length == 0 ? value : result;
+    }
+
     void ApplySchedule()
     {
         bound = 0;
@@ -442,7 +455,8 @@ internal sealed class NativeWarnings
                 if (i == next.Focus && intercept)
                 {
                     selected = item;
-                    Captions.GetValue(item, _ => new Caption()).Value = next.Label;
+                    Captions.GetValue(item, _ => new Caption()).Value = string.IsNullOrEmpty((string)Script.GetValue(item))
+                        ? LocalWarning(next.Label, true) : next.Label;
                 }
             }
         var hud = Hud.Current();
@@ -469,8 +483,8 @@ internal sealed class NativeWarnings
                 Hue.SetValue(marker, pin.Rotation);
             }
             Cell.SetValue(marker, pin.Location);
-            Title.SetValue(marker, pin.Name);
-            Text.SetValue(marker, pin.Detail);
+            Title.SetValue(marker, swarm ? LocalWarning(pin.Name) : pin.Name);
+            Text.SetValue(marker, swarm ? LocalWarning(pin.Detail) : pin.Detail);
             Add.Invoke(markers, new[] { marker });
             drawn.Add((i, marker));
         }

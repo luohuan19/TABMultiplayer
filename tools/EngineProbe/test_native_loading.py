@@ -93,7 +93,8 @@ namespace TABMP {
         public void method_0(int lo, int hi) { if (failure != null) throw failure; calls++; last = (0, lo, hi); }
         public void method_1(int lo, int hi) { calls++; last = (1, lo, hi); }
         public void method_2(int lo, int hi) { calls++; last = (2, lo, hi); }
-        public void method_3(int lo, int hi) => throw new Exception("Non-cloning pass");
+        public void method_3(int lo, int hi) { calls++; last = (3, lo, hi); }
+        public void unrelated(int lo, int hi) => throw new Exception("Unrelated pass");
     }
     class Program {
         static void Check(bool ok) { if (!ok) throw new Exception("Unexpected map loading behavior"); }
@@ -109,13 +110,13 @@ namespace TABMP {
                 HeadlessMapLoad.Install(hook);
                 var run = hook.RunOriginal;
                 var d = new Drawer();
-                Action<int,int>[] passes = {d.method_0, d.method_1, d.method_2};
+                Action<int,int>[] passes = {d.method_0, d.method_1, d.method_2, d.method_3};
                 for (int i = 0; i < passes.Length; ++i) {
                     Check(!run(4, 127, passes[i]));
                     Check(d.calls == i+1 && d.last == (i, 4, 127));
                 }
-                Check(!run(20, 20, d.method_1) && d.calls == 4 && d.last == (1, 20, 20));
-                Check(run(0, 1, d.method_3) && run(0, 1, method_0) && run(0, 1, null));
+                Check(!run(20, 20, d.method_1) && d.calls == 5 && d.last == (1, 20, 20));
+                Check(run(0, 1, d.unrelated) && run(0, 1, method_0) && run(0, 1, null));
                 Check(run(0, 1, passes[0] + passes[1]));
                 SimContext.InSim = true;
                 Check(run(0, 1, d.method_0));
@@ -125,8 +126,9 @@ namespace TABMP {
                 SimContext.Active = false;
                 Driver.TicksRun = 1;
                 Check(run(0, 1, d.method_2));
+                Check(run(0, 1, d.method_3));
                 Driver.TicksRun = 0;
-                Check(d.calls == 4);
+                Check(d.calls == 5);
                 d.failure = new InvalidOperationException("original loader failure");
                 try {
                     run(0, 1, d.method_0);

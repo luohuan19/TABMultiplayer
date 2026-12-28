@@ -103,7 +103,7 @@ internal sealed class SeatConnection : IDisposable
 
     bool ScheduleSocial()
     {
-        try { return !Closed && outgoing.TryAdd((SocialMessage, 0, 0, default, null)); }
+        try { return !Closed && outgoing.TryAdd((SocialMessage, 0, 0, default, null, 0)); }
         catch (InvalidOperationException) when (Closed) { return false; }
     }
 
@@ -247,7 +247,7 @@ internal sealed class SeatConnection : IDisposable
     readonly BlockingCollection<(long Tick, ulong Hash, List<NetCommand> Orders, byte[] Payload, byte[] Offer,
                                  bool Voted, int WireBytes, long Arrived)> frames;
     int nativeBytes;
-    readonly BlockingCollection<(long Tick, ulong Hash, uint Request, CmdKind Kind, byte[] Data)> outgoing;
+    readonly BlockingCollection<(long Tick, ulong Hash, uint Request, CmdKind Kind, byte[] Data, long Queued)> outgoing;
     long received = -1, verified = -1;
     long maxReceiveGap;
     ulong expected;
@@ -257,11 +257,11 @@ internal sealed class SeatConnection : IDisposable
     // Only the first PendingLimit have request IDs and enter the reliable
     // transport. A reconnect replays that transport, never this FIFO.
     internal const int PauseOrderLimit = 256, PauseByteLimit = 1024 * 1024;
-    const int InputHeader = sizeof(byte) + sizeof(uint) + sizeof(ushort) + sizeof(int);
-    readonly Queue<(CmdKind Kind, byte[] Data, long Start, int Epoch)> waiting;
+    const int InputHeader = sizeof(byte) + sizeof(uint) + sizeof(ushort) + 2 * sizeof(int);
+    readonly Queue<(CmdKind Kind, byte[] Data, long Start, int Epoch, long Queued)> waiting;
     readonly Queue<(int Bytes, long Start, int Epoch)> sent;
     readonly OrderTimings timings;
-    (long Start, int Epoch, long Arrived) applying;
+    readonly Queue<(long Start, int Epoch, long Arrived)> applying = new();
     internal void InterruptOrders() => timings?.Interrupt();
     internal string OrderReport() => timings?.Report() ?? "";
     int pendingBytes, pauseRemaining;
@@ -352,7 +352,7 @@ internal sealed class SeatConnection : IDisposable
         InterruptOrders();
         heartbeatSerial = serial;
         if (Interlocked.Increment(ref queuedVoteReplies) > (native ? AuthorityWire.NativeVoteWindow : AuthorityWire.VoteWindow) ||
-            !outgoing.TryAdd((VoteReplyMessage, 0, serial, default, null)))
+            !outgoing.TryAdd((VoteReplyMessage, 0, serial, default, null, 0)))
             throw new InvalidDataException("Voting reply queue full");
     }
 
@@ -368,11 +368,11 @@ internal sealed class SeatConnection : IDisposable
         this.rejoin = rejoin;
         int window = native ? AuthorityWire.NativeWindow : AuthorityWire.Window;
         frames = new BlockingCollection<(long, ulong, List<NetCommand>, byte[], byte[], bool, int, long)>(window);
-        outgoing = new BlockingCollection<(long, ulong, uint, CmdKind, byte[])>(
+        outgoing = new BlockingCollection<(long, ulong, uint, CmdKind, byte[], long)>(
             window + AuthorityWire.PendingLimit + 1 + (native ? AuthorityWire.NativeVoteWindow + 1 : AuthorityWire.VoteWindow));
         if (native)
         {
-            waiting = new Queue<(CmdKind, byte[], long, int)>();
+            waiting = new Queue<(CmdKind, byte[], long, int, long)>();
             sent = new Queue<(int, long, int)>(AuthorityWire.PendingLimit);
             timings = new OrderTimings();
             publish = new NativeSocial.Outbox(ScheduleSocial);
@@ -582,7 +582,7 @@ internal sealed class SeatConnection : IDisposable
         long next = EndedAt;
         if (next > 0 && next == Interlocked.Read(ref verified) + 1 &&
             Interlocked.CompareExchange(ref finishQueued, 1, 0) == 0 &&
-            !outgoing.TryAdd((FinishMessage, (ulong)next, 0, default, null)))
+            !outgoing.TryAdd((FinishMessage, (ulong)next, 0, default, null, 0)))
             Close("Cannot acknowledge room end");
     }
 
@@ -620,7 +620,7 @@ internal sealed class SeatConnection : IDisposable
                             rtt.Begin(message.Tick, Stopwatch.GetTimestamp());
                 AuthorityWire.Ack(writer, message.Tick, message.Hash, echo);
             }
-            else AuthorityWire.Submit(writer, message.Request, message.Kind, message.Data);
+            else AuthorityWire.Submit(writer, message.Request, message.Kind, message.Data, message.Queued);
             bool terminal = message.Tick == FinishMessage || message.Tick == AuthorityWire.Bound(ticket.Ticks) - 1;
             if (terminal && native && stream is ResumeStream link)
                 link.WriteTerminal(packet.GetBuffer(), (int)packet.Position);
@@ -677,12 +677,11 @@ internal sealed class SeatConnection : IDisposable
                 outstanding--;
                 if (native)
                 {
-                    // Receive validates at most one order per seat per
-                    // frame. The authority consumes each seat's FIFO in
-                    // order, assigning its own global sequence numbers.
+                    // Match every order in the batch to this seat's FIFO.
+                    // A refusal also frees its position in the window.
                     var input = sent.Dequeue();
                     pendingBytes -= input.Bytes;
-                    applying = (input.Start, input.Epoch, frame.Arrived);
+                    if (input.Start != 0) applying.Enqueue((input.Start, input.Epoch, frame.Arrived));
                     if (pauseRemaining > 0) pauseRemaining--;
                 }
             }
@@ -700,7 +699,7 @@ internal sealed class SeatConnection : IDisposable
         }
         try
         {
-            if (!outgoing.TryAdd((tick, hash, 0, default, null)))
+            if (!outgoing.TryAdd((tick, hash, 0, default, null, 0)))
             {
                 Close("Seat acknowledgement queue full");
                 return false;
@@ -708,10 +707,14 @@ internal sealed class SeatConnection : IDisposable
         }
         catch (InvalidOperationException) when (Closed) { return false; }
         Interlocked.Exchange(ref verified, tick);
-        if (applying.Start != 0)
+        if (applying.Count != 0)
         {
-            timings.Applied(applying.Start, applying.Epoch, applying.Arrived, Stopwatch.GetTimestamp());
-            applying = default;
+            long now = Stopwatch.GetTimestamp();
+            while (applying.Count != 0)
+            {
+                var input = applying.Dequeue();
+                timings.Applied(input.Start, input.Epoch, input.Arrived, now);
+            }
         }
         TryFinish();
         // Never advance the sending window from unverified frames, timers
@@ -728,7 +731,7 @@ internal sealed class SeatConnection : IDisposable
             var next = waiting.Peek();
             try
             {
-                if (!outgoing.TryAdd((-1, 0, request + 1, next.Kind, next.Data))) return;
+                if (!outgoing.TryAdd((-1, 0, request + 1, next.Kind, next.Data, next.Queued))) return;
             }
             catch (InvalidOperationException) when (Closed) { return; }
             waiting.Dequeue();
@@ -757,7 +760,8 @@ internal sealed class SeatConnection : IDisposable
             return false;
         }
         byte[] copy = (byte[])data.Clone();
-        waiting.Enqueue((kind, copy, backlog ? 0 : Stopwatch.GetTimestamp(), epoch));
+        long queued = Stopwatch.GetTimestamp();
+        waiting.Enqueue((kind, copy, backlog ? 0 : queued, epoch, queued));
         pendingBytes += bytes;
         // The final paused orders may all be in flight. Keep the enlarged
         // FIFO until those orders have appeared in authoritative frames.
@@ -795,7 +799,7 @@ internal sealed class SeatConnection : IDisposable
         else if (outstanding >= AuthorityWire.PendingLimit || !AuthorityWire.ValidRoomOrder(kind, data, native)) return false;
         try
         {
-            if (!outgoing.TryAdd((-1, 0, request + 1, kind, (byte[])data.Clone()))) return false;
+            if (!outgoing.TryAdd((-1, 0, request + 1, kind, (byte[])data.Clone(), 0))) return false;
         }
         catch (InvalidOperationException) when (Closed) { return false; }
         request++;

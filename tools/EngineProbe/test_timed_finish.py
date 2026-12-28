@@ -92,6 +92,18 @@ class Session {
         // WINDOW
         public static long Bound(long n) => n == 0 ? long.MaxValue : n;
         public static byte[] Complete(long t, ulong h, List<NetCommand> orders, byte[] offer) => offer;
+        public static void CollectNative(Peer[] peers, long tick, int delay, List<NetCommand> orders) {
+            Check(!legacy && Mayors.RoomRound == 0 && orders.Count == 0 && tick < timerTicks);
+            if (tick == 1 || tick == 2) {
+                // Local request IDs and estimated times must be replaced by
+                // one global sequence, including across boundary changes.
+                uint id = 30 + (uint)tick * 2;
+                orders.Add(new NetCommand { Kind = 9, Seq = id, IssueTime = 80 });
+                orders.Add(new NetCommand { Kind = 7, Seq = id + 1, IssueTime = 80 });
+            }
+            // Preserve the same measured cost as one poll of the fake peer.
+            Stopwatch.Time++;
+        }
         public class Peer {
             public string Failure;
             public bool FinishReceived;
@@ -104,7 +116,7 @@ class Session {
                 if (t == 1 && repeatDisconnect) Failure = "gone";
             }
             public NetCommand Take(long tick, int delay) {
-                Check(tick < timerTicks && Failure == null);
+                Check(legacy && tick < timerTicks && Failure == null);
                 Stopwatch.Time++;
                 return null;
             }
@@ -124,7 +136,7 @@ class Session {
     readonly Returns nativeReturns = new Returns();
     readonly World nativeWorld = legacy ? null : new World();
     NativeSocial nativeSocial;
-    uint lastSequence;
+    uint lastSequence, receivedSequence;
     static int elections, votes, winAt, timerTicks;
     static long saved;
     static bool loseAck, hostStop, saveFailure;
@@ -194,7 +206,10 @@ class Session {
         return new NetCommand();
     }
     ulong AuthorityStep(DXGame g, long tick, List<NetCommand> orders) {
-        Check(orders.Count == (Mayors.RoomRound > 0 ? 1 : 0) && tick <= timerTicks + 1);
+        bool burst = !legacy && (tick == 1 || tick == 2);
+        Check(orders.Count == (Mayors.RoomRound > 0 ? 1 : burst ? 2 : 0) && tick <= timerTicks + 1);
+        if (burst) Check(orders[0].Kind == 9 && orders[1].Kind == 7);
+        foreach (var cmd in orders) Check(cmd.Seq == ++receivedSequence && cmd.IssueTime == cmd.Seq);
         Mayors.RoomRound = tick >= timerTicks - 1 && votes < elections ? votes + 1 : 0;
         if (tick + 1 == winAt) nativeWorld.Result = "Won";
         long first = roomTiming.Now;

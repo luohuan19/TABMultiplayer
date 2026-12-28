@@ -439,18 +439,23 @@ public sealed partial class Session
                 PaceAuthority(clock, ref due, pacing, tick, physics);
                 long begin = clock.ElapsedTicks;
                 var orders = new List<NetCommand>();
-                for (int i = 0; i < (decision == null ? peers.Length : 1); i++)
+                if (decision != null) orders.Add(decision);
+                else if (nativeWorld != null && play == null)
+                    AuthorityWire.CollectNative(peers, tick, delay, orders);
+                else for (int i = 0; i < peers.Length; i++)
                 {
-                    var cmd = decision ?? peers[i].Take(tick, delay);
+                    var cmd = peers[i].Take(tick, delay);
                     if (i == 0 && cmd == null && play != null)
                     {
                         cmd = play.Next(tick, 1);
                         if (cmd != null) cmd.Seq = ++generated;
                     }
-                    if (cmd == null) continue;
+                    if (cmd != null) orders.Add(cmd);
+                }
+                foreach (var cmd in orders)
+                {
                     uint request = cmd.Seq;
                     cmd.IssueTime = cmd.Seq = ++sequence;
-                    orders.Add(cmd);
                     Log.Info($"AUTH ACCEPT tick={tick} slot={cmd.Player} request={request} seq={sequence} kind={cmd.Kind}");
                 }
                 if (nativeWorld != null) NativeDispatch.Begin(tick, orders);

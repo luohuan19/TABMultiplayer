@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from check_replay import ROW
-from roundtrip import ENTITY, HEADER
+from roundtrip import BATCH, COMMAND, ENTITY, HEADER
 from test_verify_native import D, client, host
 from verify_native_run import audit
 
@@ -79,6 +79,31 @@ class RoomRunTest(unittest.TestCase):
         log = run.parent / 'logs/TABMP_replay_woven_live.log'
         write_log(log, lines)
         return log, lines
+
+    def test_native_burst_must_fit_replay_even_when_dispatch_log_matches(self):
+        path = self.run / 'probe-replay.log'
+        original = path.read_text(encoding='utf-8-sig')
+
+        def record(slots):
+            data = bytearray(BATCH.pack(1, 0, len(slots)))
+            accepted, dispatched = [], []
+            for seq, slot in enumerate(slots, 1):
+                data.extend(COMMAND.pack(slot, 6, seq, seq, 0))
+                request = slots[:seq].count(slot)
+                accepted.append(f'AUTH ACCEPT tick=1 slot={slot} request={request} seq={seq} kind=6')
+                dispatched.append(f'PROBE HUD tick=1 player={slot} kind=6 seq={seq}')
+            (self.run / 'commands.bin').write_bytes(data)
+            path.write_text(original + '\n'.join(accepted + dispatched) + '\n')
+
+        slots = [5, 2, 2, 3] * 4
+        record(slots)
+        self.assertIn('orders=16', audit(self.root, 360, min_orders=16)[0])
+        record(slots + [1])
+        with self.assertRaisesRegex(ValueError, 'Native command batch'):
+            audit(self.root, 360)
+        record([6])
+        with self.assertRaisesRegex(ValueError, 'outside the room'):
+            audit(self.root, 360)
 
     def test_timed_live_room_requires_explicit_mode_and_all_evidence(self):
         log, lines = self.managed_fixture()

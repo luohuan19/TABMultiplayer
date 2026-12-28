@@ -56,6 +56,10 @@ class NativeEffectTests(TestCase):
                           'System.Drawing.SizeF|System.Single|System.Boolean', rows)
             self.assertIn('S\tClass47::smethod_1\tDXVision.DXEntityTemplate|System.Drawing.PointF|'
                           'System.Drawing.SizeF|System.Single|System.Boolean|System.Int32', rows)
+            for method in ('smethod_3', 'smethod_4'):
+                self.assertIn(f'S\tClass47::{method}\tDXVision.DXEntity|ZX.ZXDamageType', rows)
+            self.assertIn('S\tZX.Components.CLife::method_3\tSystem.Single', rows)
+            self.assertIn('S\tZX.Components.CShotEffect::method_3\tSystem.Int32', rows)
 
     @skipUnless(shutil.which("dotnet"), "Requires a .NET SDK")
     def test_native_effects(self):
@@ -299,7 +303,12 @@ namespace DXVision
         public List<DXEntity> List = new();
         public IEnumerable<DXEntity> EntitiesOfType(Type type) => List.Where(type.IsInstanceOfType);
         public int Lookups;
-        public DXEntity GetEntityByID(ulong id) { Lookups++; return List.Find(e => e.ID == id); }
+        public DXEntity GetEntityByID(ulong id)
+        {
+            Lookups++;
+            foreach (var e in List) if (e.ID == id) return e;
+            return null;
+        }
     }
     class DXPool { public static T New<T>() where T:new() => new T(); }
     static class DXWorldGrid
@@ -457,9 +466,15 @@ namespace TABMP.Game
             if (!SimContext.Visual || SimContext.InSim) throw new Exception("Wrong scope");
             Seen.Add(s);
         }
-        public static void smethod_3(DXEntity entity,Cause reason) => Add("hurt"+reason);
+        public static Action<DXEntity,Cause,bool> RecordActor;
+        public static void smethod_3(DXEntity entity,Cause reason)
+        {
+            if (RecordActor != null) { RecordActor(entity, reason, false); return; }
+            Add("hurt"+reason);
+        }
         public static void smethod_4(DXEntity entity,Cause reason)
         {
+            if (RecordActor != null) { RecordActor(entity, reason, true); return; }
             var fuel = entity.Components.OfType<Fuel>().FirstOrDefault();
             Add("fatal"+reason + fuel?.Status());
         }
@@ -689,6 +704,7 @@ class Tests
         Receive(later, 7, afterDeaths);
         Check(FX.Seen.Count == causes.Length, "death replay on duplicate frame or return");
         IndependentEffectIds();
+        FirstFrameEffects();
         Burning();
         MissingFire();
         AtlasFire();
@@ -697,6 +713,48 @@ class Tests
         CameraHits();
 #endif
         DenseImpacts();
+        DenseActorEffects();
+    }
+
+    static void DenseActorEffects()
+    {
+        const int count = 1024;
+        DXGame.Current = server = new DXGame();
+        var source = new NativeEffects(true);
+        var actor = new Actor { ID = 452, InScene = true };
+        var life = new Life { Entity = actor };
+        for (int i = 0; i < count; i++)
+        {
+            Call("Hurt", actor, Cause.Arrow);
+            Call("Vibrate", life, .375f);
+            Call("Death", actor, Cause.Melee);
+        }
+        byte[] packet = Send(source, 0);
+        DXGame.Current = client = new DXGame();
+        var replica = new Actor { ID = actor.ID, InScene = true };
+        var effect = new Life { Entity = replica };
+        replica.Components.Add(effect);
+        client.List.Add(replica);
+        var seat = new NativeEffects(false);
+        int calls = 0;
+        FX.RecordActor = (e, cause, fatal) => {
+            Check(SimContext.Visual && !SimContext.InSim && e == replica &&
+                fatal == ((calls & 1) != 0) && cause == (fatal ? Cause.Melee : Cause.Arrow) &&
+                effect.flinches == (calls + 1) / 2, "actor effect parameters or order");
+            calls++;
+        };
+        Receive(seat, 0, packet);
+        Check(calls == 2 * count && effect.flinches == count, "incomplete actor warmup");
+        calls = effect.flinches = 0;
+        using var reader = new BinaryReader(new MemoryStream(packet));
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        seat.Read(reader, 1);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        FX.RecordActor = null;
+        Check(calls == 2 * count && effect.flinches == count && effect.last == .375f &&
+            life.flinches == 0 && !SimContext.Visual, "missing actor effects or modified authority");
+        Console.WriteLine($"Native effects: {3 * count} actor effects, {allocated} bytes allocated after warmup");
+        Check(allocated < 1024, "per-hit actor argument arrays or boxing");
     }
 
     static void DenseImpacts()
@@ -747,6 +805,64 @@ class Tests
         Receive(seat, 2, packet);
         FX.RecordImpact = null;
         Check(calls == count && !SimContext.Visual, "impact failure interrupted subsequent effects");
+    }
+
+    static void FirstFrameEffects()
+    {
+        DXGame.Current = server = new DXGame();
+        var source = new NativeEffects(true);
+        var shooter = new Actor { ID = 12, InScene = true };
+        var muzzle = new Flash { Entity = shooter, int_1 = 214 };
+        var retired = new Actor { ID = 13, InScene = true };
+        var absent = new Actor { ID = 14, InScene = true };
+        Call("Fired", muzzle);
+        Call("Hurt", shooter, Cause.Arrow);
+        Call("Vibrate", new Life { Entity = shooter }, .125f);
+        Call("ActorBlast", Blast.FireMedium, shooter, new SizeF(2, 1), false);
+        Call("Unwrap", true);
+        Call("Death", retired, Cause.Shock);
+        Call("Hurt", absent, Cause.Water);
+        var packet = Send(source, 0);
+        var saved = Checkpoint(source, 0);
+
+        FX.Seen.Clear();
+        DXGame.Current = client = new DXGame();
+        var seat = new NativeEffects(false);
+        client.List.Add(new Actor { ID = retired.ID, InScene = true });
+        Receive(seat, 0, packet);
+        Check(FX.Seen.SequenceEqual(new[] { "fatalShock" }), "late fatal effect");
+        // The world now retires the dead actor and attaches the shooter.
+        client.List.Clear();
+        var replica = new Actor { ID = shooter.ID, InScene = true };
+        var light = new Flash { Entity = replica };
+        var life = new Life { Entity = replica };
+        replica.Components.Add(new Flash { Entity = retired });
+        replica.Components.Add(light);
+        replica.Components.Add(life);
+        client.List.Add(replica);
+        seat.ActorsReady();
+        Check(light.triggers == 1 && light.int_1 == 214 && life.flinches == 1 && life.last == .125f &&
+            FX.Seen.SequenceEqual(new[] { "fatalShock", "hurtArrow", "actorFireMedium" }) &&
+            !SimContext.Visual, "lost or reordered first-frame effects");
+        client.List.Add(new Actor { ID = absent.ID, InScene = true });
+        seat.ActorsReady();
+        Receive(seat, 0, packet);
+        seat.ActorsReady();
+        Receive(seat, 1, Send(source, 1));
+        seat.ActorsReady();
+        Check(FX.Seen.Count == 3 && life.flinches == 1 && light.triggers == 1,
+            "repeated first-frame effect or leaked to another actor");
+
+        // A returning seat may also attach a shooter after a paused serial.
+        // Applying its tombstone must never replay that historical shot.
+        client.List.Clear();
+        var returning = new NativeEffects(false);
+        Receive(returning, 0, saved);
+        client.List.Add(replica);
+        returning.ActorsReady();
+        Check(light.triggers == 1 && light.dxobject_0.Animation.Paused && light.dxobject_1.Animation.Paused,
+            "checkpoint flash did not remain paused after attach");
+        FX.Seen.Clear();
     }
 
     static void IndependentEffectIds()
@@ -1239,6 +1355,28 @@ class Tests
         Receive(paused, 8, cleared);
         Check(target.SceneObject.Opacity == 1 && target.SceneObject.Brightness == 1 &&
             target.SceneObject.Saturation == 1 && scene.Items.Count == 0, "reconnected seat leaked tint");
+
+        // The save already had this corpse, but this checkpoint replaces
+        // the actor after the fire has found its seed counterpart.
+        var replaced = new NativeEffects(false);
+        Receive(replaced, 7, fading);
+        var seedView = target.SceneObject;
+        Check(seedView.Opacity == .1f, "seed corpse not found");
+        target.InScene = false;
+        target.Disposed = true;
+        client.List.Remove(target);
+        seedView.Opacity = .7f;
+        var corpse = new Actor { ID = target.ID, Template = target.Template, InScene = true };
+        corpse.Components.Add(new Life { Entity = corpse });
+        corpse.Components.Add(new Fuel { Entity = corpse });
+        corpse.SceneObject.Opacity = .9f;
+        client.List.Add(corpse);
+        replaced.Draw();
+        Check(seedView.Opacity == .7f && corpse.SceneObject.Opacity == .1f,
+            "replaced corpse missed the paused checkpoint fade");
+        Receive(replaced, 8, cleared);
+        Check(seedView.Opacity == .7f && corpse.SceneObject.Opacity == .9f && scene.Items.Count == 0,
+            "cleanup touched the retired corpse or lost the new scene tint");
     }
 }
 '''

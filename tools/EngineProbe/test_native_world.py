@@ -342,6 +342,8 @@ namespace TABMP.MP
         internal void Draw() {}
         public bool Moving => false;
         public static int Spawned, Presentations;
+        public static Action Attached;
+        public void ActorsReady() => Attached?.Invoke();
         public void Present(float t) => Presentations++;
         public void Write(BinaryWriter w, long tick) => w.Write(1);
         public void WriteCheckpoint(BinaryWriter w, long tick) => w.Write(0);
@@ -544,7 +546,16 @@ static class Program
         source.Add(20, 2);
         source.Add(5);
         source.Add(80);
+        source[80].Skin++;
+        int attached = 0;
+        NativeEffects.Attached = () => {
+            Check(live[5] != null && live[80]?.Skin == source[80].Skin && live[20] is Tower && live[30] == null,
+                "effects before all actor changes");
+            attached++;
+        };
         live.Read(3, source.Write());
+        NativeEffects.Attached = null;
+        Check(attached == 1, "missing or repeated effect retry after births");
         live.Match(source);
         Check(old30.Disposed && live[30] == null && oldType.Disposed && live[20] is Tower, "remove or retype");
         Check(Log.Births.Count == 0, "logged in the middle of spawning");

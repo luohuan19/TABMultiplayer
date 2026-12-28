@@ -126,6 +126,9 @@ internal sealed class NativeEffects
     readonly List<Effect> pending = new(), received = new();
     readonly List<Flight> flights = new();
     readonly List<Burst> flashes = new();
+    // Only unresolved targets can be born later in this same packet.
+    readonly List<Burst> waitingFlashes = new();
+    readonly List<Effect> waitingEffects = new();
     // Count bounds each set independently. A projectile key can equal the
     // firing actor's ID. Keep both validated sets until expiry in Mirror.
     readonly HashSet<ulong> flightIds = new(), flashIds = new();
@@ -141,6 +144,9 @@ internal sealed class NativeEffects
     readonly object[] art = new object[ImpactArt.Length];
     delegate DXEntity ImpactPlayer(DXEntityTemplate template, PointF pos, SizeF size, float height, bool option, int range);
     readonly ImpactPlayer playImpact;
+    readonly Action<DXEntity, object> playWound, playFatal;
+    readonly Action<DXComponent, float> playFlinch;
+    readonly Action<DXComponent, int> aimFlash;
     uint serial;
     long last = -1, emitted, launched, triggered, skipped;
 
@@ -183,11 +189,34 @@ internal sealed class NativeEffects
         {
             // Bind only on a seat, after the game's visual hooks are installed.
             playImpact = (ImpactPlayer)Delegate.CreateDelegate(typeof(ImpactPlayer), Impact, false);
+            playWound = BindHit(Wound);
+            playFatal = BindHit(Fatal);
+            playFlinch = BindComponent<float>(Flinch);
+            aimFlash = BindComponent<int>(Aim);
             // A projectile present in the seed is replaced by the first
             // authority snapshot. Even a seed's shot must not keep moving.
             var seed = new List<DXEntity>(DXGame.Current.EntitiesOfType(MissileType));
             foreach (var e in seed) if (e.InScene) Release.Invoke(e, null);
         }
+    }
+
+    // The installed game supplies the enum and component types. Unbox
+    // the existing cause once per call without constructing an object[]
+    // or boxing the animation strength/angle for each hit in a volley.
+    static Action<DXEntity, object> BindHit(MethodInfo method)
+    {
+        var actor = Expression.Parameter(typeof(DXEntity));
+        var cause = Expression.Parameter(typeof(object));
+        var call = Expression.Call(method, actor, Expression.Convert(cause, Causes[0].GetType()));
+        return Expression.Lambda<Action<DXEntity, object>>(call, actor, cause).Compile();
+    }
+
+    static Action<DXComponent, T> BindComponent<T>(MethodInfo method)
+    {
+        var component = Expression.Parameter(typeof(DXComponent));
+        var value = Expression.Parameter(typeof(T));
+        var call = Expression.Call(Expression.Convert(component, method.DeclaringType), method, value);
+        return Expression.Lambda<Action<DXComponent, T>>(call, component, value).Compile();
     }
 
     static bool Bounded(PointF p) => Math.Abs(p.X) < 1000000 && Math.Abs(p.Y) < 1000000;
@@ -528,26 +557,63 @@ internal sealed class NativeEffects
         fire.Read(r, tick <= last);
         if (tick <= last) return;
         last = tick;
+        waitingFlashes.Clear();
+        waitingEffects.Clear();
         SimContext.EnterVisual();
         try
         {
             Mirror();
             fire.Apply();
             AdvanceDecorations();
-            var prior = playing;
-            playing = this;
-            try
-            {
-                foreach (var effect in received)
-                {
-                    try { Play(effect); }
-                    catch (Exception ex) { Missing(ex); }
-                }
-            }
-            finally { playing = prior; }
+            PlayEffects(received, true);
         }
         finally { SimContext.ExitVisual(); }
         Report();
+    }
+
+    // Keep fatal hits on the outgoing actors. Retry only missing identities
+    // after Spawn has attached this tick's actors and applied their state.
+    // A draw may contain many ticks, so never carry this work into Draw.
+    internal void ActorsReady()
+    {
+        if (waitingFlashes.Count == 0 && waitingEffects.Count == 0) return;
+        if (SimContext.InSim || Driver.InTick) throw new InvalidDataException("Invalid effect retry boundary");
+        SimContext.EnterVisual();
+        try
+        {
+            ShowFlashes(waitingFlashes, false);
+            PlayEffects(waitingEffects, false);
+        }
+        finally
+        {
+            SimContext.ExitVisual();
+            waitingFlashes.Clear();
+            waitingEffects.Clear();
+        }
+    }
+
+    void PlayEffects(List<Effect> items, bool defer)
+    {
+        var prior = playing;
+        playing = this;
+        try
+        {
+            foreach (var effect in items)
+            {
+                try { Play(effect, defer); }
+                catch (Exception ex) { Missing(ex); }
+            }
+        }
+        finally { playing = prior; }
+    }
+
+    void ShowFlashes(List<Burst> items, bool defer)
+    {
+        foreach (var f in items)
+        {
+            try { Show(f, defer); }
+            catch (Exception ex) { Missing(ex); }
+        }
     }
 
     void Mirror()
@@ -588,11 +654,7 @@ internal sealed class NativeEffects
             }
         foreach (ulong id in expired) replicas.Remove(id);
 
-        foreach (var f in flashes)
-        {
-            try { Show(f); }
-            catch (Exception ex) { Missing(ex); }
-        }
+        ShowFlashes(flashes, true);
         expired.Clear();
         foreach (var pair in started)
             if (!flashIds.Contains(pair.Key))
@@ -754,7 +816,7 @@ internal sealed class NativeEffects
         if (Secondary(c) is DXObject second) second.Animation.Paused = true;
     }
 
-    void Show(Burst f)
+    void Show(Burst f, bool defer)
     {
         // An ended serial is a tombstone even when its actor has not yet
         // been created. NativeWorld installs new actors after this section.
@@ -763,16 +825,17 @@ internal sealed class NativeEffects
         else if (started.TryGetValue(f.Actor, out var ended) && ended.light == null && ended.serial == f.Serial)
             return;
         DXEntity entity = DXGame.Current.GetEntityByID(f.Actor);
+        if (entity == null && defer) { waitingFlashes.Add(f); return; }
         if (entity?.Components == null || !entity.InScene || !Hud.ZXEntityType.IsInstanceOfType(entity)) return;
         foreach (var c in entity.Components)
         {
-            if (!FlashType.IsInstanceOfType(c)) continue;
+            if (!FlashType.IsInstanceOfType(c) || !ReferenceEquals(c.Entity, entity)) continue;
             Suppressed.Set(c, (f.Flags & 2) != 0);
             if (paused) { Pause(c); return; }
             bool begin = !started.TryGetValue(f.Actor, out var previous) ||
                 previous.serial != f.Serial || !ReferenceEquals(previous.light, c);
             if (begin || Direction.Get(c) != f.Angle)
-                Aim.Invoke(c, new object[] { f.Angle });
+                aimFlash(c, f.Angle);
             if (begin)
             {
                 Restart.Invoke(c, null);
@@ -792,7 +855,7 @@ internal sealed class NativeEffects
         else Impact.Invoke(null, new object[] { art[e.Style], e.Pos, e.Size, e.Amount, option, range });
     }
 
-    void Play(Effect e)
+    void Play(Effect e, bool defer)
     {
         if (e.Kind == Kind.Spark)
         {
@@ -828,6 +891,7 @@ internal sealed class NativeEffects
         else
         {
             var actor = DXGame.Current.GetEntityByID(e.Actor);
+            if (actor == null && defer) { waitingEffects.Add(e); return; }
             if (actor?.SceneObject == null || !actor.InScene || !Hud.ZXEntityType.IsInstanceOfType(actor)) return;
             if (e.Kind == Kind.Demolition)
                 Demolition.Invoke(null, new object[] { Explosions[e.Style], actor, e.Option });
@@ -837,7 +901,7 @@ internal sealed class NativeEffects
                 foreach (var component in actor.Components)
                     if (Flinch.DeclaringType.IsInstanceOfType(component) && ReferenceEquals(component.Entity, actor))
                     {
-                        Flinch.Invoke(component, new object[] { e.Amount });
+                        playFlinch(component, e.Amount);
                         emitted++;
                         return;
                     }
@@ -850,9 +914,9 @@ internal sealed class NativeEffects
                 // The fire can already be gone by the end of this tick.
                 // Use the status at death, scoped to the original drawing helper.
                 using (NativeFire.AtDeath(actor, e.Option))
-                    Fatal.Invoke(null, new object[] { actor, Causes[e.Style] });
+                    playFatal(actor, Causes[e.Style]);
             }
-            else Wound.Invoke(null, new object[] { actor, Causes[e.Style] });
+            else playWound(actor, Causes[e.Style]);
         }
         emitted++;
     }

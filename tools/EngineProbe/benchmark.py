@@ -22,6 +22,12 @@ COMMAND_FIELDS = ['tick', 'player', 'kind', 'seq', 'dispatch_us', 'deferred_us',
 VIEW_HEADER = struct.Struct('<4sqqQQi')
 VIEW_LENGTH = struct.Struct('<i')
 HUD_SLOT = struct.Struct('<4sQ')
+NATIVE_SELECTION_LIMIT = 4096
+NATIVE_ORDER_LIMIT = 16
+# Each 19-byte journal command header also consumes a one-byte dispatch
+# receipt on the native wire. Keep the original six full selections' budget.
+NATIVE_RECEIPT_BYTES = 1
+NATIVE_BATCH_BYTES = 6 * (COMMAND.size + NATIVE_RECEIPT_BYTES + 69 + NATIVE_SELECTION_LIMIT * 8 + HUD_SLOT.size)
 LIVE_MODES = ('clean', 'stall', 'drop', 'corrupt', 'disconnect')
 LIVE_FIELDS = ['seat', 'frames', 'keys', 'skipped', 'final', 'count', 'hash', 'bytes', 'max_queue',
                'connections', 'nacks']
@@ -32,11 +38,14 @@ def check_journal(data, ticks, *, native=False):
     """Validate each recorded order against the selected room protocol."""
     events = []
     # Match AuthorityWire.LegacySelectionLimit and NativePacket.SelectionLimit.
-    selection_limit = 4096 if native else 128
+    selection_limit = NATIVE_SELECTION_LIMIT if native else 128
     previous = sequence = 0
     for tick, count, group, raw in batches(data, ticks, room=native):
         if tick <= previous or len(group) != count:
             raise ValueError('Expected ordered command batches after the opening tick')
+        if native and (count > NATIVE_ORDER_LIMIT or
+                       len(raw) - BATCH.size + count * NATIVE_RECEIPT_BYTES > NATIVE_BATCH_BYTES):
+            raise ValueError('Native command batch exceeds order or byte limit')
         events.extend(group)
         previous = tick
         last = 0
@@ -44,7 +53,10 @@ def check_journal(data, ticks, *, native=False):
         for _ in range(count):
             player, kind, issued, seq, size = COMMAND.unpack_from(raw, offset)
             sequence += 1
-            if not last < player <= 6 or issued != sequence or seq != sequence:
+            # Native batches preserve global acceptance order. A seat may
+            # recur within a tick. Legacy batches still visit each seat once.
+            if (not 1 <= player <= 6 or (not native and player <= last)
+                    or issued != sequence or seq != sequence):
                 raise ValueError('Invalid authority sequence or seat')
             last = player
             offset += COMMAND.size

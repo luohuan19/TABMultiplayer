@@ -31,6 +31,15 @@ class NativeColonyTests(TestCase):
             fields = {row.split('\t')[1] for row in rows if row.startswith('F\t')}
             self.assertTrue({'ZX.ZXLevelState::bool_3', 'Class52::bool_4', 'Class52::bool_5'} <= fields)
 
+    def test_score_bindings_in_name_maps(self):
+        mod = Path(__file__).resolve().parents[2] / 'mod' / 'TABMP.LS2'
+        for suffix in ('', '.steam'):
+            rows = set((mod / f'TABMP.namemap{suffix}.tsv').read_text().splitlines())
+            for getter in ('smethod_0', 'get_LevelState', 'get_SurvivalModeParams'):
+                self.assertIn(f'S\tZX.ZXGameState::{getter}\t', rows)
+            self.assertIn('S\tZX.GameSystems.ZXRandomLevelParams::get_ScoreFactor\t', rows)
+            self.assertIn('S\tZX.GameSystems.ZXRandomLevelParams::method_1\tZX.ZXGameState|System.Boolean', rows)
+
     def test_end_decision_is_only_patched_on_native_probe_copy(self):
         here = Path(__file__).resolve().parent
         source = here.parents[1] / 'mod' / 'TABMP.LS2' / 'TABMP.MP' / 'EndGame.cs'
@@ -192,6 +201,37 @@ namespace TABMP.Game
 {
     static class Log { public static void Info(string text) { } }
     enum Outcome { Playing=99, Won=4, Lost=13 }
+    sealed class GameState
+    {
+        public static GameState Current;
+        public static int Reads;
+        public static GameState smethod_0() { Reads++; return Current; }
+        public Level LevelState { get; set; }
+        public Survival SurvivalModeParams { get; set; }
+    }
+    sealed class Survival
+    {
+        public float Factor = 2.625f;
+        public int WinScore = 16387, LossScore = 137;
+        public static int Calls;
+        public bool BrokenScore, BrokenFactor, Normalized;
+        public float ScoreFactor
+        {
+            get
+            {
+                Normalized = true; // the real getter can normalize the chosen theme
+                return BrokenFactor ? throw new Exception("No factor") : Factor;
+            }
+        }
+        public int method_1(GameState state, bool won)
+        {
+            Calls++;
+            if (BrokenScore || state != GameState.Current || state.LevelState != Hud.Current ||
+                state.SurvivalModeParams == this || !Normalized || TABMP.ReplayClock.NativeSeat)
+                throw new Exception("Unexpected score request");
+            return won ? WinScore : LossScore;
+        }
+    }
     sealed class Level
     {
         public int[] int_0;
@@ -267,6 +307,7 @@ namespace TABMP.Game
     {
         public static Type T(string name) => name switch {
             "Class52" => typeof(Fog), "Class53" => typeof(Resources), "ZX.ZXLevelState" => typeof(Level),
+            "ZX.ZXGameState" => typeof(GameState), "ZX.GameSystems.ZXRandomLevelParams" => typeof(Survival),
             "ZX.ZXLevelEndStatusType" => typeof(Outcome),
             "Class54" => typeof(Level),
             "ZX.GameSystems.ZXLevelExtension" => typeof(Extension),
@@ -477,6 +518,7 @@ static class Program
         server.Map.int_4 = new int[Cells];
         Read(Write(100), 100);
         TestResultAndResume();
+        TestScoreFallback();
         Console.WriteLine("Native colony, result, grid, vision, re-entry, isolation and frame budget passed");
     }
     // Completing the Silent Beholder can flip switches while the front
@@ -574,7 +616,8 @@ static class Program
         const int limit = 43 + 42*4 + 4096*8 + 1024*12 + 2*n*6;
         var start = Send(live,0);
         Check(start.Length == limit+4 && BitConverter.ToInt32(start,0) == limit);
-        try { Apply(BitConverter.GetBytes(limit+1),0); Check(false); }
+        const int finalLimit = limit + 1 + sizeof(int) + sizeof(float);
+        try { Apply(BitConverter.GetBytes(finalLimit+1),0); Check(false); }
         catch (InvalidDataException e) { Check(e.Message.Contains("section size")); }
         Apply(start,0);
         for (int i=0; i<n; i++) { source.Map.int_4[i] ^= 1; source.int_0[i] ^= 1; }
@@ -596,6 +639,20 @@ static class Program
         var quiet = Send(live,2);
         Check(quiet.Length < 64);
         Apply(quiet,2);
+        // Keep the quiet/playing layout. Only the final section needs
+        // room for the presence flag, score and exact single-precision factor.
+        TABMP.ReplayClock.Native = true;
+        source.EndStatus = Outcome.Won;
+        GameState.Current = new GameState { LevelState = source, SurvivalModeParams = new Survival() };
+        live = new NativeColony();
+        seat = new NativeColony();
+        var final = Send(live,3);
+        Check(final.Length == finalLimit + 4 && BitConverter.ToInt32(final,0) == finalLimit);
+        Apply(final,3);
+        Check(NativeEnd.Confirmed("Won")?.Score == 16387);
+        GameState.Current = null;
+        TABMP.ReplayClock.Native = false;
+        NativeEnd.Reset();
         for (ulong id=5000; id<6024; id++) DXVision.DXProject.Current.EntityTemplates.Remove(id);
     }
 
@@ -813,6 +870,11 @@ static class Program
     }
     static void TestResultAndResume()
     {
+        TABMP.ReplayClock.Native = true;
+        var score = new Survival();
+        Survival.Calls = 0;
+        GameState.Current = new GameState { LevelState = server, SurvivalModeParams = score };
+        int reads = GameState.Reads;
         NativeEnd.Show(receiver.Result);
         Check(receiver.Result == null && System.Windows.Forms.MessageBox.Calls == 0);
         Reject(() => NativeEnd.Result(3));
@@ -826,12 +888,49 @@ static class Program
         client.Select();
         stream.Position = 0;
         resumed.Read(new BinaryReader(stream), 100);
-        Check(resumed.Digest == sender.Digest && resumed.Result == null);
+        Check(resumed.Digest == sender.Digest && resumed.Result == null && GameState.Reads == reads);
         server.int_39 = 853;
         server.zxlevelEndStatusType_0 = Outcome.Won;
         var won = Write(101);
+        // Section length, version, tick, previous digest and outcome.
+        const int flag = 4 + 1 + 8 + 8 + 1;
+        Check(won[flag] == 1 && BitConverter.ToInt32(won,flag+1) == 16387 &&
+            BitConverter.ToSingle(won,flag+5) == 2.625f && Survival.Calls == 1 && !score.Normalized);
+        TABMP.ReplayClock.NativeSeat = true;
+        reads = GameState.Reads;
+        score.WinScore = 17;
+        score.Factor = 0;
+        ulong baseline = receiver.Digest;
+        int kills = client.int_39;
+        void Damaged(int offset, byte[] value)
+        {
+            var bad = won.ToArray();
+            value.CopyTo(bad,offset);
+            Reject(() => Read(bad,101));
+            Check(receiver.Digest == baseline && receiver.Result == null && client.int_39 == kills &&
+                  NativeEnd.Confirmed("Won") == null);
+        }
+        Damaged(flag, new byte[] { 2 });
+        // Both replacements are legal values. Only the colony digest can
+        // distinguish them from the originals in this isolated section.
+        Damaged(flag+1, BitConverter.GetBytes(16388));
+        Damaged(flag+5, BitConverter.GetBytes(2.75f));
+        // Drop the optional tuple and fix the outer size. The report is
+        // structurally valid but no longer describes the signed-off result.
+        var stripped = won.Take(flag+1).Concat(won.Skip(flag+9)).ToArray();
+        stripped[flag] = 0;
+        BitConverter.GetBytes(stripped.Length-4).CopyTo(stripped,0);
+        Reject(() => Read(stripped,101));
+        foreach (float invalid in new[] { -1f, float.NaN, float.PositiveInfinity, float.NegativeInfinity })
+            Damaged(flag+5, BitConverter.GetBytes(invalid));
         Read(won, 101);
+        var live = NativeEnd.Confirmed("Won");
+        Check(live?.Score == 16387 && live.Factor == 2.625f && NativeEnd.Confirmed("Lost") == null);
+        NativeEnd.Reset();
         resumed.Read(new BinaryReader(new MemoryStream(won)), 101);
+        var restored = NativeEnd.Confirmed("Won");
+        Check(restored?.Score == live.Score && restored.Factor == live.Factor && restored.InfectedKilled == "853" &&
+            GameState.Reads == reads && Survival.Calls == 1);
         Check(receiver.Result == "Won" && resumed.Result == "Won" && resumed.Digest == sender.Digest);
         Reject(() => Write(102));
         Reject(() => Read(won, 102));
@@ -842,22 +941,82 @@ static class Program
         NativeEnd.Show(receiver.Result);
         Check(System.Windows.Forms.MessageBox.Calls == 1 &&
             System.Windows.Forms.MessageBox.Caption.Contains("胜利") &&
-            System.Windows.Forms.MessageBox.Body.Contains("853"));
+            System.Windows.Forms.MessageBox.Body.Contains("853") &&
+            System.Windows.Forms.MessageBox.Body.Contains(16387.ToString("N0")) &&
+            System.Windows.Forms.MessageBox.Body.Contains(2.625f.ToString("0.##%")));
+        TABMP.ReplayClock.NativeSeat = false;
+        score.Factor = .375f;
         server.zxlevelEndStatusType_0 = Outcome.Lost;
         var lost = new NativeColony();
         server.Select();
         stream.Position = 0;
         new NativeColony().Write(new BinaryWriter(stream), 758);
+        Check(Survival.Calls == 2 && !score.Normalized);
+        reads = GameState.Reads;
+        TABMP.ReplayClock.NativeSeat = true;
+        GameState.Current = null;
         client.Select();
         stream.Position = 0;
         lost.Read(new BinaryReader(stream), 758);
         Check(lost.Result == "Lost" && client.zxlevelEndStatusType_0 == Outcome.Playing);
+        var defeat = NativeEnd.Confirmed("Lost");
+        Check(defeat?.Score == 137 && defeat.Factor == .375f && GameState.Reads == reads && Survival.Calls == 2);
         TABMP.ReplayClock.TestSeat = true;
         NativeEnd.Show(lost.Result);
         Check(System.Windows.Forms.MessageBox.Calls == 1);
         TABMP.ReplayClock.TestSeat = false;
         NativeEnd.Show(lost.Result);
         Check(System.Windows.Forms.MessageBox.Calls == 2 && System.Windows.Forms.MessageBox.Caption.Contains("失败"));
+        TABMP.ReplayClock.Native = TABMP.ReplayClock.NativeSeat = false;
+    }
+    static void TestScoreFallback()
+    {
+        var source = new Level(8) { int_39 = 456, EndStatus = Outcome.Won };
+        Reject(() => NativeEnd.Remember("Won", source, 123, null));
+        Reject(() => NativeEnd.Remember("Won", source, null, .75f));
+        GameState State(Survival scoring) => new GameState { LevelState = source, SurvivalModeParams = scoring };
+        void Trial(GameState state, bool zero = false)
+        {
+            TABMP.ReplayClock.NativeSeat = false;
+            GameState.Current = state;
+            source.Select();
+            using var stream = new MemoryStream();
+            var authority = new NativeColony();
+            authority.Write(new BinaryWriter(stream), 1000);
+            Check(stream.ToArray()[22] == (zero ? 1 : 0) && state?.SurvivalModeParams?.Normalized != true);
+            // A seat always has its own usable game state. It must never
+            // consult that state even when the authority omitted the score.
+            TABMP.ReplayClock.NativeSeat = true;
+            int before = GameState.Reads, calculations = Survival.Calls;
+            var replica = new Level(8);
+            replica.Select();
+            var local = new Survival();
+            GameState.Current = new GameState { LevelState = replica, SurvivalModeParams = local };
+            var seat = new NativeColony();
+            stream.Position = 0;
+            seat.Read(new BinaryReader(stream), 1000);
+            var report = NativeEnd.Confirmed("Won");
+            Check(authority.Digest == seat.Digest && stream.Position == stream.Length &&
+                seat.Result == "Won" && replica.zxlevelEndStatusType_0 == Outcome.Playing &&
+                report != null && report.InfectedKilled == "456" && before == GameState.Reads &&
+                calculations == Survival.Calls && !local.Normalized);
+            Check(zero ? report.Score == 0 && report.Factor == 0f : report.Score == null && report.Factor == null);
+            Check(report.Text.Contains("得分") == zero && report.Text.Contains("倍率") == zero);
+        }
+        TABMP.ReplayClock.Native = true;
+        Trial(State(new Survival { Factor = 0, WinScore = 0 }), zero:true);
+        Trial(null);
+        Trial(State(null));
+        int prior = Survival.Calls;
+        Trial(new GameState { LevelState = new Level(8), SurvivalModeParams = new Survival() });
+        Check(prior == Survival.Calls);
+        Trial(State(new Survival { BrokenFactor = true }));
+        Trial(State(new Survival { BrokenScore = true }));
+        foreach (float invalid in new[] { -1f, float.NaN, float.PositiveInfinity, float.NegativeInfinity })
+            Trial(State(new Survival { Factor = invalid }));
+        NativeEnd.Reset();
+        GameState.Current = null;
+        TABMP.ReplayClock.Native = TABMP.ReplayClock.NativeSeat = false;
     }
     static void TestGrid()
     {

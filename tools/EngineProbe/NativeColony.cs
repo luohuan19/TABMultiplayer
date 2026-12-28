@@ -16,7 +16,7 @@ internal sealed class NativeColony
 {
     const int MaxCells = 1024 * 1024, MaxResearch = 4096;
     const int MaxTemplates = 1024;
-    const byte Version = 6;
+    const byte Version = 7;
     const ulong Basis = 1469598103934665603UL;
     static ulong Mix(ulong hash, int n) => unchecked((hash ^ (uint)n) * 1099511628211UL);
 
@@ -248,6 +248,7 @@ internal sealed class NativeColony
     // At MaxCells this is just over 12 MiB. NativeWorld still bounds the
     // entire raw world and its compressed live or checkpoint packet.
     static int SectionLimit(int cells) =>
+        sizeof(byte) + sizeof(int) + sizeof(float) + // optional final score
         3 * sizeof(byte) + 4 * sizeof(long) + sizeof(int) + fields.Length * sizeof(int) +
         2 * sizeof(ushort) + MaxResearch * (2 * sizeof(int)) + MaxTemplates * (sizeof(ulong) + sizeof(int)) +
         2 * cells * (2 * sizeof(byte) + sizeof(int));
@@ -289,6 +290,8 @@ internal sealed class NativeColony
     {
         internal readonly int[] Values;
         internal byte Outcome, View;
+        internal int? Score;
+        internal float? Factor;
         internal int[] Research; // sorted (command ID, completion count) pairs, immutable between changes
         internal KeyValuePair<ulong, int>[] Created;
         internal State(int n) { Values = new int[n]; }
@@ -633,6 +636,15 @@ internal sealed class NativeColony
     {
         ulong hash = Basis;
         hash = Mix(hash, next.Outcome);
+        if (next.Outcome != 0)
+        {
+            hash = Mix(hash, next.Score.HasValue ? 1 : 0);
+            if (next.Score.HasValue)
+            {
+                hash = Mix(hash, next.Score.Value);
+                hash = Mix(hash, new Income { Value = next.Factor.Value }.Bits);
+            }
+        }
         hash = Mix(hash, next.View);
         for (int i = fields.Length; i < actual.Length; i++) hash = Mix(hash, actual[i]);
         foreach (int value in next.Values) hash = Mix(hash, value);
@@ -652,7 +664,7 @@ internal sealed class NativeColony
     void Advance(long tick, ulong hash)
     {
         Result = NativeEnd.Result(next.Outcome);
-        if (reading && (First || Result != null)) NativeEnd.Remember(Result, level);
+        if (reading && (First || Result != null)) NativeEnd.Remember(Result, level, next.Score, next.Factor);
         if (!reading)
         {
             if (currentView.Changed) sightChanges++;
@@ -681,6 +693,16 @@ internal sealed class NativeColony
         output.Write(Digest);
         next.Outcome = NativeEnd.Capture(level);
         output.Write(next.Outcome);
+        if (next.Outcome != 0)
+        {
+            (next.Score, next.Factor) = NativeEnd.Score(level, next.Outcome == 1);
+            output.Write(next.Score.HasValue);
+            if (next.Score.HasValue)
+            {
+                output.Write(next.Score.Value);
+                output.Write(next.Factor.Value);
+            }
+        }
         next.View = CaptureView(level, system);
         output.Write(next.View);
         ulong mask = 0;
@@ -794,6 +816,20 @@ internal sealed class NativeColony
             "wrong version, tick or baseline");
         next.Outcome = input.ReadByte();
         NativeEnd.Result(next.Outcome);
+        next.Score = null;
+        next.Factor = null;
+        if (next.Outcome != 0)
+        {
+            byte scored = input.ReadByte();
+            Check(scored <= 1, "invalid survival score flag");
+            if (scored == 1)
+            {
+                next.Score = input.ReadInt32();
+                float factor = input.ReadSingle();
+                Check(factor >= 0 && factor <= float.MaxValue, "invalid survival score factor");
+                next.Factor = factor;
+            }
+        }
         next.View = input.ReadByte();
         Check((next.View & ~(FullMap | Shadows | Fog)) == 0, "invalid visibility switches");
         ulong mask = input.ReadUInt64(), all = (1UL << fields.Length) - 1;

@@ -117,7 +117,11 @@ internal sealed class NativeEvents
     {
         this.publishing = publishing;
         if (publishing) publisher = this;
-        else LoadCatalog();
+        else
+        {
+            LoadCatalog();
+            NativeNoticeText.Prepare();
+        }
     }
 
     // No filename, folder or path is accepted from another machine. IDs
@@ -734,10 +738,18 @@ internal sealed class NativeEvents
                 try { icon = DXProject.Current.ImageGalleryFromID(e.Image); }
                 catch (KeyNotFoundException) { } // Keep the notice even if this build lacks its icon.
             }
-            if (e.Code == Kind.Marker) Marker.Invoke(Hud.Current(), new object[] { e.Cell.Value, e.LocalText, icon, e.Number });
+            // Map labels can be user-supplied. Only stock HUD notices use
+            // the local game table, after validating the entire wire batch.
+            string text = e.Code == Kind.Marker ? e.LocalText : NativeNoticeText.Local(e.LocalText);
+            if (text != e.LocalText)
+            {
+                try { if (!Plain(text) || Utf8.GetByteCount(text) > MaxText) text = e.LocalText; }
+                catch (EncoderFallbackException) { text = e.LocalText; }
+            }
+            if (e.Code == Kind.Marker) Marker.Invoke(Hud.Current(), new object[] { e.Cell.Value, text, icon, e.Number });
             else if (e.Code == Kind.Subject && SubjectActor(e) is DXEntity actor)
-                Subject.Invoke(Hud.Current(), new object[] { actor, e.LocalText, Color.FromArgb(e.Number), icon });
-            else Message.Invoke(Hud.Current(), new object[] { e.Cell, e.LocalText, Color.FromArgb(e.Number), icon });
+                Subject.Invoke(Hud.Current(), new object[] { actor, text, Color.FromArgb(e.Number), icon });
+            else Message.Invoke(Hud.Current(), new object[] { e.Cell, text, Color.FromArgb(e.Number), icon });
             messages++;
             return;
         }
@@ -815,7 +827,7 @@ internal sealed class NativeEvents
 
     // The stock modal manipulates the pause state on opening and again
     // after its closing animation. It can pop a newer election dialog.
-    // Share just the additional bonus text and dedicated cue. No template
+    // Share its presentation and dedicated cue only. No template
     // entity may be constructed, initialized or edited for a notification.
     static class WonderText
     {
@@ -827,7 +839,7 @@ internal sealed class NativeEvents
             title = G.M("ZX.ZXEntityDefaultParams::get_Name"),
             description = G.M("ZX.ZXEntityDefaultParams::get_Description");
 
-        internal static string Local(Item e, DXEntityTemplate model)
+        internal static (string Line, string Name, string Description, string Bonus) Local(Item e, DXEntityTemplate model)
         {
             Type type = Wonder.Types[e.Number];
             var actor = e.Actor != 0 ? DXGame.Current.GetEntityByID(e.Actor) : null;
@@ -836,16 +848,19 @@ internal sealed class NativeEvents
                 actor = cached?.GetValue(model) as DXEntity;
             object values = actor?.GetType() == type && !actor.Disposed && actor.Template?.ID == e.Model
                 ? parameters.Invoke(actor, null) : null;
-            string detail = null;
-            if (values != null) detail = bonus.Invoke(actor, null) as string;
+            string reward = null;
+            if (values != null) reward = bonus.Invoke(actor, null) as string;
             else if (!string.IsNullOrEmpty(model.Name) && definitions.GetValue(current.Invoke(null, null)) is IDictionary table)
                 values = table[model.Name];
-            if (values == null) return null;
+            if (values == null) return default;
             string name = title.Invoke(values, null) as string;
-            if (string.IsNullOrWhiteSpace(detail)) detail = description.Invoke(values, null) as string;
-            if (!Plain(name) || !Plain(detail) || name == detail) return null;
+            string info = description.Invoke(values, null) as string;
+            if (!Plain(info)) info = null;
+            if (!Plain(reward)) reward = null;
+            string detail = reward ?? info;
+            if (!Plain(name) || detail == null || name == detail) return default;
             string line = name + " · " + detail;
-            return Plain(line) ? line : null;
+            return Plain(line) ? (line, name, info == reward ? null : info, reward) : default;
         }
     }
 
@@ -853,18 +868,19 @@ internal sealed class NativeEvents
     {
         if (!DXProject.Current.EntityTemplates.TryGetValue(e.Model, out var model) ||
             model?.ID != e.Model || model.ClassType != Wonder.Types[e.Number]) { unavailable++; return; }
-        string line = retryCue ? null : WonderText.Local(e, model);
-        if (line != null)
+        var text = retryCue ? default : WonderText.Local(e, model);
+        if (text.Line != null)
         {
             // The normal completion notice and its map location arrive
             // separately through Class54.method_68. Never send a second
             // success alert or point the camera at an unplaced telescope.
             bool duplicate = false;
             foreach (var other in received)
-                if (other.LocalText == line) { duplicate = true; break; }
+                if (other.LocalText == text.Line) { duplicate = true; break; }
             if (!duplicate)
             {
-                Message.Invoke(Hud.Current(), new object[] { null, line, Color.Gold, null });
+                if (!NativeWonder.TryShow(WonderTypes[e.Number], text.Name, text.Description, text.Bonus))
+                    Message.Invoke(Hud.Current(), new object[] { null, text.Line, Color.Gold, null });
                 messages++;
             }
         }

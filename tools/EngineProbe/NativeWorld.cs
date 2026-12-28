@@ -20,12 +20,12 @@ namespace TABMP.MP;
 // from the scene. The separate browser reader never receives this stream.
 internal sealed partial class NativeWorld
 {
-    internal const int Version = 0x46564154; // TAV revision 15, optional TMV5 motion residuals
+    internal const int Version = 0x47564154; // TAV revision 16, final survival score
     const int Lifetime = 1, Shape = 2, Appearance = 4, Queue = 8;
     const int MaxRaw = 16 * 1024 * 1024;
     const int MaxRetainedRaw = NativePacket.MaxPacketBytes;
-    // Reserve the maximum command prefix, packet suffix and one receipt
-    // byte per player even when the world itself has an unusually large delta.
+    // Six maximum-sized orders and receipts share this budget. Each extra
+    // receipt in a burst reduces the available prefix by at least one byte.
     const int MaxWire = NativePacket.MaxPacketBytes - NativePacket.MaxStandard - 8 - AuthorityWire.MaxPlayers;
     static readonly ConcurrentQueue<ulong> attached = new();
     static volatile bool tracking;
@@ -838,6 +838,7 @@ internal sealed partial class NativeWorld
         if (flags != 0 || changeAt != int.MaxValue)
             throw new InvalidDataException("Trailing native actor data");
         if (created != births || removed != deaths) colony.AfterSceneChanges();
+        if (created != births) effects.ActorsReady();
         selection.Apply(game, tick);
         long modelEnd = stream.Position, afterModels = Stopwatch.GetTimestamp();
         modelWork += afterModels - afterWorld;

@@ -19,7 +19,7 @@ internal static class NativeEnd
     static readonly Type statusType = G.T("ZX.ZXLevelEndStatusType");
     static readonly string[] Names = { "Playing", "Won", "Lost" };
     static readonly object[] Values = Array.ConvertAll(Names, name => Enum.Parse(statusType, name));
-    static string displayedResult, summary;
+    static Summary summary;
     static byte expected;
 
     internal static void Install(Harmony h)
@@ -77,7 +77,11 @@ internal static class NativeEnd
         yield return new CodeInstruction(OpCodes.Ret);
     }
 
-    internal static void Reset() => expected = 0;
+    internal static void Reset()
+    {
+        expected = 0;
+        summary = null;
+    }
 
     static void Confirm(bool won)
     {
@@ -106,28 +110,88 @@ internal static class NativeEnd
         return code == 0 ? null : Names[code];
     }
 
-    // Collect only confirmed UI values while the scene still exists. The
-    // modal runs after releasing the seat, so reading it cannot hold peers.
-    internal static void Remember(string result, object level)
+    // The original survival scoring method needs the authority's complete
+    // entity list. Call it only after a decision, on a copy of the settings:
+    // the stock ScoreFactor getter can normalize the theme on its receiver.
+    // Do not create missing survival settings for custom maps.
+    internal static (int? Score, float? Factor) Score(object level, bool won)
+    {
+        try
+        {
+            const string state = "ZX.ZXGameState::", map = "ZX.GameSystems.ZXRandomLevelParams::";
+            object game = G.M(state + "smethod_0").Invoke(null, null);
+            if (game == null || !ReferenceEquals(level, G.M(state + "get_LevelState").Invoke(game, null)))
+                return default;
+            object settings = G.M(state + "get_SurvivalModeParams").Invoke(game, null);
+            if (settings == null) return default;
+            object copy = typeof(object).GetMethod("MemberwiseClone", BindingFlags.Instance | BindingFlags.NonPublic)
+                .Invoke(settings, null);
+            float factor = (float)G.M(map + "get_ScoreFactor").Invoke(copy, null);
+            if (!(factor >= 0 && factor <= float.MaxValue)) return default;
+            int score = (int)G.M(map + "method_1").Invoke(copy, new object[] { game, won });
+            return (score, factor);
+        }
+        catch (Exception ex)
+        {
+            Log.Info("NATIVE SCORE unavailable " + ex.GetBaseException().GetType().Name);
+            return default;
+        }
+    }
+
+    // Snapshot once from the confirmed final colony. Neither presentation
+    // retains a level, runs end scripts or reads a scene after disconnect.
+    internal sealed class Summary
+    {
+        internal readonly string Result, Time, Population, Peak, InfectedKilled,
+            SoldiersDead, ColonistsDead, ColonistsInfected;
+
+        internal readonly int? Score;
+        internal readonly float? Factor;
+
+        internal Summary(string result, object level, int? score, float? factor)
+        {
+            Result = result;
+            Score = score;
+            Factor = factor;
+            int Read(string name) => (int)G.M("ZX.ZXLevelState::" + name).Invoke(level, null);
+            Time = $"{Read("get_ColonyDays")} 天 {Read("get_ColonyHourOfDay")} 小时";
+            Population = Read("method_23").ToString("N0");
+            Peak = Read("get_MaxColonists").ToString("N0");
+            InfectedKilled = Read("get_NZombiesDead").ToString("N0");
+            SoldiersDead = Read("get_NSoldiersDead").ToString("N0");
+            ColonistsDead = Read("get_NColonistsDead").ToString("N0");
+            ColonistsInfected = Read("get_NColonistsInfected").ToString("N0");
+        }
+
+        internal string Text => $"存续时间    {Time}\r\n当前人口    {Population}    最高人口    {Peak}\r\n" +
+            $"消灭感染者    {InfectedKilled}\r\n士兵阵亡    {SoldiersDead}    居民死亡    {ColonistsDead}\r\n" +
+            $"居民感染    {ColonistsInfected}" +
+            (Score.HasValue ? $"\r\n得分    {Score:N0}    分数倍率    {Factor:0.##%}" : "");
+    }
+
+    internal static void Remember(string result, object level, int? score = null, float? factor = null)
     {
         summary = null;
-        displayedResult = result;
         if (result == null) return;
-        int Read(string name) => (int)G.M("ZX.ZXLevelState::" + name).Invoke(level, null);
-        summary = $"存续时间    {Read("get_ColonyDays")} 天 {Read("get_ColonyHourOfDay")} 小时\r\n" +
-            $"当前人口    {Read("method_23"):N0}    最高人口    {Read("get_MaxColonists"):N0}\r\n" +
-            $"消灭感染者    {Read("get_NZombiesDead"):N0}\r\n" +
-            $"士兵阵亡    {Read("get_NSoldiersDead"):N0}    居民死亡    {Read("get_NColonistsDead"):N0}\r\n" +
-            $"居民感染    {Read("get_NColonistsInfected"):N0}";
+        if (result != "Won" && result != "Lost") throw new InvalidDataException("Unknown result summary");
+        if (score.HasValue != factor.HasValue) throw new InvalidDataException("Incomplete survival score");
+        summary = new Summary(result, level, score, factor);
+    }
+
+    internal static Summary Confirmed(string result) =>
+        !ReplayClock.TestSeat && summary?.Result == result ? summary : null;
+
+    internal static void Consume(Summary item)
+    {
+        if (ReferenceEquals(item, summary)) summary = null;
     }
 
     internal static void Show(string result)
     {
         if (result == null || ReplayClock.TestSeat || summary == null) return;
-        if (result != displayedResult || (result != "Won" && result != "Lost"))
-            throw new InvalidDataException("Mismatched result summary");
-        string text = summary;
-        summary = null;
+        var item = Confirmed(result) ?? throw new InvalidDataException("Mismatched result summary");
+        string text = item.Text;
+        Consume(item);
         MessageBox.Show((result == "Won" ? "基地守住了！" : "基地失守。") + "\r\n\r\n" +
             text + "\r\n\r\n本局已结束。点击确定关闭游戏。", result == "Won" ? "TABMP · 胜利" : "TABMP · 失败",
             MessageBoxButtons.OK, MessageBoxIcon.Information);

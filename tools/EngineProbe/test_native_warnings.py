@@ -34,6 +34,7 @@ class NativeWarningTests(TestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copyfile(HERE / 'NativeWarnings.cs', root / 'NativeWarnings.cs')
+            shutil.copyfile(HERE / 'NativeNoticeText.cs', root / 'NativeNoticeText.cs')
             (root / 'Program.cs').write_text(HARNESS)
             (root / 'Tests.csproj').write_text(
                 '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
@@ -93,6 +94,18 @@ namespace TABMP
 
 namespace TABMP.Game
 {
+    class Strings
+    {
+        public static string dxlanguageType_0 = "CHS";
+        public static Strings dxtable_0 = new();
+        public Dictionary<string,int> Cols { get; } = new() { ["ID"] = 0, ["Text_EN"] = 1, ["Text_CHS"] = 5 };
+        public Dictionary<string,string[]> Rows { get; } = new() {
+            ["swarm"] = new[] { "swarm", "Incoming swarm!", "", "", "", "尸潮来袭！" },
+            ["direction"] = new[] { "direction", "North", "", "", "", "北方" },
+            ["name"] = new[] { "name", "Warning!", "", "", "", "警告！" },
+            ["bad"] = new[] { "bad", "Invalid", "", "", "", "bad\u202e" }
+        };
+    }
     class Event
     {
         public int int_0, int_1 = 72, int_8, int_9 = 100;
@@ -142,6 +155,7 @@ namespace TABMP.Game
     {
         public static Type T(string name) => name switch
         {
+            "Class39" => typeof(Strings),
             "ZX.GameSystems.ZXLevelEvent" => typeof(Event),
             "ZX.ZXLevelState" or "Class54" => typeof(Level),
             "ZX.ZXMiniMapIndicator" => typeof(Marker),
@@ -299,11 +313,38 @@ class Program
             local.dxconcurrentList_0.Single() is Swarm && Event.Formats == calls + 1 &&
             Event.Scripts == 0 && Event.Rolls == 0 && Event.Notifications == 0, "end of countdown");
     }
+    static void LocalizedWarnings()
+    {
+        var authority = new Level();
+        var server = New(authority);
+        authority.zxlevelEvent_0 = authority.Soon;
+        authority.Soon.int_8++;
+        hooks.After.Invoke(null, new object[] { authority.Soon, "Incoming swarm!\r\nNorth" });
+        authority.dxconcurrentList_0.Add(new Swarm { string_1 = "Warning!", string_0 = "Incoming swarm!" });
+        authority.dxconcurrentList_0.Add(new Info { ulong_0 = 11, string_1 = "Warning!", string_0 = "North" });
+        authority.dxconcurrentList_0.Add(new Swarm { string_0 = "Invalid" });
+        var first = Packet(w => server.Write(w, 0));
+        var local = new Level();
+        Apply(local, New(local), first, 0);
+        var pins = local.dxconcurrentList_0;
+        Check(Tooltip(local.Soon) == "尸潮来袭！\r\nNorth" &&
+              pins[0].string_1 == "警告！" && pins[0].string_0 == "尸潮来袭！" &&
+              pins[1].string_1 == "Warning!" && pins[1].string_0 == "North" &&
+              pins[2].string_0 == "Invalid", "localized heading, original generator and custom labels");
+        var checkpoint = Packet(w => server.WriteCheckpoint(w, 0));
+        Check(first.SequenceEqual(checkpoint), "localized warning changed authority checkpoint");
+        var scripted = new Level();
+        scripted.Soon.string_2 = "custom expression";
+        Apply(scripted, New(scripted), checkpoint, 0);
+        Check(Tooltip(scripted.Soon) == "Incoming swarm!\r\nNorth" &&
+              Event.Formats == 0 && Event.Scripts == 0 && Event.Rolls == 0, "scripted warning changed or replayed");
+    }
     static void Main()
     {
         NativeWarnings.Install(hooks);
         ReplayClock.NativeSeat = true;
         NativeWarnings.Install(hooks);
+        LocalizedWarnings();
         var source = new Level();
         var server = New(source);
         byte[] Write(long tick)

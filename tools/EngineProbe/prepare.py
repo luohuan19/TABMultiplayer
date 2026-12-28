@@ -51,7 +51,8 @@ def prepare(root):
                  'DesktopSeat', 'SeatConnection', 'EdgeRepairStream', 'RoomProbe', 'MayorBallot', 'RoomMayors',
                  'CloudImport', 'CloudSave', 'RoomPassword', 'ResumeStream', 'FrozenStats', 'FrozenDisplay',
                  'NativePacket', 'NativeColony', 'NativeVisual', 'NativeInfection', 'NativeGrid', 'NativeOrders', 'NativeOrderBinding', 'NativeSlot',
-                 'NativeEvents', 'NativeEffects', 'NativeEnd', 'NativeReturns', 'NativeRecall', 'RouteBatch',
+                 'NativeEvents', 'NativeNoticeText', 'NativeEffects', 'NativeWonder', 'NativeEnd', 'NativeResult',
+                 'NativeReturns', 'NativeRecall', 'RouteBatch',
                  'NativeAnimation', 'NativeCamera', 'NativePlayTest', 'NativeMayors', 'NativeWorld', 'NativeDecode', 'NativePacing', 'NativeSeat', 'NativeRecovery',
                  'NativeSelection', 'NativeSupply', 'NativeMinimap', 'NativeArmyCounters', 'NativeSocial', 'NativeParticipants', 'NativePreferences',
                  'NativeFanout', 'NativeWarnings', 'NativeFire', 'FireClock', 'NativePower', 'NativeGarrison', 'CloudSnapshot'):

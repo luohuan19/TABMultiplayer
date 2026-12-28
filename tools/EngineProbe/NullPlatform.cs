@@ -167,9 +167,9 @@ internal sealed class NullPlatform : DXPlatform, IDXRenderer, IDXNativeCursorMan
     }
 }
 
-// The first three map drawer passes clone entities through the game's XML
-// serializer. Under Wine those parallel clones can crash during a cold load.
-// Keep the original ranges on the loading thread, before simulation starts.
+// All four map drawer passes can reach the XML serializer, including the
+// last pass on a populated save. Under Wine concurrent deserialization has
+// crashed during cold load. Keep each full range on the loading thread.
 internal static class HeadlessMapLoad
 {
     static MethodInfo[] ranges;
@@ -181,7 +181,8 @@ internal static class HeadlessMapLoad
         ranges = new[] {
             TABMP.Game.G.M(drawer + "0", typeof(int), typeof(int)),
             TABMP.Game.G.M(drawer + "1", typeof(int), typeof(int)),
-            TABMP.Game.G.M(drawer + "2", typeof(int), typeof(int))
+            TABMP.Game.G.M(drawer + "2", typeof(int), typeof(int)),
+            TABMP.Game.G.M(drawer + "3", typeof(int), typeof(int))
         };
         var loop = AccessTools.Method(typeof(DXHelper_Task), "For",
             new[] { typeof(int), typeof(int), typeof(Action<int, int>), typeof(int), typeof(int) })

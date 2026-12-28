@@ -30,6 +30,9 @@ internal static class AuthorityWire
     internal const int RoomMs = 600000;
     const int Magic = 0x02424154; // TAB, experiment 2
     internal const byte DisplayAlive = 7; // 6 is NativeSocial.Message
+    const byte TimedInput = 8;
+    const int MaxQueuedMs = 600000;
+    static readonly Stopwatch inputClock = Stopwatch.StartNew();
     const byte Input = 1, Verified = 2, VerifiedWithEcho = 3, VoteAlive = 4, Finished = 5;
     // Ordinary echoes are ~tick. No room can run to long.MaxValue.
     internal const long VoteWaitHeader = long.MinValue;
@@ -465,9 +468,14 @@ internal static class AuthorityWire
         NativePacket.ValidHudPayload(data, native ? NativeSelectionLimit : LegacySelectionLimit,
                                      native && kind == CmdKind.HudExecute, out _);
 
-    internal static void Submit(BinaryWriter w, uint request, CmdKind kind, byte[] data)
+    internal static void Submit(BinaryWriter w, uint request, CmdKind kind, byte[] data, long queuedAt = 0)
     {
-        w.Write(Input);
+        w.Write(queuedAt == 0 ? Input : TimedInput);
+        if (queuedAt != 0)
+        {
+            double age = (Stopwatch.GetTimestamp() - queuedAt) * 1000.0 / Stopwatch.Frequency;
+            w.Write((int)Math.Min(MaxQueuedMs, Math.Max(0, age)));
+        }
         w.Write(request);
         w.Write((ushort)kind);
         w.Write(data.Length);
@@ -587,7 +595,8 @@ internal static class AuthorityWire
         if (header != tick) throw new InvalidDataException("Out of order frame");
         hash = r.ReadUInt64();
         int count = r.ReadUInt16();
-        if (count > players) throw new InvalidDataException("Too many orders");
+        if (count > (native ? NativePacket.OrderLimit : players)) throw new InvalidDataException("Too many orders");
+        int bytes = NativePacket.OrderBytes;
         var list = new List<NetCommand>(count);
         int last = 0;
         bool hasMayor = false;
@@ -595,18 +604,60 @@ internal static class AuthorityWire
         {
             var cmd = new NetCommand { Player = r.ReadByte(), Kind = r.ReadUInt16(),
                                        IssueTime = r.ReadInt64(), Seq = r.ReadUInt32() };
-            if (cmd.Player <= last || cmd.Player > players || cmd.Seq != ++sequence || cmd.IssueTime != sequence)
+            if (cmd.Player == 0 || (!native && cmd.Player <= last) || cmd.Player > players ||
+                sequence == uint.MaxValue || cmd.Seq != ++sequence || cmd.IssueTime != sequence)
                 throw new InvalidDataException("Invalid authoritative sequence");
             last = cmd.Player;
             if (cmd.Kind == (ushort)CmdKind.ChooseMayor)
             {
-                if (hasMayor) throw new InvalidDataException("Multiple mayor decisions in one frame");
+                if (hasMayor || (native && count != 1)) throw new InvalidDataException("Invalid mayor decision frame");
                 hasMayor = true;
             }
             cmd.Data = ReadOrder(r, (CmdKind)cmd.Kind, room, native);
+            if (native && (bytes -= NativePacket.OrderOverhead + cmd.Data.Length) < 0)
+                throw new InvalidDataException("Too many order bytes");
             list.Add(cmd);
         }
         return list;
+    }
+
+    // Snapshot the queues once, then merge their eligible heads. Requests
+    // arriving during the merge belong to the next boundary. A large order
+    // that no longer fits stays at the head, ahead of later small ones.
+    internal static void CollectNative(Peer[] peers, long tick, int delay, List<NetCommand> orders)
+    {
+        int[] remaining = null;
+        for (int i = 0; i < peers.Length; i++)
+        {
+            int count = peers[i].PendingAtBoundary;
+            if (count == 0) continue;
+            remaining ??= new int[peers.Length];
+            remaining[i] = count;
+        }
+        if (remaining == null) return;
+        int bytes = NativePacket.OrderBytes;
+        while (orders.Count < NativePacket.OrderLimit)
+        {
+            int index = -1;
+            NetCommand first = null;
+            for (int i = 0; i < peers.Length; i++)
+            {
+                if (remaining[i] == 0) continue;
+                var head = peers[i].Peek(tick, delay);
+                if (head == null) { remaining[i] = 0; continue; }
+                if (first == null || head.IssueTime < first.IssueTime ||
+                    (head.IssueTime == first.IssueTime && head.Player < first.Player))
+                {
+                    first = head;
+                    index = i;
+                }
+            }
+            if (first == null || NativePacket.OrderOverhead + first.Data.Length > bytes) break;
+            if (peers[index].Take(tick, delay) == null) { remaining[index] = 0; continue; }
+            remaining[index]--;
+            bytes -= NativePacket.OrderOverhead + first.Data.Length;
+            orders.Add(first);
+        }
     }
 
     // No socket I/O or blocking writes in Publish or Take. Limit both the
@@ -626,6 +677,7 @@ internal static class AuthorityWire
         long firstTick, returnDeadline;
         readonly object inputGate = new object();
         uint lastRequest;
+        long lastClick = inputClock.ElapsedMilliseconds;
         internal uint LastRequest { get { lock (inputGate) return lastRequest; } }
         internal bool Native => nativeSizes != null;
         internal readonly NativeSocial.Source Social;
@@ -792,10 +844,14 @@ internal static class AuthorityWire
                     Social.Read(r);
                     continue;
                 }
-                if (message != Input) throw new InvalidDataException("Unknown client message");
+                bool timed = message == TimedInput && Native;
+                if (!timed && message != Input) throw new InvalidDataException("Unknown client message");
                 if (VerifiedTick < 0) throw new InvalidDataException("Input before start verification");
+                int age = timed ? r.ReadInt32() : 0;
                 uint id = r.ReadUInt32();
                 ushort kind = r.ReadUInt16();
+                if ((uint)age > MaxQueuedMs || (timed && kind == (ushort)CmdKind.ChooseMayor))
+                    throw new InvalidDataException("Invalid queued input");
                 var data = ReadOrder(r, (CmdKind)kind, room, Native);
                 lock (inputGate)
                 {
@@ -817,7 +873,13 @@ internal static class AuthorityWire
                     if (Interlocked.CompareExchange(ref pendingMayor, cmd, null) != null)
                         throw new InvalidDataException("Vote queue full");
                 }
-                else if (!pending.TryAdd((cmd, VerifiedTick))) throw new InvalidDataException("Input queue full");
+                else
+                {
+                    // Estimate order on the authority's clock. A local queue
+                    // delay never changes tick eligibility or reverses a FIFO.
+                    if (Native) cmd.IssueTime = lastClick = Math.Max(lastClick, inputClock.ElapsedMilliseconds - age);
+                    if (!pending.TryAdd((cmd, VerifiedTick))) throw new InvalidDataException("Input queue full");
+                }
             }
         }
 
@@ -849,12 +911,19 @@ internal static class AuthorityWire
         // Only the simulation thread drains the FIFO. Fix the scheduling
         // reference at receipt, using the last verified tick for that seat.
         // Time already spent in transit counts towards the chosen delay.
-        internal NetCommand Take(long tick = 0, int delay = 0)
+        internal int PendingAtBoundary => pending.Count + (held.Order == null ? 0 : 1);
+
+        internal NetCommand Peek(long tick, int delay)
         {
             if (Failure != null || (held.Order == null && !pending.TryTake(out held))) return null;
             if (delay > 0 && tick < held.Seen + 1 + delay) return null;
-            var order = held.Order;
-            held = default;
+            return held.Order;
+        }
+
+        internal NetCommand Take(long tick = 0, int delay = 0)
+        {
+            var order = Peek(tick, delay);
+            if (order != null) held = default;
             return order;
         }
 
