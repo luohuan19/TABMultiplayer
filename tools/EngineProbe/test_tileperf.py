@@ -185,6 +185,49 @@ TEST = r'''
             if (original != Run(true, sorted) || original != Run(false, sorted, true) || original != Run(false, sorted))
                 throw new Exception("tile trace mismatch");
         }
+        static void ColonistOrder() {
+            // Two entities per tile. Some residents are second in their tile.
+            // Rank is independent of the reversed load-balancing queue.
+            var tiles = new TilePhase.Tile[5];
+            var units = new DXEntity[10];
+            for (int i = 0; i < tiles.Length; ++i)
+                tiles[i] = new TilePhase.Tile { Start = 2*i, Count = 2 };
+            for (int i = 0; i < units.Length; ++i) units[i] = new DXEntity { Index = i };
+            void Round(int[] residents, string expected, bool near = false) {
+                int checks = 0, worker = 0;
+                var trace = new List<int>();
+                var commits = new List<int>();
+                TilePhase.IsColonist = e => {
+                    Interlocked.Increment(ref checks);
+                    return Array.IndexOf(residents, e.Index) >= 0;
+                };
+                SimContext.NextId = 100;
+                TilePhase.TilesRun = TilePhase.OpsCaptured = 0;
+                TilePhase.RunColour(tiles, 5, new[] {4,3,2,1,0}, units, e => {
+                    int i = e.Index;
+                    if (!TilePhase.TryNextSimId(out var id) || id != 101 + i/2 + (i%2)*5)
+                        throw new Exception("changed tile ID rank");
+                    TilePhase.Capture(() => commits.Add(i));
+                    if (!near && Array.Exists(residents, j => j/2 == i/2)) {
+                        int here = Thread.CurrentThread.ManagedThreadId;
+                        int prior = Interlocked.CompareExchange(ref worker, here, 0);
+                        if (!SimContext.Entered || (prior != 0 && prior != here))
+                            throw new Exception("resident tiles split across workers");
+                        trace.Add(i);
+                    }
+                }, ThreadsWanted, near: near);
+                if (TilePhase.TilesRun != 5 || TilePhase.OpsCaptured != 10 || SimContext.NextId != 110 ||
+                    string.Join(",", commits) != "0,1,2,3,4,5,6,7,8,9") throw new Exception("tile replay or missing write");
+                if (near && checks != 0) throw new Exception("resident scan during near pass");
+                if (string.Join(",", trace) != expected) throw new Exception("resident tile execution order");
+            }
+            Round(new[] {3,4,9}, "2,3,4,5,8,9");
+            Round(new[] {3,4,9}, "", near: true);
+            Round(new[] {1,7}, "0,1,6,7");
+            Round(new[] {9}, "8,9");
+            Round(Array.Empty<int>(), "");
+            TilePhase.IsColonist = null;
+        }
         static void Grow(int n) {
             while (_shared.Count < n) {
                 int i = _shared.Count;
@@ -329,6 +372,7 @@ TEST = r'''
             ReplayClock.Optimize = true;
             TilePhase.ParallelFor(1, i=>{}, ThreadsWanted);
             if (Environment.GetEnvironmentVariable("TABMP_PROBE_BARRIER") == "1") { Diagnostics(); return; }
+            ColonistOrder();
             Compare(true);
             foreach (int n in new[] {1, 4095, 4096, 4097, 4609, 6217}) {
                 Grow(n);

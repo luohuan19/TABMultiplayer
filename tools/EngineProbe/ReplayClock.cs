@@ -151,7 +151,12 @@ internal static class ReplayClock
         long first = Driver.TicksRun;
         if (first != 0)
             throw new InvalidOperationException($"Replay advanced {first} ticks before takeover");
-        if (Optimize) IsUnit = EntityChecks.TypeTest<DXEntity>(Hud.ZXEntityType);
+        if (Optimize)
+        {
+            IsUnit = EntityChecks.TypeTest<DXEntity>(Hud.ZXEntityType);
+            if (Native)
+                TilePhase.IsColonist = EntityChecks.TypeTest<DXEntity>(G.T("ZX.Entities.Colonist"));
+        }
         if (Streaming) OrderWarmup.Prepare(Optimize && !AuthorityBenchmark.Cold);
         if (warmProjectile)
         {

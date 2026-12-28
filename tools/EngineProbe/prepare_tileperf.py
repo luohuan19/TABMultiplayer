@@ -61,6 +61,25 @@ def apply(lab):
     colour = 'TilePhase.RunColour(array[i], num, _runOrder, _tileEnts, body, ThreadsWanted'
     d = _replace(d, colour + ');', colour + ', near: near);')
 
+    # SysColonists hands out destinations in turn. The game lock protects
+    # its cursor but two tiles can still claim each other's destinations.
+    p = _replace(p, 'public int Rank;', 'public int Rank;\n\n\t\tinternal bool HasColonist;')
+    p = _replace(p, 'private static readonly Action<int> _tileJob = delegate(int i)',
+                 COLONIST_TILES + 'private static readonly Action<int> _tileJob = delegate(int i)')
+    p = _replace(p, 'RunTile(_run[_runOrder[i]]);', '''Tile tile = _run[_runOrder[i]];
+		if (_colonistJob < 0 || !tile.HasColonist) RunTile(tile);
+		else if (i == _colonistJob)
+		{
+			// Only the first queued resident tile owns the group. Use
+			// the original ranks even when dense tiles are queued first.
+			for (int rank = 0; rank < _t; ++rank)
+				if (_run[rank].HasColonist) RunTile(_run[rank]);
+		}''')
+    p = _replace(p, '_update = update;', '''_update = update;
+		// Explicit reverse and shuffle diagnostics also run on one worker.
+		_colonistJob = !near && count > 1 && ReplayClock.Optimize && IsColonist != null
+			? FindColonistJob(count) : -1;''')
+
     # All jobs in a worker generation are complete before the coordinator
     # drains the lists. Keep a worker-local diagnostic count even on failure.
     p = _replace(p, 'private static Tile _cur;', '''private static Tile _cur;
@@ -81,6 +100,33 @@ def apply(lab):
 
     driver.write_text(d, encoding='utf-8')
     phase.write_text(p, encoding='utf-8')
+
+
+COLONIST_TILES = '''internal static Func<DXEntity, bool> IsColonist;
+	private static int _colonistJob;
+
+	// The coordinator owns these flags up to the existing colour barrier.
+	// No worker waits for another, and RunTile keeps its ID range and writes.
+	private static int FindColonistJob(int count)
+	{
+		int first = -1, found = 0;
+		for (int i = 0; i < count; ++i)
+		{
+			Tile tile = _run[_runOrder[i]];
+			tile.HasColonist = false;
+			int end = tile.Start + tile.Count;
+			for (int j = tile.Start; j < end; ++j)
+			{
+				if (!IsColonist(_ents[j])) continue;
+				tile.HasColonist = true;
+				if (found++ == 0) first = i;
+				break;
+			}
+		}
+		return found > 1 ? first : -1;
+	}
+
+	'''
 
 
 CELL_JOBS = '''private const int TileCellBlock = 512;
