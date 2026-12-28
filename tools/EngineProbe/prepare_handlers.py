@@ -28,11 +28,14 @@ def apply(lab):
 	// one slice per tick. Two passes remove idle owners within 1800 ticks.
 	private const int HandlerSlots = 1 << 17;
 	private static HEntry[] _handlerIndex;
+	private static bool _shareHandlerKeys;
 
 	private static void SweepHandlers(long tick)
 	{
 		if (_handlerIndex == null || tick == 0)
 		{
+			_shareHandlerKeys = ReplayClock.Optimize &&
+				Environment.GetEnvironmentVariable("TABMP_PROBE_HANDLER_KEYS") == "1";
 			_handlerIndex = new HEntry[HandlerSlots];
 			return;
 		}
@@ -77,10 +80,58 @@ def apply(lab):
 		return value;
 	}
 
+	// Units spawned together often have identical update methods with
+	// different targets. Cache only methods and read-only reseed keys,
+	// never delegates. Keep two patterns per length on each worker so
+	// alternating unit types do not evict one another on every rebuild.
+	private const int MaxPatternLength = 32;
+	[ThreadStatic] private static HandlerPattern[] _handlerPatterns;
+
+	private sealed class HandlerPattern
+	{
+		private readonly MethodInfo[] _methods;
+		private ulong[] _keys;
+
+		public HandlerPattern(int length) { _methods = new MethodInfo[length]; }
+
+		public ulong[] Match(Delegate[] list)
+		{
+			if (_keys == null) return null;
+			for (int i = 0; i < list.Length; i++)
+				if (!ReferenceEquals(_methods[i], list[i].Method)) return null;
+			return _keys;
+		}
+
+		public void Remember(Delegate[] list, ulong[] keys)
+		{
+			_keys = null;
+			for (int i = 0; i < list.Length; i++) _methods[i] = list[i].Method;
+			_keys = keys;
+		}
+	}
+
 	private static HEntry BuildHandlers(DXEntity e, Action ev)
 	{
 		Delegate[] invocationList = ev.GetInvocationList();''')
-    replace('value = new HEntry\n\t\t{\n\t\t\tEv = ev,', '''var value = new HEntry
+    replace('ulong[] array2 = new ulong[invocationList.Length];', '''HandlerPattern pattern = null;
+		ulong[] shared = null;
+		if (_shareHandlerKeys && ReplayClock.Optimize && invocationList.Length <= MaxPatternLength)
+		{
+			var patterns = _handlerPatterns ?? (_handlerPatterns = new HandlerPattern[2 * (MaxPatternLength + 1)]);
+			int slot = invocationList.Length * 2;
+			shared = patterns[slot]?.Match(invocationList) ?? patterns[slot + 1]?.Match(invocationList);
+			if (shared == null)
+			{
+				pattern = patterns[slot + 1] ?? new HandlerPattern(invocationList.Length);
+				patterns[slot + 1] = patterns[slot];
+				patterns[slot] = pattern;
+			}
+		}
+		ulong[] array2 = shared ?? new ulong[invocationList.Length];''')
+    key = 'array2[i] = HandlerKey(invocationList, i);'
+    replace(key, 'if (shared == null) ' + key)
+    replace('value = new HEntry\n\t\t{\n\t\t\tEv = ev,', '''pattern?.Remember(invocationList, array2);
+		var value = new HEntry
 		{
 			Owner = e,
 			Recent = true,

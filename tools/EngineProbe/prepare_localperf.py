@@ -26,12 +26,40 @@ def apply(lab):
 	// Each worker owns the same disjoint range as its input chunk. Cache no
 	// entity references or decisions about ID, lifecycle, height or delegates.
 	private static Type[] _plainTypes;
+	private static readonly bool ReuseLocalBuffers =
+		Environment.GetEnvironmentVariable("TABMP_PROBE_LOCAL_MERGE") == "1";
+	private static IEnumerable<DXEntity>[] _sharedRuns;
 	private static bool CacheScenery => ReplayClock.Optimize || ReplayClock.SmoothSeat;
 	internal static Type[] PlainTypes => CacheScenery ? _plainTypes : null;
 	internal static long PlainHits, PlainMisses, DeferredLocals;''')
-    edit(driver, '_classifyList = ents;', '''if (CacheScenery && (_plainTypes == null || _plainTypes.Length < count))
-			_plainTypes = new Type[num * Chunk];
+    edit(driver, '_classifyList = ents;', '''bool reuseLocalBuffers = ReuseLocalBuffers && ReplayClock.Optimize;
+		if (CacheScenery && (_plainTypes == null || _plainTypes.Length < count))
+		{
+			// During a wave, crossing a chunk boundary should not force all
+			// previously classified scenery back through cold type discovery.
+			// Each hit still requires the current slot's exact runtime type.
+			if (reuseLocalBuffers && _plainTypes != null)
+				Array.Resize(ref _plainTypes, (num + num / 4) * Chunk);
+			else
+				_plainTypes = new Type[num * Chunk];
+		}
+		if (reuseLocalBuffers && (_sharedRuns == null || _sharedRuns.Length < num))
+			Array.Resize(ref _sharedRuns, num);
 		_classifyList = ents;''')
+    # prepare_checksum subsequently specializes the original merge on the
+    # fallback path. Box each ArraySegment<T> only when its range changes.
+    # The backing worker array is cleared after AddRange, as before.
+    edit(driver, 'int num2 = _chunkSharedN[i];', '''int num2 = _chunkSharedN[i];
+			if (reuseLocalBuffers && num2 >= 32)
+			{
+				var run = _sharedRuns[i];
+				if (!(run is ArraySegment<DXEntity> segment) ||
+					!ReferenceEquals(segment.Array, array) || segment.Count != num2)
+					_sharedRuns[i] = run = new ArraySegment<DXEntity>(array, 0, num2);
+				_shared.AddRange(run);
+				Array.Clear(array, 0, num2);
+				continue;
+			}''')
     edit(driver, 'List<DXEntity> classifyList = _classifyList;', '''List<DXEntity> classifyList = _classifyList;
 		Type[] known = PlainTypes;
 		int hits = 0, misses = 0;''')

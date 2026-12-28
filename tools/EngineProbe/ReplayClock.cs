@@ -97,6 +97,7 @@ internal static class ReplayClock
                 throw new InvalidOperationException("Native rooms need shared fog and the original resource grid");
             NativeWorld.Install(h);
             if (!NativeSeat && !Unlimited) FireClock.Install(h);
+            if (Optimize) RouteHeap.Install(h);
             if (Optimize) Paths.InstallRoutes(h);
             if (NativeSeat) NativeArmyCounters.Install(h);
             if (NativeSeat && SmoothSeat) NativeCamera.Install(h);

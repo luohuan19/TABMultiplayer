@@ -1486,6 +1486,7 @@ static class Program
         var source = new Scene(true);
         var live = new Scene();
         var table = typeof(NativeWorld).GetField("active", BindingFlags.NonPublic | BindingFlags.Instance);
+        var initialSource = table.GetValue(source.World);
         void Next()
         {
             var packet = source.Write();
@@ -1494,24 +1495,31 @@ static class Program
         }
         Next();
         var initial = table.GetValue(live.World);
+        Check(ReferenceEquals(initialSource, table.GetValue(source.World)), "opening roster rebuilt");
         live[10].Position = PointF.Empty; // repair a local edit with no wire change
         Next();
+        Check(ReferenceEquals(initialSource, table.GetValue(source.World)), "idle source roster rebuilt");
         Check(ReferenceEquals(initial, table.GetValue(live.World)), "idle roster rebuilt");
         Check(live.World.Summary.Contains("stableFrames=1 reusedPoses=3"), "stationary rows missed");
         source[10].Position = new PointF(4, 3);
         source[20].Order++;
         source[30].Skin++;
         Next();
+        Check(ReferenceEquals(initialSource, table.GetValue(source.World)), "moving source roster rebuilt");
         Next();
         Check(ReferenceEquals(initial, table.GetValue(live.World)), "moving roster rebuilt");
         source.Remove(20);
         source.Add(25, 2);
         Next();
+        var changedSource = table.GetValue(source.World);
+        Check(!ReferenceEquals(initialSource, changedSource), "equal-size source roster change missed");
         Check(!ReferenceEquals(initial, table.GetValue(live.World)), "equal-size roster change missed");
         Next(); // the unchanged tower still participates in supply verification
+        Check(ReferenceEquals(changedSource, table.GetValue(source.World)), "source did not resume reuse");
         source.Remove(25);
         source.Add(25);
         Next();
+        Check(!ReferenceEquals(changedSource, table.GetValue(source.World)), "same-ID source type change missed");
         Check(live[25] is Soldier, "same-ID type change missed");
         Next();
         var first = new Scene(true);

@@ -97,6 +97,7 @@ internal sealed partial class NativeWorld
     readonly Action<int> captureBlock;
     readonly bool sparse = Environment.GetEnvironmentVariable("TABMP_PROBE_SPARSE_CAPTURE") != "0";
     int[] candidates = Array.Empty<int>(), candidateEnds = Array.Empty<int>();
+    Actor[] sampleActors;
     int sampleCount;
     long sampleTick;
     void CaptureBlock(int block)
@@ -105,7 +106,7 @@ internal sealed partial class NativeWorld
         int cursor = start;
         for (int i = start; i < end; i++)
         {
-            var actor = next[i];
+            var actor = sampleActors[i];
             bool born = actor.BornAt == sampleTick;
             bool visual = actor.Visual.Capture(sampleTick == 0 || born);
             // Workers publish disjoint, sorted runs. A queue or supply owner
@@ -248,7 +249,7 @@ internal sealed partial class NativeWorld
     // queue. For example, a ranger can collect a resource during that queue.
     // Resolve membership at the same boundary as the colony and grid. Never
     // edit, rehash or replace the simulator's pooled rows or its ACK.
-    Checksum.Snapshot Resolve(Checksum.Snapshot state)
+    Checksum.Snapshot Resolve(Checksum.Snapshot state, out Actor[] roster)
     {
         spawned.Clear();
         ulong first = ulong.MaxValue, lastId = 0;
@@ -272,6 +273,15 @@ internal sealed partial class NativeWorld
                 (row.Id >= first && row.Id <= lastId && spawned.Contains(row.Id))) break;
             old++;
         }
+        // The whole roster survived, including all pooled-object checks.
+        // Keep the same array for both worker capture and ordered emission.
+        // Positions, appearance and commands are still sampled this tick.
+        if (old == count && old == state.Count)
+        {
+            roster = active;
+            return state;
+        }
+        roster = next;
         if (old > 0) Array.Copy(active, next, old);
         int live = old;
         for (int i = old; i < state.Count; i++)
@@ -413,7 +423,7 @@ internal sealed partial class NativeWorld
         var simulation = Checksum.Get(tick);
         if (simulation == null || simulation.Hash != hash) throw new InvalidDataException("Missing authoritative snapshot");
         Begin(tick, simulation.Count, true);
-        var state = Resolve(simulation);
+        var state = Resolve(simulation, out sampleActors);
         long merged = Stopwatch.GetTimestamp();
         mergeWork += merged - since;
         var writer = BeginPacket();
@@ -461,7 +471,7 @@ internal sealed partial class NativeWorld
             int code = candidates[j];
             bool visual = code < 0;
             int i = visual ? ~code : code;
-            var a = next[i];
+            var a = sampleActors[i];
             bool born = a.BornAt == tick;
             var e = a.Entity;
             bool orders = a.Orders.Capture(tick == 0 || born);
@@ -497,7 +507,7 @@ internal sealed partial class NativeWorld
         byte[] packet = Pack(output, tick == 0, out int worldBytes, standard, tick, hash, receipts);
         packWork += Stopwatch.GetTimestamp() - afterGrid;
         PublishedHash = hash;
-        Finish(tick, state.Count, state.EntityHash, worldBytes, since);
+        Finish(tick, state.Count, state.EntityHash, worldBytes, since, ReferenceEquals(sampleActors, active));
         grid.Published(tick);
         return packet;
     }

@@ -1,5 +1,6 @@
 """Exercise the generated parallel classifier and checksum without game resources."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -32,7 +33,9 @@ class SceneryHooks(TestCase):
                       self.checksum.read_text())
         self.assertLess(driver.index('!Engine.FreeingToPool(dXEntity)'), driver.index('ReferenceEquals(known[j]'))
         self.assertEqual(driver.count('Hud.ZXEntityType.IsInstanceOfType(dXEntity)'), 2)
-        self.assertEqual(before.split('_classifyList = ents;')[1], driver.split('_classifyList = ents;')[1])
+        # The original merge and serial callback loop remain the fallback.
+        fallback = 'for (int j = 0; j < num2; j++)\n'
+        self.assertEqual(before[before.index(fallback):], driver[driver.index(fallback):])
         self.assertIn('Info(e.GetType()).Plain && UpdateKnownPlain(e)', engine)
         self.assertIn('if (_eventOnUpdateEnt(e) != null)', engine)
         self.assertIn('parallel scenery cached=', self.profiler.read_text())
@@ -62,7 +65,10 @@ class SceneryHooks(TestCase):
             '<OutputType>Exe</OutputType><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
         (project / 'Test.cs').write_text(HARNESS.replace('// PLAIN', plain).replace('// PASS', classifier + merge)
                                         .replace('// CHECKSUM', row + fill))
-        subprocess.run(['dotnet', 'run', '--configuration', 'Release'], cwd=project, check=True, timeout=90)
+        for flag in ('0', '1'):
+            env = dict(os.environ, TABMP_PROBE_LOCAL_MERGE=flag)
+            subprocess.run(['dotnet', 'run', '--configuration', 'Release'], cwd=project,
+                           env=env, check=True, timeout=90)
 
 
 HARNESS = r'''
@@ -167,6 +173,36 @@ class Driver {
         ReplayClock.SmoothSeat = false;
         long before = PlainHits; Run(list);
         Check(PlainHits == before && _shared.Count == 3 && local.Count == 1);
+        ReplayClock.Optimize = true;
+        var wave = Enumerable.Range(0, 3 * Chunk).Select(i => new DXEntity()).ToList();
+        Run(wave);
+        before = PlainHits;
+        wave[1] = new Army();
+        wave[Chunk] = new Army { ID = 99 };
+        wave[0].Handlers = () => { wave[2].Freeing = true; wave[2*Chunk].Disposed = true; };
+        wave[2].Handlers = wave[2*Chunk].Handlers = () => throw new Exception("Stale lifecycle");
+        wave.AddRange(Enumerable.Range(0, Chunk + 31).Select(i => new Army()));
+        Run(wave);
+        bool reuse = Environment.GetEnvironmentVariable("TABMP_PROBE_LOCAL_MERGE") == "1";
+        Check(PlainHits - before == (reuse ? 3 * Chunk - 5 : 0));
+        Check(local.SequenceEqual(new[] { wave[0], wave[Chunk] }));
+        Check((_sharedRuns != null) == reuse);
+        var fullRun = _sharedRuns?[3];
+        // Exercise the dense/sparse merge boundary and a later empty chunk.
+        foreach (int tail in new[] {31, 32, 33, 0}) {
+            while (wave.Count < 4 * Chunk + tail) wave.Add(new Army());
+            wave.RemoveRange(4 * Chunk + tail, wave.Count - 4 * Chunk - tail);
+            Run(wave);
+            if (reuse) Check(ReferenceEquals(fullRun, _sharedRuns[3]));
+            Check(_shared.SequenceEqual(wave.Where(e => e is Army && e.ID != 99)));
+            Check(_chunkShared.All(chunk => chunk.All(e => e == null)));
+            Check(_chunkLocal.All(chunk => chunk.All(e => e == null)));
+        }
+        // A replacement array invalidates a cached range of identical length.
+        _chunkShared[3] = null;
+        Run(wave);
+        if (reuse) Check(!ReferenceEquals(fullRun, _sharedRuns[3]));
+        Check(_shared.SequenceEqual(wave.Where(e => e is Army && e.ID != 99)));
     }
 }
 '''

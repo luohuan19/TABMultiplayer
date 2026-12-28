@@ -184,6 +184,7 @@ static class Test
             Paths.Enqueue(request, high);
             return request;
         }
+        Environment.SetEnvironmentVariable("TABMP_PROBE_MIXED_ROUTES", "0");
         Install("1");
         var second = Add(40);
         var first = Add(0, true);
@@ -247,6 +248,40 @@ static class Test
         Paths.Process();
         Require(PathFinderFast.Live == live + 1 && failed.Path.Count == 3 &&
                 string.Join(",", trace) == "0/1,50/2,90/3", "lost callback after worker failure");
+
+        // Short searches with disjoint targets and adjacent origins should
+        // share a snapshot but never inherit each other's cached path.
+        Paths.Clear();
+        trace.Clear();
+        Environment.SetEnvironmentVariable("TABMP_PROBE_MIXED_ROUTES", "1");
+        Install("1");
+        live = PathFinderFast.Live;
+        workers = PathFinderFast.Workers;
+        var a = Add(1); a.Destiny = new(11, 0);
+        var b = Add(2); b.Destiny = new(192, 0); b.UseCache = true;
+        var c = Add(3); c.Destiny = new(191, 0); c.UseCache = true;
+        var d = Add(4); d.Destiny = new(13, 0);
+        var limited = Add(5); limited.Destiny = new(40, 0); limited.MaxNodes = 25;
+        var f = Add(6); f.Destiny = new(41, 0); f.NearPath = false;
+        var g = Add(7); g.Destiny = new(42, 0); g.Mask = 2;
+        Paths.Process();
+        Require(PathFinderFast.Workers == workers + 2 && PathFinderFast.Live == live + 4,
+                "mixed batch included a short, limited, different-mask or exact search");
+        Require(a.Path.Last().X == 11 && b.Path.Last().X == 192 && ReferenceEquals(b.Path, c.Path) &&
+                string.Join(",", trace) == "1/1,2/2,3/3,4/4,5/5,6/6,7/7", "mixed cache or FIFO");
+        Paths.Clear();
+        trace.Clear();
+        var left = Add(11); left.Destiny = new(33, 0);
+        var right = Add(22); right.Destiny = new(45, 0);
+        var gone = Add(33); gone.Destiny = new(54, 0);
+        left.OnPathFound += _ => {
+            right.Destiny = new(122, 0);
+            Paths.Cancel(gone.UserData);
+            Add(42, true).Destiny = new(58, 0);
+        };
+        Paths.Process();
+        Require(right.Path.Last().X == 122 && gone.Status == Request.TStatus.Cancelled &&
+                string.Join(",", trace) == "11/1,42/2,22/3", "mixed stale route, priority or cancel");
     }
 }
 '''

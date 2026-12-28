@@ -16,7 +16,7 @@ public static partial class Paths
 {
     [ThreadStatic] static Request current;
     static FieldInfo grid;
-    static bool batch, audit;
+    static bool batch, audit, mixedRoutes;
     static int offered, used, errors, rejected;
 
     internal static void InstallRoutes(Harmony h)
@@ -24,6 +24,7 @@ public static partial class Paths
         string mode = Environment.GetEnvironmentVariable("TABMP_PROBE_BATCH_ROUTES");
         if (mode != "1" && mode != "audit") return;
         audit = mode == "audit";
+        mixedRoutes = Environment.GetEnvironmentVariable("TABMP_PROBE_MIXED_ROUTES") == "1";
         grid = AccessTools.Field(typeof(PathFinderFast), "mGrid");
         if (grid?.FieldType != typeof(uint[,])) return;
         var method = AccessTools.Method(typeof(PathFinderFast), nameof(PathFinderFast.FindPath),
@@ -105,10 +106,15 @@ public static partial class Paths
         owner = null;
     }
 
-    static bool LongRoute(Request r) =>
-        !r.Cancel && r.CellSize == 1 && r.NearPath && !r.MaxNodes.HasValue &&
-        (Math.Abs((long)r.Origin.X - r.Destiny.X) >= 80 ||
-         Math.Abs((long)r.Origin.Y - r.Destiny.Y) >= 80);
+    static bool Eligible(Request r)
+    {
+        if (r.Cancel || r.CellSize != 1 || !r.NearPath || r.MaxNodes.HasValue) return false;
+        // Short cached requests usually never reach the finder. The busiest
+        // wave also sends uncached requests to many different nearby cells.
+        int minimum = mixedRoutes && !r.UseCache ? 10 : 80;
+        return Math.Abs((long)r.Origin.X - r.Destiny.X) >= minimum ||
+               Math.Abs((long)r.Origin.Y - r.Destiny.Y) >= minimum;
+    }
 
     static void AddRoute(Request r)
     {
@@ -123,7 +129,7 @@ public static partial class Paths
         foreach (var r in queue)
         {
             if (count == Capacity || ++scanned > 48) break;
-            if (!LongRoute(r) || r.Destiny != current.Destiny || r.Mask != current.Mask) continue;
+            if (!Eligible(r) || r.Mask != current.Mask || (!mixedRoutes && r.Destiny != current.Destiny)) continue;
             AddRoute(r);
         }
     }
@@ -135,9 +141,10 @@ public static partial class Paths
     {
         if (!r.UseCache) return false;
         int radius = DXMath.Limit(1, r.Origin.DistanceFast(r.Destiny) / 10, 12);
-        // Earlier jobs have the same cell size, destination and mask.
+        // Earlier jobs share the cell size and mask, but not necessarily
+        // the destination. Apply the live destination test to those too.
         for (int i = 0; i < pending; i++)
-            if (jobs[i].Start.DistanceFast(r.Origin) < radius) return true;
+            if (jobs[i].End.InRange(r.Destiny, radius) && jobs[i].Start.DistanceFast(r.Origin) < radius) return true;
         for (int i = _cache.First, n = _cache.Count; n > 0; n--)
         {
             var route = _cache.Rows[i];
@@ -254,7 +261,7 @@ public static partial class Paths
         ref List<PathFinderNode> nodes, ref Job check)
     {
         var r = current;
-        if (!LongRoute(r) || !near || start != r.Origin || end != r.Destiny || mask != r.Mask) return true;
+        if (!Eligible(r) || !near || start != r.Origin || end != r.Destiny || mask != r.Mask) return true;
         if (pf.DebugProgress || pf.DebugFoundPath || pf.Formula != HeuristicFormula.Fast) return true;
         int at = 0;
         while (at < count && jobs[at].Request != r) at++;

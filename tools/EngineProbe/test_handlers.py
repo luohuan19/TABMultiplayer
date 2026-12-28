@@ -27,7 +27,10 @@ class HandlerHooks(TestCase):
         self.assertIn('ReferenceEquals(entry.Owner, e)', code)
         self.assertIn('ReferenceEquals(entry.Ev, ev)', code)
         self.assertIn('_handlers.TryGetValue(e, out var value)', code)
-        self.assertIn(self.original.split('Delegate[] invocationList = ev.')[1].split('value = new HEntry')[0], code)
+        self.assertIn(self.original.split('private static ulong HandlerKey')[1].split(
+            'private static HEntry Handlers')[0], code)
+        self.assertIn('if (shared == null) array2[i] = HandlerKey(invocationList, i);', code)
+        self.assertIn('array[i] = (Action)invocationList[i];', code)
         self.assertEqual(self.original.split('public static bool TryPlainUpdate')[1],
                          code.split('public static bool TryPlainUpdate')[1])
 
@@ -64,13 +67,43 @@ using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 class DXEntity { public ulong ID; }
 class ReplayClock { public static bool Optimize, SmoothSeat; }
-class G { public static ulong NeutralMethodKey(MethodInfo m) => m.Name == "A" ? 1UL : 2UL; }
+class G {
+    [ThreadStatic] public static int Reads;
+    public static ulong NeutralMethodKey(MethodInfo m) { Reads++; return m.Name == "A" ? 1UL : 2UL; }
+}
 class Test {
     // GENERATED
     static void A() {}
     static void B() {}
     static void Check(bool ok) { if (!ok) throw new Exception("Invalid handler index"); }
+    sealed class Unit {
+        public int Calls;
+        public void A() { Calls++; }
+        public void B() { Calls *= 10; }
+        public Action Update => new Action(A) + B + A;
+    }
+    static void CheckPatterns() {
+        var x = new Unit();
+        var y = new Unit();
+        var first = BuildHandlers(new DXEntity(), x.Update);
+        var reads = G.Reads;
+        var next = BuildHandlers(new DXEntity(), y.Update);
+        Check(ReferenceEquals(first.Keys, next.Keys) && G.Reads == reads);
+        Check(!ReferenceEquals(first.List, next.List));
+        foreach (var handler in next.List) handler();
+        Check(y.Calls == 11 && x.Calls == 0);
+        var swapped = BuildHandlers(new DXEntity(), new Action(x.A) + x.A + x.B);
+        Check(!ReferenceEquals(first.Keys, swapped.Keys));
+        Check(swapped.Keys[0] == 32 && swapped.Keys[1] == 33 && swapped.Keys[2] == 63);
+        Check(first.Keys[0] == 32 && first.Keys[1] == 63 && first.Keys[2] == 33);
+        Check(ReferenceEquals(first.Keys, BuildHandlers(new DXEntity(), y.Update).Keys));
+        var third = BuildHandlers(new DXEntity(), new Action(y.B) + y.A + y.A);
+        Check(third.Keys[0] == 63 && third.Keys[1] == 32 && third.Keys[2] == 33);
+        Check(first.Keys[0] == 32 && first.Keys[1] == 63 && first.Keys[2] == 33);
+    }
     static void Main() {
+        const string option = "TABMP_PROBE_HANDLER_KEYS";
+        Environment.SetEnvironmentVariable(option, null);
         var e = new DXEntity { ID = 3 };
         var other = new DXEntity { ID = 3 };
         Action a = new Action(A), b = new Action(B), ab = a + b + a;
@@ -79,6 +112,7 @@ class Test {
         ReplayClock.Optimize = true;
         FastTick(0, 2);
         var original = Handlers(e, ab);
+        Check(!ReferenceEquals(original.Keys, BuildHandlers(other, ab).Keys));
         Check(original.List.Length == 3 && original.List[0] == a && original.List[1] == b && original.List[2] == a);
         Check(original.Keys[0] == 32 && original.Keys[1] == 63 && original.Keys[2] == 33);
         Check(Handlers(e, ab) == original && Handlers(other, ab) != original);
@@ -92,11 +126,18 @@ class Test {
         }
         for (int tick = 1801; tick <= 3600; tick++) FastTick(tick, 2);
         Check(_handlerIndex[3] == null && Handlers(e, ab) != active);
+        Environment.SetEnvironmentVariable(option, "1");
         FastTick(0, 2);
         Check(_handlerIndex[3] == null);
+        CheckPatterns();
+        Parallel.For(0, 1000, i => CheckPatterns());
+        Action large = null;
+        for (int i = 0; i <= MaxPatternLength; i++) large += a;
+        Check(!ReferenceEquals(BuildHandlers(e, large).Keys, BuildHandlers(other, large).Keys));
         ReplayClock.Optimize = false;
         ReplayClock.SmoothSeat = true;
         FastTick(0, 2);
+        Check(!ReferenceEquals(BuildHandlers(e, ab).Keys, BuildHandlers(other, ab).Keys));
         Parallel.For(0, 5000, i => {
             var owner = (i & 1) == 0 ? e : other;
             var ev = (i & 2) == 0 ? a : b;
