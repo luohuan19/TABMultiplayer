@@ -321,26 +321,37 @@ namespace DXVision
 }
 namespace HarmonyLib
 {
+    public static class Priority { public const int Last = 0; }
     public class HarmonyMethod
     {
+        public int priority = -1;
+        public readonly MethodInfo method;
         public HarmonyMethod(Type owner, string method)
         {
-            if (owner.GetMethod(method, G.All) == null) throw new Exception("Missing hook");
+            this.method = owner.GetMethod(method, G.All) ?? throw new Exception("Missing hook");
         }
     }
     public class Harmony
     {
+        public readonly Dictionary<MethodInfo, HarmonyMethod> Prefixes = new();
         public void Patch(MethodInfo m, HarmonyMethod prefix=null, HarmonyMethod postfix=null,
             HarmonyMethod transpiler=null, HarmonyMethod finalizer=null)
         {
             if (m == null) throw new Exception("Missing original");
+            if (prefix != null) Prefixes[m] = prefix;
         }
     }
 }
 namespace TABMP
 {
     static class Patches { public static bool MP = true; }
-    static class ReplayClock { public static bool Native, NativeSeat; }
+    static class ReplayClock { public static bool Native, NativeSeat, Optimize; }
+    static class ModInfo
+    {
+        public const string ExpectedExeMd5 = "verified";
+        public sealed class Model { public string Id = "gog", Md5 = ExpectedExeMd5; }
+        public static Model Build = new();
+    }
 }
 namespace TABMP.Sim
 {
@@ -714,6 +725,117 @@ class Tests
 #endif
         DenseImpacts();
         DenseActorEffects();
+        RemoteHits();
+    }
+
+    class WrongHit
+    {
+        static bool Return(DXEntity e, Cause cause) => true;
+        static void ActorType(Actor e, Cause cause) {}
+        static void DamageType(DXEntity e, int cause) {}
+        static void Arity(DXEntity e) {}
+        void Instance(DXEntity e, Cause cause) {}
+    }
+
+    static void RemoteHits()
+    {
+        DXGame.Current = server = new DXGame();
+        var actor = new Actor { ID = 452, InScene = true };
+        var wound = G.M("Class47::smethod_3");
+        var fatal = G.M("Class47::smethod_4");
+        var valid = typeof(NativeEffects).GetMethod("IsHitLeaf", G.All);
+        bool Leaf(MethodInfo m) => (bool)valid.Invoke(null, new object[] { m });
+        Check(Leaf(wound) && Leaf(fatal) && !typeof(WrongHit).GetMethods(G.All).Any(Leaf),
+            "unverified effect signature accepted");
+        TABMP.ReplayClock.Native = TABMP.ReplayClock.Optimize = true;
+        TABMP.ReplayClock.NativeSeat = false;
+        SimContext.InSim = SimContext.Visual = true;
+
+        const string option = "TABMP_PROBE_REMOTE_HITS";
+        void Install(string setting = "1", bool publishing = true)
+        {
+            Environment.SetEnvironmentVariable(option, setting);
+            var h = new HarmonyLib.Harmony();
+            NativeEffects.Install(h, publishing);
+            foreach (var (method, hook) in new[] { (wound, "Hurt"), (fatal, "Death") })
+            {
+                bool present = h.Prefixes.TryGetValue(method, out var prefix);
+                Check(present == publishing && (!present ||
+                    prefix.method == typeof(NativeEffects).GetMethod(hook, G.All) &&
+                    prefix.priority == HarmonyLib.Priority.Last), "hit prefix installation or priority");
+            }
+        }
+        var hurt = typeof(NativeEffects).GetMethod("Hurt", G.All).CreateDelegate<Func<DXEntity,object,bool>>();
+        var death = typeof(NativeEffects).GetMethod("Death", G.All).CreateDelegate<Func<DXEntity,object,bool>>();
+        void Keep(string why)
+        {
+            Check(hurt(actor, Cause.Arrow) && death(actor, Cause.Melee), "skipped original " + why);
+        }
+        foreach (string setting in new string[] {null, "0", "true", " 1"})
+        {
+            Install(setting);
+            var baseline = new NativeEffects(true);
+            Keep("without opt-in");
+            Check(BitConverter.ToUInt16(Send(baseline, 0), 4) == 2, "ordinary hit capture changed");
+        }
+        foreach (var build in new TABMP.ModInfo.Model[] {null, new() {Id="steam"}, new() {Md5="other"}})
+        {
+            TABMP.ModInfo.Build = build;
+            Install();
+            _ = new NativeEffects(true);
+            Keep("on unsupported game build");
+        }
+        TABMP.ModInfo.Build = new();
+        Install();
+        Keep("without publisher");
+        var source = new NativeEffects(true);
+        TABMP.ReplayClock.Native = false;
+        Keep("outside native mode");
+        TABMP.ReplayClock.Native = true;
+        TABMP.ReplayClock.Optimize = false;
+        Keep("without optimization");
+        TABMP.ReplayClock.Optimize = true;
+        TABMP.ReplayClock.NativeSeat = true;
+        Keep("on seat");
+        TABMP.ReplayClock.NativeSeat = false;
+        SimContext.Visual = false;
+        Keep("outside visual scope");
+        Check(BitConverter.ToUInt16(Send(source, 0), 4) == 8, "runtime guard lost captured events");
+        SimContext.Visual = true;
+        foreach (var hook in new[] {hurt, death})
+        {
+            Check(hook(null, Cause.Arrow) && hook(new Actor { ID = 0 }, Cause.Arrow),
+                "missing target suppressed");
+            Check(hook(actor, null) && hook(actor, (Cause)999) && hook(actor, (int)Cause.Arrow),
+                "invalid cause suppressed");
+        }
+        Check(BitConverter.ToUInt16(Send(source, 1), 4) == 0, "invalid hits queued");
+
+        int limit = (int)typeof(NativeEffects).GetField("Limit", G.All).GetRawConstantValue();
+        for (int i = 0; i < limit; ++i) Check(!hurt(actor, Cause.Shot), "valid hit not offloaded");
+        Keep("with full queue");
+        Check(BitConverter.ToUInt16(Send(source, 2), 4) == limit, "overflow modified pending queue");
+        Check(!hurt(actor, Cause.Arrow) && !death(actor, Cause.Melee), "hit or death not offloaded");
+        var packet = Send(source, 3);
+        Check(SimContext.Visual && SimContext.InSim, "prefix left its caller's visual scope");
+        SimContext.Visual = SimContext.InSim = false;
+        Install(publishing:false);
+        DXGame.Current = client = new DXGame();
+        client.List.Add(new Actor { ID = actor.ID, InScene = true });
+        TABMP.ReplayClock.NativeSeat = true;
+        var seat = new NativeEffects(false);
+        FX.Seen.Clear();
+        Receive(seat, 3, packet);
+        Receive(seat, 3, packet);
+        Check(FX.Seen.SequenceEqual(new[] {"hurtArrow", "fatalMelee"}) && !SimContext.Visual,
+            "remote wound and fatal effects lost, repeated or out of order");
+        // Installing a seat must also disable the optimization independently
+        // of the transient runtime flags and current publisher.
+        TABMP.ReplayClock.NativeSeat = false;
+        SimContext.Visual = true;
+        _ = new NativeEffects(true);
+        Keep("after seat installation");
+        SimContext.Visual = false;
     }
 
     static void DenseActorEffects()

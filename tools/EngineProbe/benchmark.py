@@ -344,6 +344,30 @@ def intervals(rows):
             f'over_40ms={sum(t > 40000 for t in gaps)} over_50ms={sum(t > 50000 for t in gaps)}')
 
 
+def rolling_tps(rows):
+    """Report overlapping actual rates on verified completions, with inclusive tick bounds."""
+    first = 30
+    for width in (20, 100, 300):
+        starts = range(first, len(rows) - width + 1)
+        total = len(starts)
+        prefix = f'after={first} ticks={width} mode=overlapping step_ticks=1 windows={total}'
+        if not total:
+            yield f'{prefix} status=insufficient'
+            continue
+        worst_start, longest, below = first, 0, 0
+        for start in starts:
+            # Sum the elapsed_us gaps from start through end in O(1).
+            # Include the wait immediately before start, never its predecessor's work.
+            elapsed = rows[start + width - 1][1] - rows[start - 1][1]
+            if 20 * elapsed > width * 1_000_000:
+                below += 1
+            if elapsed > longest:  # Keep the earliest tied window.
+                longest, worst_start = elapsed, start
+        yield (f'{prefix} below_20_tps={below} below_20_pct={100 * below / total:.4f} '
+               f'slowest_actual_tps={width * 1_000_000 / longest:.6f} '
+               f'start_tick={worst_start} end_tick={worst_start + width - 1} elapsed_us={longest}')
+
+
 def summary(rows, start=0):
     """Work statistics and throughput including any pacing waits."""
     work = sorted(us for us, _ in rows[start:])
@@ -459,6 +483,9 @@ def verify(work, ticks, events, final, workers, baseline, paced, cold=False, smo
     if ticks > 30:
         print('AFTER30', summary(rows, 30))
         print('INTERVAL', intervals(rows))
+    if room_timing and paced:
+        for line in rolling_tps(rows):
+            print('ROLLING', line)
 
 
 def main():

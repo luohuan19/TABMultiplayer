@@ -84,6 +84,7 @@ internal sealed class NativeEffects
         G.M("GClass119+GClass127::smethod_11")
     };
     static volatile NativeEffects publisher;
+    static bool remoteHits;
     [ThreadStatic] static int nested;
     [ThreadStatic] static NativeEffects playing;
     [ThreadStatic] static Point? hitCell;
@@ -148,11 +149,21 @@ internal sealed class NativeEffects
     readonly Action<DXComponent, float> playFlinch;
     readonly Action<DXComponent, int> aimFlash;
     uint serial;
-    long last = -1, emitted, launched, triggered, skipped;
+    long last = -1, emitted, launched, triggered, skipped, remoteDraws;
+
+    static bool IsHitLeaf(MethodInfo method)
+    {
+        var args = method.GetParameters();
+        return method.IsStatic && method.ReturnType == typeof(void) && args.Length == 2 &&
+            args[0].ParameterType == typeof(DXEntity) && args[1].ParameterType == G.T("ZX.ZXDamageType");
+    }
 
     internal static void Install(Harmony h, bool publishing)
     {
         publisher = null;
+        remoteHits = publishing && Environment.GetEnvironmentVariable("TABMP_PROBE_REMOTE_HITS") == "1" &&
+            ModInfo.Build?.Id == "gog" && ModInfo.Build.Md5 == ModInfo.ExpectedExeMd5 &&
+            IsHitLeaf(Wound) && IsHitLeaf(Fatal);
         if (!publishing)
         {
             NativeFire.Install(h);
@@ -165,8 +176,10 @@ internal sealed class NativeEffects
         void Hook(MethodInfo method, string name, bool wrapper = false) =>
             h.Patch(method, prefix: new HarmonyMethod(typeof(NativeEffects), name),
                 finalizer: wrapper ? new HarmonyMethod(typeof(NativeEffects), nameof(Unwrap)) : null);
-        Hook(Wound, nameof(Hurt));
-        Hook(Fatal, nameof(Death));
+        // Let the normal visual scope enter first. The finalizer still
+        // restores the local RNG/ID scope if the prefix skips the draw.
+        h.Patch(Wound, prefix: new HarmonyMethod(typeof(NativeEffects), nameof(Hurt)) { priority = Priority.Last });
+        h.Patch(Fatal, prefix: new HarmonyMethod(typeof(NativeEffects), nameof(Death)) { priority = Priority.Last });
         // The caller calculates damage. This leaf only adds the horizontal
         // vibration clip to an actor's scene object and its visual children.
         Hook(Flinch, nameof(Vibrate));
@@ -254,24 +267,35 @@ internal sealed class NativeEffects
         }
     }
 
-    void Push(Effect item)
+    bool Push(Effect item)
     {
         lock (pending)
         {
-            if (pending.Count >= Limit || !Valid(item)) { skipped++; return; }
+            if (pending.Count >= Limit || !Valid(item)) { skipped++; return false; }
             if (item.Kind == Kind.Spark)
             {
                 sparks++;
                 if (item.Style == 0) offCamera++;
             }
             pending.Add(item);
+            return true;
         }
     }
 
-    static void Hurt(DXEntity __0, object __1) => publisher?.Push(new Effect {
-        Kind = Kind.Wound, Actor = __0?.ID ?? 0, Style = Code(Causes, __1) });
-    static void Death(DXEntity __0, object __1) => publisher?.Push(new Effect {
-        Kind = Kind.Fatal, Actor = __0?.ID ?? 0, Style = Code(Causes, __1), Option = NativeFire.Burning(__0) });
+    // These two GOG leaves only create local artwork. The damage, death
+    // and lightning beam run in their callers. Preserve the original on
+    // any capture failure, including an unsupported cause or a full queue.
+    bool DrawLocally(Effect item)
+    {
+        if (!Push(item) || !remoteHits || !ReplayClock.Native || ReplayClock.NativeSeat ||
+            !ReplayClock.Optimize || !SimContext.InVisual) return true;
+        System.Threading.Interlocked.Increment(ref remoteDraws);
+        return false;
+    }
+    static bool Hurt(DXEntity __0, object __1) => publisher?.DrawLocally(new Effect {
+        Kind = Kind.Wound, Actor = __0?.ID ?? 0, Style = Code(Causes, __1) }) ?? true;
+    static bool Death(DXEntity __0, object __1) => publisher?.DrawLocally(new Effect {
+        Kind = Kind.Fatal, Actor = __0?.ID ?? 0, Style = Code(Causes, __1), Option = NativeFire.Burning(__0) }) ?? true;
     static void Vibrate(DXComponent __instance, float __0) => publisher?.Push(new Effect {
         Kind = Kind.Flinch, Actor = __instance.Entity?.ID ?? 0, Amount = __0 });
     static byte Code(object[] values, object value) => unchecked((byte)Array.IndexOf(values, value));
@@ -931,6 +955,6 @@ internal sealed class NativeEffects
         if (last == 0 || last % 300 == 299)
             Log.Info($"NATIVE EFFECTS tick={last} flights={flights.Count} launched={launched} " +
                 $"flashes={flashes.Count} triggered={triggered} effects={emitted} skipped={skipped} " +
-                $"atlas={decorations.Count} observed={observed} finished={finished} sparks={sparks} offCamera={offCamera}");
+                $"atlas={decorations.Count} observed={observed} finished={finished} sparks={sparks} offCamera={offCamera} remoteDraws={remoteDraws}");
     }
 }

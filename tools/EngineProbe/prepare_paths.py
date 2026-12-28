@@ -45,7 +45,7 @@ def install_batches(path):
             'pr.Mask, pr.NearPath, pr.MaxNodes, pr.UseCache)')
     source = _replace(source, 'pr.Path = ' + call + ';', 'pr.Path = SearchRoute(pr, pf);')
     begin = 'public static void Process()\n\t{'
-    source = _replace(source, begin, begin + '\n\t\tClearRoutes();')
+    source = _replace(source, begin, begin + '\n\t\tBeginRoutes();')
     reset = 'private static void ResetFinders()\n\t{'
     source = _replace(source, reset, reset + '\n\t\tClearRoutes();\n\t\tcopy = null;')
     path.write_text(source, encoding='utf-8')

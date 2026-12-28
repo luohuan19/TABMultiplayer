@@ -85,6 +85,7 @@ class WorkerHooks(TestCase):
 
         self.assertEqual(run('standard'), '')
         for elastic in ('0', '1'):
+            run('capture', CLASSIFY='1', ELASTIC=elastic)
             run('classify', CLASSIFY='1', ELASTIC=elastic)
             run('classify3', CLASSIFY='1', ELASTIC=elastic)
         run('classify-off', CLASSIFY='0', ELASTIC='1')
@@ -187,6 +188,48 @@ namespace TABMP {
             ReplayClock.Optimize = args[0] != "desktop";
             if (args[0] == "late") Hold = new ManualResetEventSlim(false);
             var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            if (args[0] == "capture") {
+                Thread owner = Thread.CurrentThread;
+                var phase = TilePhase.WaitPhase.Capture;
+                int calls = 0, done = 0;
+                try {
+                    TilePhase.ParallelFor(8, i => {}, 3, TilePhase.WaitPhase.Classify,
+                        captureOwner: () => calls++);
+                    throw new Exception("Capture owner accepted in simulation");
+                } catch (ArgumentException) {}
+                using var started = new ManualResetEventSlim(false);
+                using var release = new ManualResetEventSlim(false);
+                for (int round = 0; round < 3; round++) {
+                    started.Reset();
+                    release.Reset();
+                    try {
+                        TilePhase.ParallelFor(17, i => {
+                            if (Thread.CurrentThread == owner) throw new Exception("Owner took visual job");
+                            if (i == 0) {
+                                started.Set();
+                                if (!release.Wait(5000)) throw new Exception("Owner did not overlap");
+                                if (round == 2) throw new ApplicationException("worker");
+                            }
+                            Interlocked.Increment(ref done);
+                        }, 3, phase, captureOwner: () => {
+                            if (Thread.CurrentThread != owner || !started.Wait(5000))
+                                throw new Exception("Wrong capture coordinator");
+                            calls++;
+                            release.Set();
+                            if (round == 1) throw new ApplicationException("owner");
+                        });
+                        if (round != 0) throw new Exception("Capture failure swallowed");
+                    } catch (InvalidOperationException e) when (
+                        (round == 1 && e.InnerException?.Message == "owner") ||
+                        (round == 2 && e.InnerException?.Message == "worker")) {}
+                    if (calls != round + 1 || (round < 2 && done != (round + 1) * 17))
+                        throw new Exception("Missing owner or premature exit");
+                }
+                int prior = done;
+                TilePhase.ParallelFor(5, i => Interlocked.Increment(ref done), 3, phase);
+                if (done != prior + 5 || calls != 3) throw new Exception("Owner leaked into later generation");
+                return;
+            }
             if (args[0].StartsWith("classify")) {
                 int workers = args[0].StartsWith("classify3") ? 3 : args[0] == "classify2" ? 2 : 4;
                 bool enabled = args[0] == "classify" || args[0] == "classify3";

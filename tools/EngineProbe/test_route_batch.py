@@ -9,9 +9,28 @@ from unittest import TestCase, skipUnless
 import prepare_paths
 
 
+@skipUnless(shutil.which('dotnet'), 'Requires a .NET SDK')
 class RouteBatchTests(TestCase):
-    @skipUnless(shutil.which('dotnet'), 'Requires a .NET SDK')
     def test_callbacks_cache_stale_jobs_and_audit(self):
+        self.run_finder(HARNESS)
+
+    def test_reference_nodes_disable_deduplication(self):
+        self.run_finder(HARNESS.replace('record struct PathFinderNode', 'record class PathFinderNode'))
+
+    def test_instance_scratch_permits_batching(self):
+        self.run_finder(HARNESS.replace('[ThreadStatic] static List<PathFinderNode> _Result;',
+                                        'List<PathFinderNode> _Result;'))
+
+    def test_shared_or_unknown_scratch_falls_back_and_rejects_audit(self):
+        for kind, source in (
+                ('shared', HARNESS.replace('[ThreadStatic] static List<PathFinderNode> _Result;',
+                                           'static List<PathFinderNode> _Result;')),
+                ('unknown', HARNESS.replace('List<PathFinderNode> _Result;', 'object _Result;')),
+                ('missing', HARNESS.replace(' _Result;', ' _Other;').replace('(_Result ??=', '(_Other ??='))):
+            with self.subTest(kind=kind):
+                self.run_finder('#define UNSAFE_SCRATCH\n' + source)
+
+    def run_finder(self, source):
         here = Path(__file__).resolve().parent
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -20,7 +39,7 @@ class RouteBatchTests(TestCase):
             prepare_paths.apply(paths)
             prepare_paths.install_batches(paths)
             shutil.copyfile(here / 'RouteBatch.cs', root / 'RouteBatch.cs')
-            (root / 'Program.cs').write_text(HARNESS, encoding='utf-8')
+            (root / 'Program.cs').write_text(source, encoding='utf-8')
             (root / 'Tests.csproj').write_text(
                 '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
                 '<AllowUnsafeBlocks>true</AllowUnsafeBlocks><OutputType>Exe</OutputType>'
@@ -50,8 +69,10 @@ namespace HarmonyLib
     public class Harmony
     {
         public static bool Compare;
+        public static int Patches;
         public void Patch(MethodInfo m, HarmonyMethod prefix, HarmonyMethod postfix)
         {
+            Patches++;
             if (m == null || prefix.Name != "Offer") throw new Exception("wrong patch");
             Compare = postfix?.Name == "Check";
         }
@@ -83,8 +104,9 @@ static class SimContext
 }
 static class Log
 {
-    public static void Info(string s) { }
-    public static void Warn(string s) { }
+    public static List<string> Lines = new();
+    public static void Info(string s) => Lines.Add(s);
+    public static void Warn(string s) => Lines.Add(s);
     public static void Error(string s, Exception e) => throw new Exception(s, e);
 }
 namespace Algorithms
@@ -101,7 +123,7 @@ namespace Algorithms
                     TieBreaker, DebugProgress, DebugFoundPath;
         public int HeuristicEstimate = 3, SearchLimit = 1000;
         readonly uint[,] mGrid;
-        readonly List<PathFinderNode> scratch = new();
+        [ThreadStatic] static List<PathFinderNode> _Result;
         public PathFinderFast(uint[,] cells) => mGrid = cells;
         public List<PathFinderNode> FindPath(Point a, Point b, uint mask, bool near) =>
             Paths.Patched(this, a, b, mask, near);
@@ -110,6 +132,7 @@ namespace Algorithms
             bool live = mGrid == Map;
             if (live) Live++; else Workers++;
             if (!live && a.X == 50) throw new InvalidOperationException("worker failed");
+            var scratch = (List<PathFinderNode>)(_Result ??= new List<PathFinderNode>());
             scratch.Clear();
             if (a.X == 60) return null;
             if (a.X == 80) return scratch;
@@ -124,6 +147,8 @@ namespace TABMP.Sim
 {
     public static partial class Paths
     {
+        internal static (int Searched, int Accepted, int Stale, int Errors, int Duplicates, int Saved) Counts =>
+            (offered, used, rejected, errors, duplicates, saved);
         public static List<PathFinderNode> Patched(PathFinderFast pf, Point a, Point b, uint mask, bool near)
         {
             List<PathFinderNode> result = null;
@@ -158,9 +183,14 @@ namespace DXVision
             public List<Point> Path;
             public Action<Request> OnPathFound;
         }
+        public static readonly List<List<PathFinderNode>> Raw = new();
         public static List<Point> FindPath(int size, PathFinderFast pf, Point a, Point b,
-                                            uint mask, bool near, int? max, bool cache) =>
-            pf.FindPath(a, b, mask, near)?.Select(n => new Point(n.X, n.Y)).ToList();
+                                            uint mask, bool near, int? max, bool cache)
+        {
+            var path = pf.FindPath(a, b, mask, near);
+            Raw.Add(path);
+            return path?.Select(n => new Point(n.X, n.Y)).ToList();
+        }
     }
 }
 static class Test
@@ -185,6 +215,31 @@ static class Test
             return request;
         }
         Environment.SetEnvironmentVariable("TABMP_PROBE_MIXED_ROUTES", "0");
+        const string Dedup = "TABMP_PROBE_ROUTE_DEDUP";
+#if UNSAFE_SCRATCH
+        Environment.SetEnvironmentVariable(Dedup, "1");
+        Install("1");
+        Add(11); Add(11); Add(22);
+        Paths.Process();
+        Require(Harmony.Patches == 0 && PathFinderFast.Workers == 0 && PathFinderFast.Live == 3 &&
+                string.Join(",", trace) == "11/1,11/2,22/3" &&
+                Log.Lines.Any(s => s.Contains("PathFinderFast._Result")), "unsafe scratch batched");
+        try {
+            Install("audit");
+            throw new Exception("unsafe scratch accepted in audit");
+        } catch (InvalidOperationException error) when (error.Message.Contains("PathFinderFast._Result")) {}
+        Require(Harmony.Patches == 0, "unsafe audit installed a patch");
+        return;
+#endif
+        if (!typeof(PathFinderNode).IsValueType) {
+            Environment.SetEnvironmentVariable(Dedup, "1");
+            Install("1");
+            Add(10); Add(10);
+            Paths.Process();
+            Require(PathFinderFast.Workers == 2 && Paths.Counts.Duplicates == 0, "reference node alias");
+            return;
+        }
+        Environment.SetEnvironmentVariable(Dedup, null);
         Install("1");
         var second = Add(40);
         var first = Add(0, true);
@@ -232,8 +287,23 @@ static class Test
         Paths.Process();
         Paths.ReportRoutes();
         Require(PathFinderFast.Live == live + 4 && PathFinderFast.Workers == workers + 4, "audit skipped a solver");
-        PathFinderFast.Corrupt = true; // Only the middle node's parent differs.
-        Add(0); Add(40);
+        workers = PathFinderFast.Workers;
+        Add(8); Add(8);
+        Paths.Process();
+        Require(PathFinderFast.Workers == workers + 2 && Paths.Counts.Duplicates == 0, "dedup default");
+
+        Environment.SetEnvironmentVariable(Dedup, "1");
+        Install("audit");
+        live = PathFinderFast.Live;
+        workers = PathFinderFast.Workers;
+        Add(8); Add(8);
+        Paths.Process();
+        Paths.ReportRoutes();
+        Require(PathFinderFast.Live == live + 2 && PathFinderFast.Workers == workers + 1 &&
+                Log.Lines.Last() == "NATIVE ROUTE DEDUP duplicates=1 saved=1", "duplicate skipped live audit");
+        // Only the duplicate's live middle node has a different parent.
+        Add(0).OnPathFound += _ => PathFinderFast.Corrupt = true;
+        Add(0);
         Paths.Process();
         bool detected = false;
         try { Paths.ReportRoutes(); }
@@ -241,6 +311,7 @@ static class Test
         Require(detected, "audit accepted changed parent");
 
         PathFinderFast.Corrupt = false;
+        Environment.SetEnvironmentVariable(Dedup, "0");
         Install("1");
         trace.Clear();
         live = PathFinderFast.Live;
@@ -282,6 +353,118 @@ static class Test
         Paths.Process();
         Require(right.Path.Last().X == 122 && gone.Status == Request.TStatus.Cancelled &&
                 string.Join(",", trace) == "11/1,42/2,22/3", "mixed stale route, priority or cancel");
+
+        // The burst decision is stable even when few jobs remain. A fresh
+        // drain can immediately batch short requests again.
+        foreach (int size in new[] { 16, 17, 31, 32, 47, 2 })
+        {
+            Paths.Clear();
+            trace.Clear();
+            live = PathFinderFast.Live;
+            workers = PathFinderFast.Workers;
+            for (int i = 0; i < size; i++)
+                Add(i, i < 5).Destiny = new(i + 20, 0);
+            Paths.Process();
+            Require(trace.Count == size && Paths.Pending == 0, "burst lost callbacks");
+            for (int i = 0; i < size; i++) Require(trace[i] == $"{i}/{i + 1}", "burst reordered");
+            Require(PathFinderFast.Workers - workers == (size <= 16 ? size : 0) &&
+                    PathFinderFast.Live - live == (size <= 16 ? 0 : size), "mixed burst limit");
+        }
+        Paths.Clear();
+        trace.Clear();
+        workers = PathFinderFast.Workers;
+        for (int i = 0; i < 32; i++) Add(i);
+        Paths.Process();
+        Require(PathFinderFast.Workers == workers + 32 && trace.Count == 32, "lost long batch");
+
+        Paths.Clear();
+        trace.Clear();
+        Environment.SetEnvironmentVariable("TABMP_PROBE_MIXED_ROUTES", "0");
+        Environment.SetEnvironmentVariable(Dedup, "1");
+        Install("1");
+        var raw = DXVision.DXWorldGrid.Raw;
+        raw.Clear();
+        var before = Paths.Counts;
+        live = PathFinderFast.Live;
+        workers = PathFinderFast.Workers;
+        var same = Enumerable.Range(0, 8).Select(_ => Add(10)).ToArray();
+        var leader = Add(10, true);
+        leader.OnPathFound += r => {
+            Require(raw.Count == 1, "leader callback delayed");
+            raw[0][1] = new PathFinderNode(-1, -1, -1, -1);
+            raw[0].Clear();
+            r.Path.Clear();
+        };
+        Paths.Process();
+        var after = Paths.Counts;
+        Require(PathFinderFast.Workers == workers + 1 && PathFinderFast.Live == live &&
+                after.Searched == before.Searched + 1 && after.Accepted == before.Accepted + 9 &&
+                after.Duplicates == before.Duplicates + 8 && after.Saved == before.Saved + 8, "nine searches");
+        Require(raw.Count == 9 && raw.Distinct().Count() == 9 && same.Select(r => r.Path).Distinct().Count() == 8 &&
+                same.All(r => r.Path.Count == 3 && r.Path[1].X == 11) &&
+                trace.SequenceEqual(Enumerable.Range(1, 9).Select(i => $"10/{i}")), "shared result or lost reseed");
+
+        Paths.Clear();
+        before = Paths.Counts;
+        var original = Add(22);
+        var hit = Add(22); hit.UseCache = true;
+        Add(22);
+        var removed = Add(22);
+        original.OnPathFound += _ => Paths.Cancel(removed.UserData);
+        Paths.Process();
+        Require(hit.Path == original.Path && removed.Status == Request.TStatus.Cancelled &&
+                Paths.Counts.Duplicates == before.Duplicates + 2 && Paths.Counts.Saved == before.Saved + 1,
+                "cache filter, cancellation or duplicate accounting");
+
+        live = PathFinderFast.Live;
+        before = Paths.Counts;
+        Add(12).OnPathFound += _ => PathFinderFast.Map[255,255] = 17;
+        var staleCopy = Add(12);
+        Paths.Process();
+        Require(PathFinderFast.Live == live + 1 && staleCopy.Path[1].Y == 17 &&
+                Paths.Counts.Stale == before.Stale + 1 && Paths.Counts.Saved == before.Saved, "duplicate stale grid");
+        Add(10).OnPathFound += _ => DXVision.DXWorldGrid.LiveFinder.SearchLimit++;
+        Add(10);
+        Paths.Process();
+        Require(PathFinderFast.Live == live + 2, "duplicate stale finder settings");
+
+        live = PathFinderFast.Live;
+        before = Paths.Counts;
+        var failedA = Add(50);
+        var failedB = Add(50);
+        var emptyA = Add(80);
+        var nullA = Add(60);
+        var emptyB = Add(80);
+        var nullB = Add(60);
+        Paths.Process();
+        Require(PathFinderFast.Live == live + 2 && Paths.Counts.Errors == before.Errors + 1 &&
+                Paths.Counts.Searched == before.Searched + 3 && failedA.Path.Count == 3 && failedB.Path.Count == 3 &&
+                emptyA.Path.Count == 0 && emptyB.Path.Count == 0 && nullA.Path == null && nullB.Path == null,
+                "duplicate failure, empty or null");
+
+        Environment.SetEnvironmentVariable("TABMP_PROBE_MIXED_ROUTES", "1");
+        Install("1");
+        before = Paths.Counts;
+        live = PathFinderFast.Live;
+        Add(1).Destiny = new(20, 0);
+        Add(1).Destiny = new(20, 0);
+        var y = Add(1); y.Origin = new(1, 2); y.Destiny = new(20, 0);
+        Add(1).Destiny = new(20, 3);
+        Add(1).Destiny = new(20, 0);
+        var otherMask = Add(1); otherMask.Destiny = new(20, 0); otherMask.Mask = 2;
+        Paths.Process();
+        Require(Paths.Counts.Searched == before.Searched + 3 && Paths.Counts.Accepted == before.Accepted + 5 &&
+                Paths.Counts.Saved == before.Saved + 2 && PathFinderFast.Live == live + 1,
+                "mixed key or batch threshold");
+
+        // Do not extend the 16-request batch or carry a result to its successor.
+        before = Paths.Counts;
+        live = PathFinderFast.Live;
+        for (int i = 0; i < 17; i++) Add(10);
+        Paths.Process();
+        Require(Paths.Counts.Searched == before.Searched + 1 && Paths.Counts.Accepted == before.Accepted + 16 &&
+                Paths.Counts.Duplicates == before.Duplicates + 15 && PathFinderFast.Live == live + 1,
+                "duplicate crossed the snapshot boundary");
     }
 }
 '''

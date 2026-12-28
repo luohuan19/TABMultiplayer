@@ -66,6 +66,24 @@ def summary(lines):
     base, worst = ranked[(len(ranked) - 1) // 2], ranked[-1]
     over = sum(w['TIMING']['totalUs'] * 30 > 1_000_000 for w in complete)
     out = [f"记录 {windows[-1]['end']} 帧，完整窗口 {len(complete)} 个，其中 {over} 个平均超出 30 TPS 预算"]
+    # AUTH TIMING excludes pacing and pauses. Report the compute budget only,
+    # without implying that the inverse mean is a measured delivery rate.
+    if complete:
+        count = streak = longest = 0
+        first = None
+        for w in complete:
+            if w['TIMING']['totalUs'] <= 50_000:
+                streak = 0
+                continue
+            count += 1
+            streak += 1
+            if streak > longest:
+                longest = streak
+                first = w['end'] - longest * WINDOW
+        detail = f"，最长连续 {longest} 个窗口（第 {first}～{first + longest * WINDOW - 1} 帧）" if longest else ""
+        out.append(f"20 TPS 计算预算为每帧 50 ms，平均超出预算的完整窗口 {count}/{len(complete)} 个{detail}")
+    else:
+        out.append(f"不足 {WINDOW} 帧，暂不判断 20 TPS 计算预算")
     selected = [('中位', base), ('最慢', worst)] if len(ranked) > 1 else [('唯一可比较', worst)]
     for label, w in selected:
         out.append(f"{label}窗口 {w['start']}～{w['end'] - 1}，平均 {w['TIMING']['totalUs']/1000:.2f} ms")

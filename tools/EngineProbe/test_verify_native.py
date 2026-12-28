@@ -114,7 +114,9 @@ class ReceiptTests(unittest.TestCase):
         moved.parent.mkdir(parents=True)
         numeric = [line.replace('positionsMs=0.5', 'positionsMs=0,5 modelsMs=10,5 worldMs=1,0 '
                                 'packMs=2,3 mergeMs=5,1 captureMs=0,0 emitMs=4,1 rowBytes=11 '
-                                'colonyBytes=2 modelBytes=12 gridBytes=3') for line in host()]
+                                'colonyBytes=2 modelBytes=12 gridBytes=3 captureOwnerFrames=299 '
+                                'captureOwnerMs=217,3') for line in host()]
+        publication = next(line for line in numeric if 'captureOwnerFrames=' in line)
         events = ('NATIVE EVENTS tick=299 messages=1 alerts=0 effects=7 unavailable=0 '
                   'droppedSounds=0 droppedNotices=0 positional=7 emptyGroups=0 '
                   'mixerCalls=0 mixerAccepted=0 soundMissing=0 soundErrors=0')
@@ -133,7 +135,9 @@ class ReceiptTests(unittest.TestCase):
         binding = f'NATIVE BEGIN source=True count=7025 rows={D}'
         numeric.insert(0, binding)
         self.save(moved, numeric[:2] + ['unrelated event'] * 150 +
-                  [events + ' private', events.replace('effects=7', 'effects=private'),
+                  [publication + ' private', publication.replace('captureOwnerMs=217,3', 'captureOwnerMs=private'),
+                   publication.replace('captureOwnerFrames=299', 'captureOwnerFrames=private'),
+                   events + ' private', events.replace('effects=7', 'effects=private'),
                    timing + ' private', timing.replace('logicUs=53102', 'logicUs=private'),
                    average + ' private', peak.replace('tick=127', 'tick=private'),
                    average.replace('sharedUs=42000', 'sharedUs=private'), peak + ' name=private',

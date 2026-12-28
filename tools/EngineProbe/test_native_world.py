@@ -156,14 +156,21 @@ namespace TABMP.Sim
     static class TilePhase
     {
         public static int Threads => 2;
-        public static int Calls;
+        public static int Calls, Owners;
+        public static bool InOwner;
         public enum WaitPhase { Capture }
-        public static void ParallelFor(int n, Action<int> block, int threads, WaitPhase phase)
+        public static void ParallelFor(int n, Action<int> block, int threads, WaitPhase phase, Action captureOwner = null)
         {
             if (phase != WaitPhase.Capture) throw new Exception("not a capture pass");
             Calls++;
-            System.Threading.Tasks.Parallel.For(0, n,
+            void Workers() => System.Threading.Tasks.Parallel.For(0, n,
                 new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = threads }, block);
+            if (captureOwner == null) { Workers(); return; }
+            var task = System.Threading.Tasks.Task.Run(Workers);
+            Owners++;
+            InOwner = true;
+            try { captureOwner(); }
+            finally { InOwner = false; task.GetAwaiter().GetResult(); }
         }
     }
     static class Checksum
@@ -276,7 +283,11 @@ namespace TABMP.MP
         public void AfterSceneChanges() {}
         public string Result => null;
         public ulong Digest { get; private set; }
-        public void Write(BinaryWriter w, long tick) => w.Write(Digest = (ulong)tick + 5);
+        public void Write(BinaryWriter w, long tick)
+        {
+            if (TilePhase.InOwner) throw new Exception("colony during visual sampling");
+            w.Write(Digest = (ulong)tick + 5);
+        }
         public void Read(BinaryReader r, long tick) { if ((Digest = r.ReadUInt64()) != (ulong)tick+5) throw new InvalidDataException(); }
     }
     class NativeMayors
@@ -360,16 +371,21 @@ namespace TABMP.MP
     class NativeGrid
     {
         public static byte[] Extra = Array.Empty<byte>();
-        public static int Publications;
+        public static int Publications, Staged;
         long last = -1;
         public ulong Digest => 0;
         public void Published(long tick)
         {
+            if (TilePhase.InOwner) throw new Exception("published before fence");
             if (tick != last + 1) throw new Exception("duplicate or skipped publication");
             last = tick;
             Publications++;
         }
-        public void Write(BinaryWriter w, long tick) { w.Write(Extra.Length); w.Write(Extra); }
+        public void Write(BinaryWriter w, long tick)
+        {
+            if (TilePhase.InOwner) Staged++;
+            w.Write(Extra.Length); w.Write(Extra);
+        }
         public void WriteFull(BinaryWriter w, long tick)
         {
             if (tick != last) throw new Exception("unpublished grid");
@@ -923,12 +939,17 @@ static class Program
     static void SparseCapture()
     {
         const string option = "TABMP_PROBE_SPARSE_CAPTURE";
+        const string overlap = "TABMP_PROBE_CAPTURE_OVERLAP";
         string original = Environment.GetEnvironmentVariable(option);
+        string previous = Environment.GetEnvironmentVariable(overlap);
+        var saved = NativeGrid.Extra;
         var attach = typeof(NativeWorld).GetMethod("Attached", BindingFlags.Static | BindingFlags.NonPublic)
             .CreateDelegate<Action<DXEntity>>();
-        byte[][] Capture(string mode)
+        byte[][] Capture(string mode, string concurrent = null)
         {
             Environment.SetEnvironmentVariable(option, mode);
+            Environment.SetEnvironmentVariable(overlap, concurrent);
+            int owners = TilePhase.Owners, staged = NativeGrid.Staged;
             var source = new Scene(true, 2305);
             var live = new Scene(false, 2305);
             var packets = new List<byte[]>();
@@ -940,9 +961,12 @@ static class Program
                 e.AddToScene();
                 attach(e);
             }
-            void Send()
+            void Send(Action deferred = null)
             {
-                var bytes = source.Write();
+                int t = packets.Count;
+                NativeGrid.Extra = new byte[t == 5 ? 151329 : t % 3 == 0 ? 0 : 117];
+                new Random(t).NextBytes(NativeGrid.Extra);
+                var bytes = source.Write(deferred);
                 live.Read(packets.Count, bytes);
                 live.Match(source);
                 packets.Add(bytes);
@@ -1006,6 +1030,16 @@ static class Program
                 if (source[i] is DXEntity e) e.Skin++;
             Send();
             Send(); // all the previous block-end cursors must now be reset
+            // The projected row buffer from a deferred retirement must
+            // survive encoding, a checkpoint and the next motion delta.
+            Send(() => source.Remove(990));
+            var checkpoint = source.Checkpoint();
+            var returning = new Scene(false, 2305);
+            returning.Read(packets.Count - 1, checkpoint, returning:true);
+            returning.Match(source);
+            Send();
+            returning.Read(packets.Count - 1, packets[^1]);
+            returning.Match(source);
             var random = new Random(799);
             for (int t = 0; t < 32; t++)
             {
@@ -1027,6 +1061,11 @@ static class Program
             Send();
             returned.Read(packets.Count - 1, packets[^1]);
             returned.Match(source);
+            bool serial = Environment.GetEnvironmentVariable("TABMP_PROBE_MODEL_SERIAL") == "1";
+            int expected = concurrent == "1" && !serial ? packets.Count - 1 : 0;
+            Check(TilePhase.Owners - owners == expected && NativeGrid.Staged - staged == expected,
+                "unexpected overlap count or grid order");
+            packets.Add(checkpoint);
             packets.Add(returnPacket);
             return packets.ToArray();
         }
@@ -1035,11 +1074,19 @@ static class Program
             var dense = Capture("0");
             var sparse = Capture("1");
             var normal = Capture(null);
+            var overlapped = Capture(null, "1");
+            var disabled = Capture(null, "0");
             for (int i = 0; i < dense.Length; i++)
-                Check(dense[i].SequenceEqual(sparse[i]) && dense[i].SequenceEqual(normal[i]),
+                Check(dense[i].SequenceEqual(sparse[i]) && dense[i].SequenceEqual(normal[i]) &&
+                    dense[i].SequenceEqual(overlapped[i]) && dense[i].SequenceEqual(disabled[i]),
                     "sparse frame bytes " + i);
         }
-        finally { Environment.SetEnvironmentVariable(option, original); }
+        finally
+        {
+            NativeGrid.Extra = saved;
+            Environment.SetEnvironmentVariable(option, original);
+            Environment.SetEnvironmentVariable(overlap, previous);
+        }
     }
 
     static void SharedWireFrames()

@@ -39,7 +39,17 @@ class RoomTimingTests(unittest.TestCase):
         self.assertIn('最大分项为发布，耗时 84.00 ms', report)
 
     def test_partial_only(self):
-        self.assertIn('窗口 0～6', room_timing.summary([row(7, 523, 12000)]))
+        text = room_timing.summary([row(7, 523, 12000)])
+        self.assertIn('窗口 0～6', text)
+        self.assertIn('不足 300 帧，暂不判断 20 TPS', text)
+
+    def test_twenty_tps_budget_uses_whole_windows_only(self):
+        text = room_timing.summary([row(300, 41900, 100000), row(303, 60000, 100000)])
+        self.assertIn('平均超出预算的完整窗口 0/1 个', text)
+        self.assertNotIn('最长连续', text)
+        costs = [41901, 41900, 41901, 60000, 40000, 45000, 45000]
+        text = room_timing.summary([row(i * 300, cost, 100000) for i, cost in enumerate(costs, 1)])
+        self.assertIn('平均超出预算的完整窗口 5/7 个，最长连续 2 个窗口（第 600～1199 帧）', text)
 
     def test_invalid_or_mixed_logs(self):
         start = row(300, 40000, 90000)

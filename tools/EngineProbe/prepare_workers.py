@@ -47,7 +47,11 @@ def apply(lab):
     replace('public static void ParallelFor(int count, Action<int> body, int threads)',
             '''public static void ParallelFor(int count, Action<int> body, int threads,
 		WaitPhase phase = WaitPhase.Default,
-		[System.Runtime.CompilerServices.CallerMemberName] string caller = null)''')
+		[System.Runtime.CompilerServices.CallerMemberName] string caller = null, Action captureOwner = null)''')
+    replace('EnsureWorkers(Math.Max(1, threads));\n\t\t_job = body;', '''if (captureOwner != null && phase != WaitPhase.Capture)
+			throw new ArgumentException("Owner work is only valid during visual capture");
+		EnsureWorkers(Math.Max(1, threads));
+		_job = body;''')
     # The two near passes still use four colour barriers each. Only the time
     # the coordinator polls before parking can change. Use an explicit flag
     # from RunPass, independent of diagnostics, delegate names and worker TLS.
@@ -77,7 +81,16 @@ def apply(lab):
 		Interlocked.Increment(ref _gen);''')
     replace('int num = 0;\n\t\twhile (Volatile.Read(ref _pending) > 0)', '''long assistStart = 0, assistEnd = 0;
 		Exception coordinatorFailure = null;
-		if (assist)
+		if (captureOwner != null)
+		{
+			// The publisher owns both streams. Its work is independent of
+			// every visual block, and must not escape a live worker generation.
+			if (timing != null) assistStart = Stopwatch.GetTimestamp();
+			try { captureOwner(); }
+			catch (Exception ex) { coordinatorFailure = ex; }
+			if (timing != null) assistEnd = Stopwatch.GetTimestamp();
+		}
+		else if (assist)
 		{
 			// The owner cannot dispatch another generation until this call
 			// returns. Even if a worker closes admission first, the owner
@@ -120,7 +133,8 @@ def apply(lab):
     replace('_job = null;', '''if (timing != null) timing.Record(part, count, parked, waited, dispatched, Stopwatch.GetTimestamp(), phase == WaitPhase.Near, budget, assistStart, assistEnd);
 		_job = null;
 		if (coordinatorFailure != null)
-			throw new InvalidOperationException("work on the classification coordinator failed", coordinatorFailure);''')
+			throw new InvalidOperationException(captureOwner != null ? "capture coordinator failed" :
+				"work on the classification coordinator failed", coordinatorFailure);''')
     path.write_text(source, encoding='utf-8')
 
 

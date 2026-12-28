@@ -8,6 +8,7 @@ import prepare_input
 import prepare_shared
 import prepare_reseed
 import prepare_physops
+import prepare_plainread
 import prepare_queue
 import prepare_snapshot
 import prepare_interpolation
@@ -496,6 +497,7 @@ def prepare(root):
     prepare_enhancers.apply(lab / 'TABMP.Sim/Enhancers.cs')
     prepare_phases.apply(driver)
     prepare_physops.apply(lab)
+    prepare_plainread.apply(lab)
 
     # The generic object reader only creates value types. The engine's AI
     # snapshot is a class. Supply that specific destination during restore,

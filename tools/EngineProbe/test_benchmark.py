@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from authority import START
 from benchmark import (check_journal, check_native_seats, intervals, live_readers, main, prepare, read_commands, read_live,
-                       read_timings, read_view, summary, timed_orders, verify)
+                       read_timings, read_view, rolling_tps, summary, timed_orders, verify)
 from check_replay import ROW
 from roundtrip import BATCH, COMMAND, ENTITY, HEADER
 
@@ -138,6 +138,7 @@ class BenchmarkTest(TestCase):
                 self.assertIn('work_tps=40.000 actual_tps=25.000', out.getvalue())
                 self.assertNotIn('AFTER30', out.getvalue())
                 self.assertNotIn('INTERVAL', out.getvalue())
+                self.assertNotIn('ROLLING', out.getvalue())
         self.assertEqual(len(list(self.root.glob('benchmark-*'))), len(cases))
         self.assertEqual((self.journal / 'hashes.bin').read_bytes(), self.hashes)
 
@@ -167,6 +168,34 @@ class BenchmarkTest(TestCase):
                 else:
                     main()
             self.assertEqual('MATCH ticks=2' in out.getvalue(), failure is None)
+            self.assertEqual(out.getvalue().count('windows=0 status=insufficient'), 0 if failure else 3)
+
+    def test_rolling_output_only_for_verified_paced_room(self):
+        self.hashes = b''.join(ROW.pack(i, *range(65)) for i in range(50))
+        (self.journal / 'hashes.bin').write_bytes(self.hashes)
+        work = self.root / 'work'
+        work.mkdir()
+        inputs = prepare(self.world, work)
+        replay = self.result(work, 'workers=2 baseline=0 paced=1', WARM)
+        log = replay / 'probe-replay.log'
+        text = (log.read_text().replace('sorted=2', 'sorted=50')
+                .replace('tick=2 advanced=2 elapsedMs=80', 'tick=50 advanced=50 elapsedMs=2000')
+                .replace('all 2 compared ticks (0..1)', 'all 50 compared ticks (0..49)'))
+        (replay / 'benchmark.csv').write_text('tick,work_us,elapsed_us\n' +
+                                              ''.join(f'{i},10000,{40000*(i+1)}\n' for i in range(50)))
+        (replay / 'snaps.bin').write_bytes(b'')
+        for room in (False, True):
+            log.write_text(text + ('\nBENCH ROOM TIMING periodicSnapshots=0\n' if room else ''))
+            with redirect_stdout(StringIO()) as out:
+                verify(work, *inputs, 2, False, True, room_timing=room)
+            self.assertIn('AFTER30 ticks=20', out.getvalue())
+            self.assertIn('INTERVAL after=30', out.getvalue())
+            self.assertIn('work_tps=100.000 actual_tps=25.000', out.getvalue())
+            self.assertEqual(out.getvalue().count('ROLLING '), 3 if room else 0)
+            if room:
+                self.assertIn('ROLLING after=30 ticks=20 mode=overlapping step_ticks=1 windows=1 '
+                              'below_20_tps=0 below_20_pct=0.0000 slowest_actual_tps=25.000000 '
+                              'start_tick=30 end_tick=49 elapsed_us=800000', out.getvalue())
 
     def test_spectator_uses_only_verified_paced_world(self):
         from test_spectator import sample, line
@@ -442,6 +471,53 @@ class BenchmarkTest(TestCase):
         self.assertEqual(intervals(rows), 'after=30 p50_ms=40.001 p95_ms=50.001 p99_ms=50.001 '
                          'max_ms=50.001 over_40ms=3 over_50ms=1')
         self.assertIn('max_ms=40.000 over_40ms=0 over_50ms=0', intervals(rows[:31]))
+
+    @staticmethod
+    def rolling_trace(gaps):
+        # Slow warm-up followed by tiny constant work. Only waits vary.
+        rows = [(100, (i+1)*900000) for i in range(30)]
+        for gap in gaps:
+            rows.append((100, rows[-1][1] + gap))
+        return [dict(item.split('=') for item in line.split()) for line in rolling_tps(rows)]
+
+    def test_rolling_spike_counts_each_overlapping_window_and_earliest_tie(self):
+        gaps = [50000] * 400
+        gaps[150] += 1000000  # Tick 180 includes a one-second pause.
+        small, medium, large = self.rolling_trace(gaps)
+        for result, total, below, first, duration in (
+                (small, 381, 20, 161, 2000000),
+                (medium, 301, 100, 81, 6000000),
+                (large, 101, 101, 30, 16000000)):
+            width = int(result['ticks'])
+            self.assertEqual(int(result['windows']), total)
+            self.assertEqual(int(result['below_20_tps']), below)
+            self.assertAlmostEqual(float(result['below_20_pct']), 100*below/total, places=4)
+            self.assertEqual(int(result['start_tick']), first)
+            self.assertEqual(int(result['end_tick']), first + width - 1)
+            self.assertEqual(int(result['elapsed_us']), duration)
+            self.assertAlmostEqual(float(result['slowest_actual_tps']), width*1000000/duration, places=6)
+
+    def test_rolling_thresholds_and_full_windows_only(self):
+        for i, width in enumerate((20, 100, 300)):
+            with self.subTest(width=width):
+                short = self.rolling_trace([50000] * (width-1))[i]
+                self.assertEqual(short['windows'], '0')
+                self.assertEqual(short['status'], 'insufficient')
+                self.assertNotIn('slowest_actual_tps', short)
+                self.assertNotIn('below_20_pct', short)
+                for offset in (-1, 0, 1):
+                    exact = self.rolling_trace([50000 + offset] + [50000] * (width-1))[i]
+                    self.assertEqual(exact['windows'], '1')
+                    self.assertEqual(exact['below_20_tps'], '1' if offset > 0 else '0')
+                    self.assertEqual(int(exact['elapsed_us']), width*50000 + offset)
+                    self.assertEqual(int(exact['start_tick']), 30)
+                tail = self.rolling_trace([50000] * width + [50001])[i]
+                self.assertEqual(tail['windows'], '2')
+                self.assertEqual(tail['below_20_tps'], '1')
+                self.assertEqual(tail['below_20_pct'], '50.0000')
+                self.assertLess(float(tail['slowest_actual_tps']), 20)
+                self.assertEqual(int(tail['end_tick']), 30 + width)
+                self.assertEqual(int(tail['start_tick']), 31)
 
     def test_preparation_must_match_mode_once_before_reporting(self):
         work = self.root / 'work'

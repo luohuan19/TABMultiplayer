@@ -16,21 +16,32 @@ public static partial class Paths
 {
     [ThreadStatic] static Request current;
     static FieldInfo grid;
-    static bool batch, audit, mixedRoutes;
-    static int offered, used, errors, rejected;
+    static bool batch, audit, allowMixed, mixedRoutes, dedupRoutes;
+    static int offered, used, errors, rejected, duplicates, saved;
 
     internal static void InstallRoutes(Harmony h)
     {
         string mode = Environment.GetEnvironmentVariable("TABMP_PROBE_BATCH_ROUTES");
         if (mode != "1" && mode != "audit") return;
+        batch = false;
         audit = mode == "audit";
-        mixedRoutes = Environment.GetEnvironmentVariable("TABMP_PROBE_MIXED_ROUTES") == "1";
-        grid = AccessTools.Field(typeof(PathFinderFast), "mGrid");
-        if (grid?.FieldType != typeof(uint[,])) return;
-        var method = AccessTools.Method(typeof(PathFinderFast), nameof(PathFinderFast.FindPath),
-            new[] { typeof(Point), typeof(Point), typeof(uint), typeof(bool) });
+        allowMixed = Environment.GetEnvironmentVariable("TABMP_PROBE_MIXED_ROUTES") == "1";
+        dedupRoutes = Environment.GetEnvironmentVariable("TABMP_PROBE_ROUTE_DEDUP") == "1" &&
+                      typeof(PathFinderNode).IsValueType;
         try
         {
+            // Copying the path after FindPath returns cannot protect a shared
+            // scratch list from another worker clearing it during the search.
+            var result = typeof(PathFinderFast).GetField("_Result", BindingFlags.DeclaredOnly |
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance);
+            if (result?.FieldType != typeof(List<PathFinderNode>) ||
+                (result.IsStatic && !result.IsDefined(typeof(ThreadStaticAttribute), false)))
+                throw new InvalidOperationException("Unknown or shared PathFinderFast._Result storage");
+            grid = AccessTools.Field(typeof(PathFinderFast), "mGrid");
+            if (grid?.FieldType != typeof(uint[,]))
+                throw new InvalidOperationException("Unknown PathFinderFast.mGrid storage");
+            var method = AccessTools.Method(typeof(PathFinderFast), nameof(PathFinderFast.FindPath),
+                new[] { typeof(Point), typeof(Point), typeof(uint), typeof(bool) });
             h.Patch(method, prefix: new HarmonyMethod(typeof(Paths), nameof(Offer)),
                 postfix: audit ? new HarmonyMethod(typeof(Paths), nameof(Check)) : null);
             batch = true;
@@ -38,7 +49,7 @@ public static partial class Paths
         catch (Exception e)
         {
             if (audit) throw;
-            Log.Warn("Route batching unavailable: " + e.GetType().Name);
+            Log.Warn("Route batching unavailable: " + e.GetType().Name + " " + e.Message);
         }
     }
 
@@ -46,6 +57,7 @@ public static partial class Paths
     {
         if (!batch) return;
         Log.Info($"NATIVE ROUTES audit={audit} searched={offered} accepted={used} stale={rejected} errors={errors}");
+        if (dedupRoutes) Log.Info($"NATIVE ROUTE DEDUP duplicates={duplicates} saved={saved}");
         if (audit && (errors != 0 || used == 0)) throw new InvalidOperationException("Route comparison failed or no samples");
     }
 
@@ -73,6 +85,7 @@ public static partial class Paths
         internal uint Mask;
         internal List<PathFinderNode> Nodes;
         internal int Estimate;
+        internal int DuplicateOf;
         internal bool Ready;
 
         internal void Set(Request r)
@@ -81,12 +94,14 @@ public static partial class Paths
             Start = r.Origin;
             End = r.Destiny;
             Mask = r.Mask;
+            DuplicateOf = -1;
             Ready = false;
         }
     }
 
     const int Capacity = 16;
     static readonly Job[] jobs = new Job[Capacity];
+    static readonly int[] uniqueRoutes = new int[Capacity];
     static int count;
     static uint[,] copy;
     static PathFinderFast owner;
@@ -94,6 +109,15 @@ public static partial class Paths
     static bool zero, diagonals, heavy, punish, ties;
     [ThreadStatic] static PathFinderFast worker;
     [ThreadStatic] static uint[,] bound;
+
+    static void BeginRoutes()
+    {
+        ClearRoutes();
+        // A burst larger than one batch can spend more on speculative
+        // searches than the live queue. Keep the original long, same-target
+        // filter for the entire drain, even as the backlog shrinks.
+        mixedRoutes = batch && allowMixed && Pending <= Capacity;
+    }
 
     static void ClearRoutes()
     {
@@ -156,9 +180,30 @@ public static partial class Paths
         return false;
     }
 
+    // The coordinator filters the FIFO and cache first. Only the raw searches
+    // share a snapshot. Every original job still reaches the live guards.
+    static int SelectRoutes()
+    {
+        int unique = 0;
+        for (int i = 0; i < count; i++)
+        {
+            var job = jobs[i];
+            for (int j = 0; j < unique; j++)
+            {
+                int index = uniqueRoutes[j];
+                var other = jobs[index];
+                if (job.Start != other.Start || job.End != other.End || job.Mask != other.Mask) continue;
+                job.DuplicateOf = index;
+                break;
+            }
+            if (job.DuplicateOf < 0) uniqueRoutes[unique++] = i;
+        }
+        return unique;
+    }
+
     static void Search(int i)
     {
-        var job = jobs[i];
+        var job = jobs[dedupRoutes ? uniqueRoutes[i] : i];
         try
         {
             if (bound != copy)
@@ -224,10 +269,26 @@ public static partial class Paths
         ties = pf.TieBreaker;
         estimate = expectedEstimate = pf.HeuristicEstimate;
         limit = pf.SearchLimit;
-        TilePhase.ParallelFor(count, Search, TilePhase.Threads);
-        offered += count;
+        int searches = dedupRoutes ? SelectRoutes() : count;
+        TilePhase.ParallelFor(searches, Search, TilePhase.Threads);
+        offered += searches;
+        duplicates += count - searches;
+        // Copy before returning the first result. A live consumer can mutate
+        // its list, and a failed search must leave every dependent job unready.
         for (int i = 0; i < count; i++)
-            if (!jobs[i].Ready) errors++;
+        {
+            var job = jobs[i];
+            if (job.DuplicateOf < 0)
+            {
+                if (!job.Ready) errors++;
+                continue;
+            }
+            var first = jobs[job.DuplicateOf];
+            if (!first.Ready) continue;
+            job.Nodes = first.Nodes == null ? null : new List<PathFinderNode>(first.Nodes);
+            job.Estimate = first.Estimate;
+            job.Ready = true;
+        }
     }
 
     static unsafe bool SameGrid(PathFinderFast pf)
@@ -288,6 +349,7 @@ public static partial class Paths
             return true;
         }
         used++;
+        if (result.DuplicateOf >= 0) saved++;
         if (audit)
         {
             check = result;

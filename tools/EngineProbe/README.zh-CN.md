@@ -1,4 +1,4 @@
-# 云端房间 v4.4.6 和引擎验证工具
+# 云端房间 v4.4.7 和引擎验证工具
 
 本页适用于 `0.20.2-catchup.7` 的云端房间和 GOG 64 位 1.1.4。玩家请看[中文启动器开房](#中文启动器开房)与[队友如何加入](#队友如何加入)。后半部分为维护和复测步骤。游戏文件由各玩家自行安装，服务端使用房主提供的独立副本。
 
@@ -19,7 +19,7 @@ python3 -B tools/EngineProbe/select_runtime.py "/data/They Are Billions.zip" /da
 
 可选参数 `--language CHS` 用于简体中文房间。它修改独立副本的语言并关闭自动选择。省略时沿用安装包配置。
 
-请用完整的个人安装包重新生成 v4.4.6 的运行目录。需保留原版 `SoundsFilesCache.zxsounds` 索引和游戏音效所在目录中的编号文件名。生成器只为这批音效创建同名空文件，音乐和视频只创建空目录。跳过音视频内容、VLib、x86 目录、中高画质贴图、旧 Mod、存档、个人设置和日志。游戏世界和测试程序单独准备。示例仅适用于新建的专用测试前缀，其中 Wine 用户目录名为 `ubuntu`。已有前缀请先确认目录对应的测试账户，避免覆盖个人配置。
+请用完整的个人安装包重新生成 v4.4.7 的运行目录。需保留原版 `SoundsFilesCache.zxsounds` 索引和游戏音效所在目录中的编号文件名。生成器只为这批音效创建同名空文件，音乐和视频只创建空目录。跳过音视频内容、VLib、x86 目录、中高画质贴图、旧 Mod、存档、个人设置和日志。游戏世界和测试程序单独准备。示例仅适用于新建的专用测试前缀，其中 Wine 用户目录名为 `ubuntu`。已有前缀请先确认目录对应的测试账户，避免覆盖个人配置。
 
 ```bash
 export WINEPREFIX=/home/probe/prefix
@@ -41,7 +41,7 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 
 此版本适用于 1～6 人共享基地。云端节点和所有玩家都须使用 GOG 64 位 1.1.4。所有人使用同一整合包，解压到新文件夹，打开根目录的 `They Are Billions Unofficial Multiplayer Mod.exe`。直连、中继、独立基地和 Steam 混联仍使用原联机大厅。保留完整的 `CloudRoom` 子目录。
 
-**升级前请用原包保存并结束旧房，确认存档已取回。** v4.4.6 使用第 17 版世界更新协议。云端和所有玩家换用同一批构建后，房主可选择已取回的共享基地存档重新开房。旧席位包和回席记录不能跨版本使用。保留旧包和旧开房脚本便于回退。
+**升级前请用原包保存并结束旧房，确认存档已取回。** v4.4.7 使用第 17 版世界更新协议。云端和所有玩家换用同一批构建后，房主可选择已取回的共享基地存档重新开房。旧席位包和回席记录不能跨版本使用。保留旧包和旧开房脚本便于回退。
 
 **五六人推荐配置**　先选标准地图面积、自动工作线程、默认画面和单位插值。四核专用服务器可配置 `TABMP_CLOUD_CPUS=4`。云端执行游戏 AI、寻路、物理、经济、随机事件和存档，并向所有人发送同一份状态更新。玩家本机使用原版场景、镜头、选中和建造界面。双倍面积和大规模尸潮会增加服务器模拟及客户端绘制负担，读取旧档不会缩小地图。
 
@@ -104,7 +104,7 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 房主先在管理窗口输入原存档 ID，点「取回最近存档」。若恢复失败但云端还有可用备份，下载会明确提示末帧未确认。仅在进一步排查时，管理员可在服务器上运行下列命令。把占位文字换成该局的 32 位存档 ID。
 
 ```bash
-bash ~/tabmp-check/tools/cloud-host-v446.sh recover 这里换成本局存档ID
+bash ~/tabmp-check/tools/cloud-host-v447.sh recover 这里换成本局存档ID
 ```
 
 只处理标记为待恢复的本局。命令会核对房间目录、容器 ID 及标签，然后直接从容器读取对应版本的两个文件。不会启动引擎。只有正常结束、引擎末帧记录和下载版本三者一致时才输出 `finished`。非正常退出时最多恢复已经写好的版本，不能保证最后几秒的进度。相同版本文件内容不一致时会保留原件并报错。若服务器磁盘已满，请先腾出空间。未确认取回之前不要删除该房间数据。
@@ -124,7 +124,7 @@ bash ~/tabmp-check/tools/cloud-host-v446.sh recover 这里换成本局存档ID
 
 `try-room.sh` 依赖本项目的预置 Wine 镜像、`tools/runtime-10/image.id`、`runtime/gog-lq`、`logs` 目录及 Docker 权限。该脚本针对已有的单房间验证机，无法自行安装游戏或配置全新主机。服务器还需要 Python 3.9+ 和 OpenSSL。节点上的安装和初始化使用开房账户。
 
-1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v446.sh`、`try-room-v446.sh`、`cloud_archive.py`、`init-room-identity.sh`。
+1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v447.sh`、`try-room-v447.sh`、`cloud_archive.py`、`init-room-identity.sh`。
 2. 原有 v3.9 的房间号配置和证书可以继续使用。首次启用房间号邀请时，在节点上执行下列命令一次。把 `PUBLIC_IPV4` 换成玩家可达的公网 IPv4。只用 ZIP 邀请可以跳过这一步。
 
    ```bash
@@ -144,12 +144,12 @@ bash ~/tabmp-check/tools/cloud-host-v446.sh recover 这里换成本局存档ID
    ./build.sh --with-cloud-room
    ```
 
-4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。原服务器配置只进入客户端的 `CloudRoom/RoomServer.txt`。若按[分发节点说明](../../docs/cloud-v4-edge.zh-CN.md#让队友通过分发机领取席位)设置了 `TABMP_ROOM_ENTRY_PUBLIC`，客户端还会包含 `CloudRoom/RoomEntry.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v446.zip`。若已有同一次构建的 v4.4.6 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
-5. 在服务器私有的 `try-room-v446.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
+4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。原服务器配置只进入客户端的 `CloudRoom/RoomServer.txt`。若按[分发节点说明](../../docs/cloud-v4-edge.zh-CN.md#让队友通过分发机领取席位)设置了 `TABMP_ROOM_ENTRY_PUBLIC`，客户端还会包含 `CloudRoom/RoomEntry.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v447.zip`。若已有同一次构建的 v4.4.7 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
+5. 在服务器私有的 `try-room-v447.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
 
 保留原版开房脚本、房间包和独立客户端目录，便于回退。每台验证机一次只开一间房，切换版本需先结束当前房间，所有人使用配套的客户端。服务器的 `~/tabmp-check/cloud/<存档ID>/saves/` 保留每个已归档版本，目前没有自动清理。托管房间检测到容器可用磁盘不足 1.5 GiB 时会请求保存并结束。请定期检查空间，提前备份。
 
-新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。新生存地图沿用房主选定的主题，临时档案的解锁进度不会影响开局。主题无效或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v446.sh` 仍使用旧测试开局，不启用云存档。
+新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。新生存地图沿用房主选定的主题，临时档案的解锁进度不会影响开局。主题无效或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v447.sh` 仍使用旧测试开局，不启用云存档。
 
 ## 从 Windows 加入临时权威房间
 
@@ -242,7 +242,9 @@ python3 tools/EngineProbe/verify_native_run.py results/managed --players 5 --tic
 
 <a id="v445-的尸潮耗时检查"></a>
 
-### v4.4.6 的尸潮耗时检查
+<a id="v446-的尸潮耗时检查"></a>
+
+### v4.4.7 的尸潮耗时检查
 
 配套开房脚本在 CPU 配额为 4 且选择自动档或手动 4 线程时启用下列优化。手动选 3 线程沿用原有配置，与自动档不同。服务器为默认 3.5 核配额时保持原路径。测试时可在独立回放进程中分别设置环境变量，对照时取消对应变量。
 
@@ -251,13 +253,21 @@ python3 tools/EngineProbe/verify_native_run.py results/managed --players 5 --tic
 - `TABMP_PROBE_HANDLER_KEYS=1` 仅复用方法序列完全相同的随机种子键。各单位保留自己的事件委托和执行顺序。
 - `TABMP_PROBE_LOCAL_MERGE=1` 在扩容时保留已有的场景类型缓存，复用同一批数据的范围信息。每次仍按原顺序读取、检查并更新实体。
 
-`TABMP_PROBE_MIXED_ROUTES=1` 仅用于独立对照。它允许同一通行掩码、不同目的地的路线一起试算，并将不读缓存的候选下限从 80 格降至 10 格。与 `TABMP_PROBE_BATCH_ROUTES=audit` 配合可逐条对照串行结果。较短路线的调度会增加额外开销，默认开房脚本保持关闭。
+v4.4.7 在四核自动档另启用以下选项。手动指定线程数不会启用它们。
+
+- `TABMP_PROBE_MIXED_ROUTES=1` 在每轮开始时统计两个优先级队列。总数不超过 16 条时，允许同一通行掩码、不同目的地的路线一起试算，不读缓存的候选下限降至 10 格。读缓存的候选仍需至少 80 格。超过 16 条时整轮沿用同目标、同掩码且至少 80 格的筛选规则。此限制只针对预先试算，不延后实际请求。
+- `TABMP_PROBE_ROUTE_DEDUP=1` 在寻路节点是值类型时合并同一批内起点、终点和通行掩码相同的试算。每个请求独立复核地图、参数和缓存，使用独立的路径列表，仍按原顺序回调。若找不到可隔离的结果缓冲区，普通模式退回串行，审计模式报错。`NATIVE ROUTE DEDUP` 的 `duplicates` 统计合并的候选，`saved` 统计通过复核的重复请求。
+- `TABMP_PROBE_PLAIN_READ=1` 合并静态场景对象的事件和高度读取。仍先判断事件，再逐位比较高度。GOG 绑定失败时使用原路径。
+- `TABMP_PROBE_CAPTURE_OVERLAP=1` 在工作线程采集外观时由协调线程编码位置、地图。首帧、少于 2,048 行及串行采集时保留原路径。日志中 `captureOwnerMs` 已计入位置和地图，不能再与分项相加。
+- `TABMP_PROBE_REMOTE_HITS=1` 在识别的 GOG 构建上，受伤和死亡的画面事件成功入队后，省去云端创建同一画面对象的开销。玩家端仍调用原版绘制函数。队列满、事件不支持或未进入视觉作用域时保留本机调用。可查看 `NATIVE EFFECTS` 的 `remoteDraws` 累计次数。
 
 原版火焰使用实体编号衍生的值决定哪一帧检查火伤。联机引擎把这种对象放在本地编号区，不同进程的本地编号可能不同。有结束帧的云端录制会把每团火首次判定的输入写到 `commands.bin` 旁的 `fire-clock.bin`。保留录制时请一起保留这个文件。它不含伤害结果，游戏仍自行计算火焰扩散、伤害和死亡。普通不限时房间和玩家端不会启用这项记录。
 
 用 `benchmark.py --native` 回放时，工具会复制这份文件。查看引擎日志中的 `FIRE CLOCK`。有记录时应见 `reference=True`，并且 `entries` 与 `replayed` 一致。相同首帧、起火时间和位置的火焰按出现顺序配对。文件截断、格式错误、漏用或无法配对都视为失败。没有这份文件的旧录制继续使用本次进程的原版调度，不能追溯还原当初的值。回放输出目录中生成的文件只对应这次重演，不能直接补进原录制。
 
-在四工作线程的独立测试中，`TABMP_PROBE_BATCH_ROUTES=audit` 会并行试算一批指向同一目标的长路线，实际游戏仍使用串行搜索。每条候选路线通过原版缓存检查后，工具逐点比对坐标、前驱和最终启发值。查找 `NATIVE ROUTES`，其中 `searched` 是试算数，`accepted` 是实际用到的候选数，`stale` 是输入变化后放弃的候选数，`errors` 是异常或比对错误数。没有有效样本或检查失败时，本轮审计不通过。审计会重复搜索，不能用于测速。`TABMP_PROBE_BATCH_ROUTES=1` 才使用通过输入复核的预取结果。取消该环境变量即可使用原有串行寻路。
+在独立测试中，`TABMP_PROBE_BATCH_ROUTES=audit` 会并行试算一批候选路线，实际游戏仍使用串行搜索。每条候选路线通过原版缓存检查后，工具逐点比对坐标、前驱和最终启发值。查找 `NATIVE ROUTES`，其中 `searched` 是试算数，`accepted` 是实际用到的候选数，`stale` 是输入变化后放弃的候选数，`errors` 是异常或比对错误数。没有有效样本或检查失败时，本轮审计不通过。审计会重复搜索，不能用于测速。`TABMP_PROBE_BATCH_ROUTES=1` 才使用通过输入复核的预取结果。取消该环境变量即可使用原有串行寻路。
+
+带 `--paced --room-timing` 并通过校验的回放会输出 `ROLLING` 行。跳过最初 30 帧，每次移动一帧，按实际完成时间计算连续 20、100、300 帧的速度。查看最慢值 `slowest_actual_tps`、区间 `start_tick` 至 `end_tick` 和低于 20 TPS 的窗口数 `below_20_tps`。窗口相互重叠，同一次卡顿可能影响多个窗口。样本不足时会标明 `insufficient`。
 
 同一份离线录制偶尔会在不同帧停止。要区分全局计数和实体状态的变化，可在源码目录执行下面的只读检查。两个参数分别指向含有 `hashes.bin` 和 `globals.bin` 的录制目录及回放目录。
 
@@ -520,7 +530,7 @@ python3 -B benchmark.py "$game" "$source_dir" "$results" --workers 2
 python3 -B benchmark.py "$game" "$source_dir" "$results" --workers 2 --paced
 ```
 
-要复测 v4.4.6 四核自动档，请先在隔离测试进程中设置以下参数，再根据录制类型选择回放命令。
+要复测 v4.4.7 四核自动档，请先在隔离测试进程中设置以下参数，再根据录制类型选择回放命令。
 
 ```bash
 export COMPlus_gcConcurrent=0 TABMP_CLOUD_NO_NGEN=1 TABMP_PROBE_COVERAGE=1
@@ -528,6 +538,8 @@ export TABMP_PROBE_ELASTIC=1 TABMP_PROBE_SPIN_US=2000 TABMP_PROBE_COORD_US=500
 export TABMP_PROBE_BATCH_ROUTES=1 TABMP_PROBE_ROUTE_HEAP=1 TABMP_PROBE_GEOMETRY=1
 export TABMP_PROBE_HANDLER_KEYS=1 TABMP_PROBE_LOCAL_MERGE=1 TABMP_PROBE_RESEED=1
 export TABMP_PROBE_SHORT_CHECK=1 TABMP_PROBE_CLASSIFY=1 TABMP_PROBE_SHARED_COORD_US=5000
+export TABMP_PROBE_MIXED_ROUTES=1 TABMP_PROBE_ROUTE_DEDUP=1 TABMP_PROBE_PLAIN_READ=1
+export TABMP_PROBE_CAPTURE_OVERLAP=1 TABMP_PROBE_REMOTE_HITS=1
 ```
 
 普通录制使用以下命令。

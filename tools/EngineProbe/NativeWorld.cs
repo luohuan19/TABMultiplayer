@@ -20,6 +20,7 @@ namespace TABMP.MP;
 // from the scene. The separate browser reader never receives this stream.
 internal sealed partial class NativeWorld
 {
+    internal const string CloudBuild = "4.4.7";
     internal const int Version = 0x48564154; // TAV revision 17, structure and unit cues
     const int Lifetime = 1, Shape = 2, Appearance = 4, Queue = 8;
     const int MaxRaw = 16 * 1024 * 1024;
@@ -95,6 +96,11 @@ internal sealed partial class NativeWorld
     // or stream writes happen on those workers.
     const int Block = 256;
     readonly Action<int> captureBlock;
+    readonly Action captureOwner;
+    readonly MemoryStream staged;
+    readonly BinaryWriter stageWriter;
+    Checksum.Snapshot captureState;
+    long ownerWork, ownerFrames;
     readonly bool sparse = Environment.GetEnvironmentVariable("TABMP_PROBE_SPARSE_CAPTURE") != "0";
     int[] candidates = Array.Empty<int>(), candidateEnds = Array.Empty<int>();
     Actor[] sampleActors;
@@ -205,6 +211,12 @@ internal sealed partial class NativeWorld
         this.game = game;
         this.source = source;
         if (source) frameWriter = new BinaryWriter(output, Encoding.UTF8, true);
+        if (source && Environment.GetEnvironmentVariable("TABMP_PROBE_CAPTURE_OVERLAP") == "1")
+        {
+            captureOwner = WriteDuringCapture;
+            staged = new MemoryStream(8192);
+            stageWriter = new BinaryWriter(staged, Encoding.UTF8, true);
+        }
         scene = DXScene.Current;
         physics = DXPhysicWorld.Iteration;
         if (source == ReplayClock.NativeSeat || !ReplayClock.Native || !Session.LockstepRunning ||
@@ -337,6 +349,7 @@ internal sealed partial class NativeWorld
         $"modelsMs={Millis(modelWork):F1} worldMs={Millis(mapWork):F1} packMs={Millis(packWork):F1}" +
         (source ? $" mergeMs={Millis(mergeWork):F1} captureMs={Millis(captureWork):F1} emitMs={Millis(emitWork):F1}" : "") +
         $" rowBytes={rowBytes} colonyBytes={colonyBytes} modelBytes={modelBytes} gridBytes={gridBytes}" +
+        (captureOwner != null ? $" captureOwnerFrames={ownerFrames} captureOwnerMs={Millis(ownerWork):F1}" : "") +
         (source ? "" : $" stableFrames={stableFrames} reusedPoses={reusedPoses}") + ahead?.Stats;
 
     // Measure the four uncompressed sections, including the clock in rows.
@@ -416,6 +429,23 @@ internal sealed partial class NativeWorld
         return frameWriter;
     }
 
+    // Runs only on the publishing thread, after all world callbacks and
+    // before the worker fence. Motion reads pooled rows, never actors.
+    // Grid samples the three live planes into its private deltas. Its only
+    // engine write (acknowledging minimap upload) stays after publication.
+    void WriteDuringCapture()
+    {
+        long start = Stopwatch.GetTimestamp();
+        motion.WriteFramed(frameWriter, projected ?? Checksum.Get(sampleTick - 1), captureState);
+        long rows = Stopwatch.GetTimestamp();
+        grid.Write(stageWriter, sampleTick);
+        long end = Stopwatch.GetTimestamp();
+        poseWork += rows - start;
+        mapWork += end - rows;
+        ownerWork += end - start;
+        ownerFrames++;
+    }
+
     internal byte[] Write(long tick, ulong hash, byte[] standard = null, byte[] receipts = null)
     {
         if (standard == null && receipts != null) throw new InvalidDataException("Missing native frame prefix");
@@ -431,20 +461,21 @@ internal sealed partial class NativeWorld
         writer.Write(game.GameTime);
         writer.Write(game.IAIteration);
         writer.Write(SimContext.NextId);
-        motion.WriteFramed(writer, tick == 0 ? null : projected ?? Checksum.Get(tick - 1), state);
-        // A projected baseline must survive both the next delta and any
-        // rejoin in between. Recycle only our own buffer, after encoding.
-        var prior = projected;
-        projected = ReferenceEquals(state, simulation) ? null : state;
-        if (projected != null) scratch = prior?.Buf ?? Array.Empty<Checksum.Row>();
-        else if (prior != null && prior.Buf.Length > scratch.Length) scratch = prior.Buf;
+        bool parallel = state.Count >= 2048 && TilePhase.Threads > 1 && tick != 0 && !serialCapture;
+        bool overlap = parallel && captureOwner != null;
+        if (overlap) staged.SetLength(0);
+        else motion.WriteFramed(writer, tick == 0 ? null : projected ?? Checksum.Get(tick - 1), state);
         long rowEnd = output.Position, afterRows = Stopwatch.GetTimestamp();
         poseWork += afterRows - merged;
-        colony.Write(writer, tick);
-        mayors.Write(writer, tick);
-        effects.Write(writer, tick);
-        selection.Write(writer, tick);
-        warnings.Write(writer, tick);
+        // Keep callbacks ahead of visual reads, even on a terminal tick.
+        // In overlap mode stage the colony and grid in one reusable stream,
+        // then splice them around the ordered models in the original format.
+        var world = overlap ? stageWriter : writer;
+        colony.Write(world, tick);
+        mayors.Write(world, tick);
+        effects.Write(world, tick);
+        selection.Write(world, tick);
+        warnings.Write(world, tick);
         long colonyEnd = output.Position, afterWorld = Stopwatch.GetTimestamp();
         mapWork += afterWorld - afterRows;
         sampleCount = state.Count;
@@ -455,13 +486,38 @@ internal sealed partial class NativeWorld
             candidates = new int[(blocks + 1) * Block];
             candidateEnds = new int[blocks + 1];
         }
-        if (sampleCount >= 2048 && TilePhase.Threads > 1 && tick != 0 && !serialCapture)
+        int prefix = 0;
+        long ownerBefore = ownerWork;
+        if (overlap)
+        {
+            prefix = checked((int)staged.Position);
+            captureState = state;
+            try
+            {
+                TilePhase.ParallelFor(blocks, captureBlock, TilePhase.Threads, TilePhase.WaitPhase.Capture,
+                    captureOwner: captureOwner);
+            }
+            finally { captureState = null; }
+            rowEnd = output.Position;
+            writer.Write(staged.GetBuffer(), 0, prefix);
+            colonyEnd = output.Position;
+        }
+        else if (parallel)
             TilePhase.ParallelFor(blocks, captureBlock, TilePhase.Threads, TilePhase.WaitPhase.Capture);
         else
             for (int b = 0; b < blocks; b++) CaptureBlock(b);
 
+        // A projected baseline must survive both the next delta and any
+        // rejoin in between. Recycle only our own buffer, after encoding.
+        var prior = projected;
+        projected = ReferenceEquals(state, simulation) ? null : state;
+        if (projected != null) scratch = prior?.Buf ?? Array.Empty<Checksum.Row>();
+        else if (prior != null && prior.Buf.Length > scratch.Length) scratch = prior.Buf;
         long afterCapture = Stopwatch.GetTimestamp();
-        captureWork += afterCapture - afterWorld;
+        // Count only exposed capture time. Owner work is already charged
+        // to positions and world, even when workers finish before the owner.
+        long exposed = afterCapture - afterWorld - (ownerWork - ownerBefore);
+        captureWork += exposed;
         int priorRow = -1;
         // Gaps are measured against the last *transmitted* row, including
         // empty runs and candidates whose command queue did not change.
@@ -495,9 +551,10 @@ internal sealed partial class NativeWorld
         }
         writer.Write((byte)0);
         long modelEnd = output.Position, afterModels = Stopwatch.GetTimestamp();
-        modelWork += (merged - since) + (afterModels - afterWorld);
+        modelWork += (merged - since) + exposed + (afterModels - afterCapture);
         emitWork += afterModels - afterCapture;
-        grid.Write(writer, tick);
+        if (overlap) writer.Write(staged.GetBuffer(), prefix, checked((int)staged.Position) - prefix);
+        else grid.Write(writer, tick);
         supply.Write(writer, tick);
         garrison.Write(writer);
         events.Write(writer, tick);
