@@ -363,6 +363,13 @@ public sealed partial class Session
         }
         if (fpsLimit != 0) limiter = new SeatFrameLimiter(fpsLimit);
         var loaded = Checksum.Take(-1);
+        if (ReplayClock.NativeSeat && NativeColony.RestoreOpening(_recDir))
+        {
+            File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded-local.bin"), Checksum.Serialize(loaded));
+            ulong local = loaded.Hash;
+            loaded = Checksum.Take(-1);
+            Log.Info($"SEAT OPENING local={local:X16} restored={loaded.Hash:X16}");
+        }
         File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
         Action<long, byte[], int, bool> prefetch = null;
         if (ReplayClock.NativeSeat)

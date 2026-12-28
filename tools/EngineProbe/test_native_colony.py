@@ -9,6 +9,21 @@ import prepare_end
 
 
 class NativeColonyTests(TestCase):
+    def test_opening_before_world_verification(self):
+        here = Path(__file__).resolve().parent
+        server = (here / 'AuthorityProbe.cs').read_text()
+        seat = (here / 'DesktopSeat.cs').read_text()
+        publish = 'if (PlayerRoom && ReplayClock.Native) NativeColony.PublishOpening(_recDir);'
+        self.assertLess(server.index('Checksum.Take(-1)'), server.index(publish))
+        self.assertLess(server.index(publish), server.index('StartingWorld(loaded)'))
+        self.assertIn('if (ReplayClock.NativeSeat && NativeColony.RestoreOpening(_recDir))', seat)
+        names = ['var loaded = Checksum.Take(-1)', 'NativeColony.RestoreOpening(_recDir)',
+                 '"probe-loaded-local.bin"', 'loaded = Checksum.Take(-1)', '"probe-loaded.bin"',
+                 'StartingWorld(loaded)']
+        position = 0
+        for name in names:
+            position = seat.index(name, position) + len(name)
+
     def test_visibility_switches_in_name_maps(self):
         mod = Path(__file__).resolve().parents[2] / 'mod' / 'TABMP.LS2'
         for suffix in ('', '.steam'):
@@ -38,6 +53,11 @@ class NativeColonyTests(TestCase):
 
     @skipUnless(shutil.which('dotnet'), 'Requires a .NET SDK')
     def test_colony_stream(self):
+        import authority
+        import room
+        from uuid import UUID
+        from zipfile import ZipFile
+
         with TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copyfile(Path(__file__).with_name('NativeColony.cs'), root / 'NativeColony.cs')
@@ -49,6 +69,21 @@ class NativeColonyTests(TestCase):
                 '<OutputType>Exe</OutputType><AllowUnsafeBlocks>true</AllowUnsafeBlocks>'
                 '<NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
             subprocess.run(['dotnet', 'run', '--configuration', 'Release'], cwd=root, check=True, timeout=90)
+            # Carry the C# harness's actual opening through the production
+            # five-seat ZIP writer. No new entry or source save mutation.
+            prepared = root / 'prepared'
+            world = root / 'world-0'
+            for name in authority.START:
+                if name != 'header.txt':
+                    (world / name).write_bytes(name.encode())
+            for i in range(1, 6):
+                (root / f'seat-{i}.txt').write_text(f'34567\n{UUID(int=i)}\n')
+            _, seats = room.publish_seats(root, world, 5, 450)
+            for i in range(1, 6):
+                with ZipFile(seats / f'seat-{i}.zip') as archive:
+                    self.assertCountEqual(archive.namelist(), [*authority.START, 'seat.txt'])
+                    self.assertEqual(archive.read('header.txt'), (world / 'header.txt').read_bytes())
+            self.assertNotIn(b'nativeopening=', (prepared / 'header.txt').read_bytes())
 
 
 HARNESS = r'''
@@ -287,8 +322,56 @@ static class Program
         Check(client.dictionary_2.OrderBy(p => p.Key).SequenceEqual(server.dictionary_2.OrderBy(p => p.Key)));
         Check(client.dictionary_7.OrderBy(p => p.Key).SequenceEqual(server.dictionary_7.OrderBy(p => p.Key)));
     }
+    static void TestOpening()
+    {
+        var source = Directory.CreateDirectory("prepared");
+        var world = Directory.CreateDirectory("world-0");
+        var seat = Directory.CreateDirectory("seat");
+        string Header(DirectoryInfo d) => Path.Combine(d.FullName, "header.txt");
+        var original = "seed=BBAA\r\nnativepower=NPG1\r\nmap=中文\r\n";
+        File.WriteAllText(Header(source), original);
+        File.Copy(Header(source), Header(world));
+        var host = new Level(1) { int_10=3467, int_33=1080, int_34=62, int_6=7 };
+        var view = new Level(1) { int_10=3466, int_33=1082, int_34=64, int_6=94 };
+        view.Select();
+        Check(!NativeColony.RestoreOpening(source.FullName));
+        void Unchanged() => Check(view.int_10==3466 && view.int_33==1082 && view.int_34==64 && view.int_6==94);
+        Unchanged();
+        host.Select();
+        Reject(() => NativeColony.PublishOpening(source.FullName));
+        NativeColony.PublishOpening(world.FullName);
+        var expected = original + "nativeopening=1,3467,1080,62\r\n";
+        Check(File.ReadAllText(Header(world)) == expected && File.ReadAllText(Header(source)) == original);
+        Check(host.int_10==3467 && host.int_33==1080 && host.int_34==62 && host.int_6==7);
+        File.Copy(Header(world), Header(seat));
+        view.Select();
+        foreach (string bad in new[] { "2,3467,1080,62", "1,3467,1080", "1,3467,1080,62,1",
+            "1,3467,1080,2147483648", "1,3467,1080,-", "1,3467,1080,1.5", "1,3467,1080,+62",
+            "1,3467,1080,62\nnativeopening=1,0,0,0", "" })
+        {
+            File.WriteAllText(Header(seat), original + "nativeopening=" + bad);
+            Reject(() => NativeColony.RestoreOpening(seat.FullName));
+            Unchanged();
+        }
+        File.WriteAllText(Header(seat), expected);
+        for (int i=0; i<5; i++)
+        {
+            view.int_34 = 59 + i;
+            view.int_33 = 1077 + i;
+            Check(NativeColony.RestoreOpening(seat.FullName) && view.int_10==3467 &&
+                  view.int_33==1080 && view.int_34==62 && view.int_6==94);
+        }
+        Check(File.ReadAllText(Header(seat)) == expected);
+        host.Select();
+        host.int_34 = -2;
+        NativeColony.PublishOpening(world.FullName);
+        Check(File.ReadAllText(Header(world)) == original + "nativeopening=1,3467,1080,-2\r\n");
+        view.Select();
+        Check(NativeColony.RestoreOpening(world.FullName) && view.int_34==-2 && view.int_6==94);
+    }
     static void Main()
     {
+        TestOpening();
         TestDecision();
         TestCells();
         TestGrid();

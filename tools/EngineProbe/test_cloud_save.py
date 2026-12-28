@@ -29,26 +29,38 @@ def harness():
     scan = (part(checksum, 'public struct Row', 'private static readonly Dictionary<Type, int>') +
             part(checksum, 'public static Snapshot Take(long tick)', '/// <summary>\n\t/// The globals, in a fixed order') +
             part(checksum, 'public static Snapshot Get(long tick)', 'public static Snapshot Deserialize('))
+    election = (HERE / 'RoomMayors.cs').read_text(encoding='utf-8')
+    election = election[election.index('    NetCommand WaitMayor('):election.index('    internal void RoomBetweenTicks(')]
     return (HARNESS.replace('// SAVE_PAIR', extensions + '\n' + source[start:end])
+            .replace('// WAIT_MAYOR', election)
             .replace('// CHECKSUM', scan))
 
 
+@skipUnless(shutil.which('dotnet'), 'Requires a .NET SDK')
 class CloudSaveTest(TestCase):
-    @skipUnless(shutil.which('dotnet'), 'Requires a .NET SDK')
     def test_failure_keeps_original_and_previous_revisions(self):
+        self.run_fixture()
+
+    def test_five_seat_ballot_rejoin_save_and_empty_finish(self):
+        self.run_fixture('lifecycle')
+
+    def test_empty_ballot_close_requires_published_acknowledgement(self):
+        self.run_fixture('abandon')
+
+    def run_fixture(self, *args):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             cloud = root / 'cloud'
             cloud.mkdir()
-            shutil.copyfile(HERE / 'CloudSave.cs', root / 'CloudSave.cs')
-            shutil.copyfile(HERE / 'ViewDelta.cs', root / 'ViewDelta.cs')
+            for name in ('CloudSave.cs', 'ViewDelta.cs', 'NativeRecovery.cs', 'MayorBallot.cs'):
+                shutil.copyfile(HERE / name, root / name)
             (root / 'Program.cs').write_text(harness(), encoding='utf-8')
             (root / 'Test.csproj').write_text(
                 '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
                 '<OutputType>Exe</OutputType><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
             (root / 'NuGet.Config').write_text(
                 '<configuration><packageSources><clear/></packageSources></configuration>')
-            subprocess.run(['dotnet', 'run', '-c', 'Release'], check=True, timeout=90, cwd=root,
+            subprocess.run(['dotnet', 'run', '-c', 'Release', '--', *args], check=True, timeout=90, cwd=root,
                            env=dict(os.environ, TABMP_CLOUD_STORAGE=str(cloud)))
 
 
@@ -62,7 +74,12 @@ using System.Linq;
 using System.Threading;
 using DXVision;
 using TABMP.Sim;
+using TABMP.Net;
+using Peer = TABMP.MP.AuthorityWire.Peer;
 
+namespace TABMP.Net {
+    class NetCommand { public int Player; public ushort Kind; public uint Seq; public byte[] Data; }
+}
 namespace DXVision {
     class DXGame { public static DXGame Current = new(); public bool Paused; }
     class DXEntity {
@@ -80,7 +97,8 @@ namespace TABMP.Sim {
     static class TilePhase { public static int Threads => 0; }
     static class Driver {
         public static bool InTick => false;
-        public const long TicksRun = 42, DeferredRanFor = 42;
+        public static long TicksRun = 42;
+        public static long DeferredRanFor => TicksRun;
         public static void SettlePhysics() { }
     }
     static class Checksum {
@@ -96,8 +114,13 @@ namespace TABMP.Sim {
     }
 }
 namespace TABMP.MP {
+    enum CmdKind { ChooseMayor = 3 }
     static class AuthorityWire {
-        public const int Window = 90;
+        public const int Window = 90, RoomMs = 600000, MaxPlayers = 6;
+        public static bool ValidMayor(byte[] data, out int round) {
+            round = 1;
+            return data.Length == 1 && data[0] <= 1;
+        }
         public class Peer {
             public static int Pulses;
             public static Action OnPause;
@@ -106,6 +129,11 @@ namespace TABMP.MP {
             public bool Reconnecting;
             public long VerifiedTick = 41;
             public bool WaitingForDisplay;
+            public NetCommand Vote;
+            public int Active, Voted;
+            public NetCommand TakeVote() { var next = Vote; Vote = null; return next; }
+            public void RejectMayorVote() => throw new Exception("unexpected vote rejection");
+            public void VoteHeartbeat(int round, int voted, int active) { Active = active; Voted = voted; }
             public void SaveHeartbeat(bool paused=false, bool manual=false, bool waitingForDisplay=false) {
                 if (Failure != null) return;
                 WaitingForDisplay = waitingForDisplay;
@@ -114,10 +142,39 @@ namespace TABMP.MP {
             }
         }
     }
-    class Social { public void Pump() {} }
+    class Social { public Action Next; public void Pump() => Next?.Invoke(); }
+    class World {
+        public long PublishedTick => Driver.TicksRun - 1;
+        public ulong PublishedHash => 42;
+        public byte[] Checkpoint() => new byte[] { 1 };
+    }
+    class NativeReturns {
+        public bool Pending, Closing, Closed;
+        public string LastFailure => null;
+        public Action<bool, byte[], int> Returned;
+        public int Apply(long tick, ulong hash, uint seq, Func<byte[]> checkpoint, bool paused, byte[] candidates, int voted) {
+            Pending = false;
+            Returned(paused, candidates, voted);
+            return 1;
+        }
+        public void SetLobbyExpired(bool expired) {}
+        public bool TryCloseEmpty() => Closed = true;
+        public bool TryBeginEmptySave() => !Pending && !Closed && !Closing && (Closing = true);
+        public void EndEmptySave(bool saved) { Closed = saved; Closing = false; }
+    }
     static class Ownership { public static bool On => false; public static ulong Hash => 0; }
     static class Colonies { public static bool On => false; public static ulong ExtraHash() => 0; }
-    static class Mayors { public static int RoomRound => 0; public static bool CanCheckpoint => true; }
+    static class ReplayClock { public static bool Native => true; }
+    static class NativeEvents {
+        public static (int, int) Counts;
+        public static void ElectionResult(int first, int second) => Counts = (first, second);
+    }
+    static class Mayors {
+        public static int RoomRound;
+        public static bool CanCheckpoint => RoomRound == 0;
+        public static byte[] RoomChoice(int i) => new[] { (byte)i };
+        public static MayorBallot OpenBallot() => new MayorBallot(RoomChoice(0), RoomChoice(1));
+    }
     static class EndGame { public static bool Active => false; }
     static class Log {
         public static int Failures;
@@ -140,13 +197,12 @@ namespace TABMP.MP {
         bool PlayerRoom => true;
         bool Replaying => true;
         bool Coop => false;
-        object nativeReturns;
-        Social nativeSocial => null;
-        string emptyMarker => null;
-        void ApplyReturns(bool paused) {}
-        void ClearEmptyMarker() {}
+        readonly Social nativeSocial = new();
+        readonly World nativeWorld = new();
+        class VoteAbandoned : OperationCanceledException {}
+        // WAIT_MAYOR
         static class Lock {
-            public static long NextTick => 42;
+            public static long NextTick => Driver.TicksRun;
             public static bool CanRun(long t) => false;
         }
         internal static string SaveDir() => Path.Combine(CloudDirectory, "input");
@@ -160,7 +216,7 @@ namespace TABMP.MP {
             finally { Check(game.Paused == paused && clock.IsRunning, "lost pause or clock"); }
         }
         static void Check(bool ok, string name) { if (!ok) throw new Exception(name); }
-        static void Main() {
+        static void Main(string[] args) {
             Check(!Directory.EnumerateFileSystemEntries(CloudDirectory).Any(), "expected isolated fixture");
             var session = new Session();
             Directory.CreateDirectory(SaveDir());
@@ -188,6 +244,139 @@ namespace TABMP.MP {
             G.Writing = () => Output("previous", true);
             Check(session.Save(false) && File.ReadAllText(Pair(old)) == "previous", "first save");
             Original();
+            if (args.Contains("lifecycle") || args.Contains("abandon")) {
+                string Marker(string name) => Path.Combine(root, name);
+                string Read(string name) => File.ReadAllText(Marker(name));
+                bool Exists(string name) => File.Exists(Marker(name));
+                var seats = Enumerable.Range(0, 5).Select(i => new Peer()).ToArray();
+                var returns = session.nativeReturns = new NativeReturns();
+                var clock = Stopwatch.StartNew();
+                void Disconnect() { foreach (var p in seats) p.Failure = "gone"; }
+                void Vote(int index, int choice) => seats[index].Vote = new NetCommand {
+                    Player = index + 1, Kind = (ushort)CmdKind.ChooseMayor, Data = Mayors.RoomChoice(choice)
+                };
+                // A save racing the ballot must fail without replacing the last good pair.
+                Mayors.RoomRound = 1;
+                string race = Request();
+                G.Writing = () => throw new Exception("native save during vote");
+                Vote(0, 1); Vote(4, 0);
+                int step = 0, attempts = 0;
+                string first = null;
+                returns.Returned = (held, offer, mask) => {
+                    Check(!held && offer[0] == 0 && mask == 17, "lost the vote offer or retained choices");
+                    seats[0] = new Peer { VerifiedTick = -1 };
+                    if (++attempts == 2) {
+                        seats[1] = new Peer(); seats[2] = new Peer();
+                        Vote(0, 0); Vote(1, 0); Vote(2, 1);
+                    }
+                };
+                if (args.Contains("abandon")) {
+                    Directory.CreateDirectory(Marker("abandoned.tmp"));
+                    session.nativeSocial.Next = () => {
+                        switch (++step) {
+                            case 1: Disconnect(); break;
+                            case 2:
+                                File.WriteAllText(Marker("abandon.request"), Read("voting.empty"));
+                                break;
+                            case 3:
+                                Check(!returns.Closing && !returns.Closed && !Exists("abandoned") &&
+                                      !Exists("abandon.request"), "lost room on failed discard confirmation");
+                                Directory.Delete(Marker("abandoned.tmp"));
+                                File.WriteAllText(Marker("abandon.request"), Read("voting.empty"));
+                                break;
+                            default: throw new Exception("discard not acknowledged");
+                        }
+                    };
+                    try { session.WaitMayor(seats, 42); throw new Exception("forced a mayor choice"); }
+                    catch (VoteAbandoned) {}
+                    Check(step == 3 && returns.Closed && !returns.Closing && Read("abandoned") == "1" &&
+                          !Exists("voting") && !Exists("voting.empty") && !Exists("finished") &&
+                          Read("latest") == old && File.ReadAllText(Pair(old)) == "previous", "unsafe discard");
+                    Original();
+                    return;
+                }
+                // Drive the real election loop deterministically between polls.
+                Directory.CreateDirectory(Marker("voting.tmp"));
+                session.nativeSocial.Next = () => {
+                    Check(Read("save.failed") == race && Read("latest") == old &&
+                          !Exists("save.request"), "incorrect ballot save policy");
+                    switch (++step) {
+                        case 1:
+                            Directory.Delete(Marker("voting.tmp"));
+                            break;
+                        case 2:
+                            Check(seats[0].Voted == 17 && seats[0].Active == 31, "missing first votes");
+                            Disconnect();
+                            Directory.CreateDirectory(Marker("voting.empty.tmp"));
+                            break;
+                        case 3:
+                            // A transient marker error must not end a live election.
+                            Directory.Delete(Marker("voting.empty.tmp"));
+                            break;
+                        case 4:
+                            if ((!Exists("voting") || !Exists("voting.empty")) && clock.ElapsedMilliseconds < 5000)
+                            { step--; break; }
+                            Check(Read("voting") == "1", "lost ballot marker");
+                            first = Read("voting.empty");
+                            returns.Pending = true;
+                            break;
+                        case 5: break;
+                        case 6:
+                            Check(!Exists("voting.empty") && seats[0].Voted == 1 &&
+                                  seats[0].VerifiedTick < 0, "unverified seat resumed or lost vote");
+                            Disconnect();
+                            break;
+                        case 7:
+                            Check(Read("voting.empty") != first, "reused earlier vacancy");
+                            File.WriteAllText(Marker("abandon.request"), first);
+                            break;
+                        case 8:
+                            Check(!returns.Closed && !Exists("abandon.request"), "stale abandonment");
+                            returns.Pending = true;
+                            break;
+                        case 9: seats[0].VerifiedTick = 41; break;
+                        default: throw new Exception("election stuck");
+                    }
+                };
+                var choice = session.WaitMayor(seats, 42);
+                Check(step == 9 && choice.Data[0] == 1 && NativeEvents.Counts == (1, 2) &&
+                      !Exists("voting") && !Exists("voting.empty") && !Exists("abandoned"), "wrong election");
+                session.nativeSocial.Next = null;
+                Mayors.RoomRound = 0;
+                Driver.TicksRun++;
+                Disconnect();
+                // Save while empty, then return to the original manual pause.
+                File.WriteAllText(Marker("pause.request"), "1");
+                string live = Request();
+                G.Writing = () => {
+                    Check(Exists("waiting.empty") && !clock.IsRunning, "advanced an empty room");
+                    Output("mid", true);
+                    returns.Pending = true;
+                };
+                returns.Returned = (held, offer, mask) => {
+                    Check(held && offer == null && mask == 0 && Read("latest") == live, "stale return metadata");
+                    seats[0] = new Peer { VerifiedTick = 42 };
+                };
+                Peer.OnPause = () => {
+                    Check(Exists("paused") && !Exists("waiting.empty"), "lost manual pause");
+                    File.Delete(Marker("pause.request"));
+                };
+                Check(!session.WaitEmptyRoom(session.game, 43, seats, clock) && clock.IsRunning &&
+                      !Exists("paused") && !Exists("finished"), "forced finish on live save");
+                Original();
+                // Host closes from outside the game after all five leave again.
+                Disconnect();
+                File.WriteAllText(Marker("finish.request"), "1");
+                G.Writing = () => { Check(returns.Closing, "unreserved close"); Output("end", true); };
+                Check(session.WaitEmptyRoom(session.game, 43, seats, clock) && session.closedEmpty &&
+                      returns.Closed && clock.IsRunning && !Exists("waiting.empty") &&
+                      Read("latest") == Read("finished") && File.ReadAllText(Pair(Read("finished"))) == "end" &&
+                      File.ReadAllText(Pair(live)) == "mid" && File.ReadAllText(Pair(old)) == "previous",
+                      "final save overwrote a previous revision");
+                Original();
+                Console.WriteLine("Five-seat ballot, empty return, save and finish passed");
+                return;
+            }
             session.game.Paused = true;
             G.Writing = () => Output("partial", false);
             string next = Request();
@@ -360,7 +549,7 @@ namespace TABMP.MP {
 
             // The host can click finish during the last transport's recovery.
             // Expiry must keep the same request for the empty-room path.
-            session.nativeReturns = new object();
+            session.nativeReturns = new NativeReturns();
             var disconnected = new AuthorityWire.Peer { Reconnecting = true };
             int holds = writes = 0;
             G.Writing = () => { writes++; Output("closing", true); };

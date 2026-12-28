@@ -73,7 +73,10 @@ namespace TABMP.MP {
         public static (int, int) Counts;
         public static void ElectionResult(int first, int second) => Counts = (first, second);
     }
-    static class Log { public static void Info(string line) {} }
+    static class Log {
+        public static void Info(string line) {}
+        public static void Warn(string line) => throw new Exception(line);
+    }
     class Session {
         class Stopwatch {
             public static Stopwatch StartNew() => new Stopwatch();

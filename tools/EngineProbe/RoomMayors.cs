@@ -134,19 +134,34 @@ public sealed partial class Session
     {
         if (string.IsNullOrEmpty(CloudDirectory)) return CollectMayor(peers, tick);
         string flag = Path.Combine(CloudDirectory, "voting");
-        Mark(flag, "1");
-        try { return CollectMayor(peers, tick); }
+        // Management UI failures must not interrupt an in-memory election.
+        // Retry alongside the usual polls without blocking votes or returns.
+        long nextMark = 0;
+        void Publish(long now)
+        {
+            if (now >= nextMark) nextMark = TryControlMarker(flag, "1") ? long.MaxValue : now + 1000;
+        }
+        try { return CollectMayor(peers, tick, Publish); }
         finally
         {
-            File.Delete(flag);
+            ClearVoteMarker(flag);
             ClearEmptyBallot();
+        }
+    }
+
+    static void ClearVoteMarker(string path)
+    {
+        try { File.Delete(path); }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        {
+            Log.Warn($"AUTH MAYOR cannot remove {Path.GetFileName(path)}: {ex.GetType().Name}");
         }
     }
 
     static void ClearEmptyBallot()
     {
-        File.Delete(Path.Combine(CloudDirectory, "voting.empty"));
-        File.Delete(Path.Combine(CloudDirectory, "abandon.request"));
+        ClearVoteMarker(Path.Combine(CloudDirectory, "voting.empty"));
+        ClearVoteMarker(Path.Combine(CloudDirectory, "abandon.request"));
     }
 
     // A partially decided election is not a valid native save boundary.
@@ -158,31 +173,37 @@ public sealed partial class Session
         if (interval == null)
         {
             ClearEmptyBallot();
-            interval = Guid.NewGuid().ToString("N");
-            Mark(Path.Combine(CloudDirectory, "voting.empty"), interval);
+            string fresh = Guid.NewGuid().ToString("N");
+            Mark(Path.Combine(CloudDirectory, "voting.empty"), fresh);
+            interval = fresh;
         }
         if (!File.Exists(request)) return;
         bool current = File.ReadAllText(request, MarkerEncoding) == interval;
         File.Delete(request);
-        if (current && nativeReturns.TryCloseEmpty())
+        // Reserve the empty room exactly as for a final save. If publishing
+        // the owner's confirmation fails, let players reclaim their seats.
+        if (current && nativeReturns.TryBeginEmptySave())
         {
-            Mark(Path.Combine(CloudDirectory, "abandoned"), "1");
-            throw new VoteAbandoned();
+            bool published = false;
+            try { published = TryControlMarker(Path.Combine(CloudDirectory, "abandoned"), "1"); }
+            finally { nativeReturns.EndEmptySave(published); }
+            if (published) throw new VoteAbandoned();
         }
     }
 
-    NetCommand CollectMayor(AuthorityWire.Peer[] peers, long tick)
+    NetCommand CollectMayor(AuthorityWire.Peer[] peers, long tick, Action<long> publish = null)
     {
         var ballot = Mayors.OpenBallot();
         var elapsed = Stopwatch.StartNew();
         int lastActive = 0, lastVotes = -1;
-        long nextUpdate = 0, emptySince = -1, nextCheck = 0;
+        long nextUpdate = 0, emptySince = -1, nextCheck = 0, nextVacancy = 0;
         string interval = null;
         Log.Info($"AUTH MAYOR open round={ballot.Round} before={tick}");
         while (true)
         {
             if (elapsed.ElapsedMilliseconds >= nextCheck)
             {
+                publish?.Invoke(elapsed.ElapsedMilliseconds);
                 RejectVoteSave();
                 nextCheck = elapsed.ElapsedMilliseconds + 200;
             }
@@ -213,7 +234,17 @@ public sealed partial class Session
                 if (emptySince < 0) emptySince = elapsed.ElapsedMilliseconds;
                 if (nativeReturns != null && !string.IsNullOrEmpty(CloudDirectory))
                 {
-                    if (peers.All(peer => peer.Failure != null)) EmptyBallot(ref interval);
+                    if (elapsed.ElapsedMilliseconds >= nextVacancy && peers.All(peer => peer.Failure != null))
+                    {
+                        try { EmptyBallot(ref interval); }
+                        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                        {
+                            // Never act on an old discard request after a failed read or cleanup.
+                            interval = null;
+                            nextVacancy = elapsed.ElapsedMilliseconds + 1000;
+                            Log.Warn("AUTH MAYOR cannot publish empty ballot: " + ex.GetType().Name);
+                        }
+                    }
                 }
                 else if (nativeReturns == null || elapsed.ElapsedMilliseconds - emptySince >= EmptyGraceMs)
                     throw new IOException("All voters disconnected");
@@ -226,6 +257,7 @@ public sealed partial class Session
                 interval = null;
             }
             emptySince = -1;
+            nextVacancy = 0;
             var winner = canDecide ? ballot.Decide(active, () => new Random().Next(2)) : null;
             if (winner != null)
             {

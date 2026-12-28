@@ -36,6 +36,9 @@ public sealed partial class Session
         string room = Path.GetDirectoryName(_recDir);
         var loaded = Checksum.Take(-1);
         File.WriteAllBytes(Path.Combine(_runDir, "probe-loaded.bin"), Checksum.Serialize(loaded));
+        // Publish only the running authority's own values, before hashing
+        // the five files and before any admission ticket can be issued.
+        if (PlayerRoom && ReplayClock.Native) NativeColony.PublishOpening(_recDir);
         byte[] initial = StartingWorld(loaded);
         if (ReplayClock.Native) nativeWorld = new NativeWorld(game, loaded, true);
         Log.Info($"AUTH READY slot={slot} players={players} start={loaded.Hash:X16}");

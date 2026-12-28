@@ -100,7 +100,7 @@ class CloudHostTest(TestCase):
         self.cloud.mkdir(parents=True)
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tools) + ':' + os.environ['PATH'])
         shutil.copyfile(HERE / 'cloud_archive.py', self.tools / 'cloud_archive.py')
-        (self.tools / 'try-room-v431.sh').write_text('''
+        (self.tools / 'try-room-v432.sh').write_text('''
             if [[ -f cloud/$TABMP_CLOUD_ID/password ]]; then
                 stat -c "%a %s" "cloud/$TABMP_CLOUD_ID/password" > password-info
                 [[ $TABMP_CLOUD_PRIVATE == 1 && $# == 3 && ! -e cloud/$TABMP_CLOUD_ID/input/password ]] || exit 2
@@ -401,7 +401,7 @@ class CloudHostTest(TestCase):
             self.call('start', '2', bad, success=False)
         # A stand-in room must stay alive and retain its launch lock while
         # the original SSH session and all its foreground processes exit.
-        (self.tools / 'try-room-v431.sh').write_text('''
+        (self.tools / 'try-room-v432.sh').write_text('''
             [[ $1 == 2 && $2 == 0 && $3 == --public ]] || exit 1
             echo TABMP_READY
             for i in {1..100}; do
@@ -969,7 +969,7 @@ class CloudHostTest(TestCase):
                 ['bash', '-eu', '-c', options + 'printf %s "${remove_on_exit[@]}"'],
                 env=dict(self.env, cloud_id=cloud_id), cwd=self.root)
             self.assertEqual(flags, expected)
-        (self.tools / 'try-room-v431.sh').write_text('''
+        (self.tools / 'try-room-v432.sh').write_text('''
             echo "TABMP_PREP_WORLD $(cat cloud/$TABMP_CLOUD_ID/password)"
             echo 'TABMP_PREP_RUNTIME /private/path'
             echo 'TABMP_PREP_SHELL'
@@ -1009,7 +1009,7 @@ class CloudHostTest(TestCase):
         script = (HERE / 'try-room.sh').read_text()
         cleanup = script[script.index('cleanup() {'):script.index("trap 'exit 130' HUP INT TERM")]
         result = script[script.index('rc=0; wait "$pid"'):script.index('if [[ $rc == 0 && -n $cloud_id ]]')]
-        shutil.copyfile(HERE / 'cloud-host.sh', self.tools / 'cloud-host-v431.sh')
+        shutil.copyfile(HERE / 'cloud-host.sh', self.tools / 'cloud-host-v432.sh')
         start = '''
             set -euo pipefail
             d=$1; cloud_id=$2; c=$3; base=cloud/$2
@@ -1985,7 +1985,7 @@ class CloudHostTest(TestCase):
     def test_managed_start_refusals_never_publish_a_new_room(self):
         import fcntl
         self.call('new', data=GAME)
-        shutil.copyfile(HERE / 'try-room.sh', self.tools / 'try-room-v431.sh')
+        shutil.copyfile(HERE / 'try-room.sh', self.tools / 'try-room-v432.sh')
         self.env.update(TABMP_PUBLIC_IP='192.0.2.7', REAL_AWK=shutil.which('awk'))
         # Run both actual scripts, stopping before any Docker or network work.
         for tool, body in {

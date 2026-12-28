@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -79,6 +80,84 @@ internal sealed class NativeColony
     static readonly object BoxedTrue = true;
     static readonly Action<object, int[]> CaptureValues = BuildCapture();
     static readonly Action<object, int[], int[]> ApplyValues = BuildApply();
+
+    // Scene loading computes these three totals from the machine's temporary
+    // terrain. StateSync and GridSync then restore the shared buildings and
+    // cells, but the level totals stay stale until the first simulation tick.
+    // A seat never simulates that tick. Seed its caches before showing the HUD
+    // without calling method_53, changing stocks, or writing to a game save.
+    static class Opening
+    {
+        internal const string Key = "nativeopening";
+        internal const int MaxBytes = 1024 * 1024;
+        internal static readonly FieldInfo[] Totals = {
+            Total("int_10"), // food supply before consumption (method_21)
+            Total("int_33"), // MaxGoldByExportingExcedents
+            Total("int_34")  // WoodProduction
+        };
+
+        static FieldInfo Total(string name)
+        {
+            var field = G.F("ZX.ZXLevelState::" + name);
+            Check(field?.FieldType == typeof(int) && Array.IndexOf(fields, field) >= 0,
+                "unsupported opening total " + name);
+            return field;
+        }
+
+        internal static List<string> Header(string path, out int index)
+        {
+            var file = new FileInfo(path);
+            Check(file.Length > 0 && file.Length <= MaxBytes &&
+                (file.Attributes & FileAttributes.ReparsePoint) == 0, "invalid opening header");
+            var lines = new List<string>(File.ReadAllLines(path));
+            index = -1;
+            for (int i = 0; i < lines.Count; ++i)
+            {
+                int equal = lines[i].IndexOf('=');
+                string key = equal < 0 ? lines[i] : lines[i].Substring(0, equal);
+                if (!string.Equals(key.Trim(), Key, StringComparison.OrdinalIgnoreCase)) continue;
+                Check(index < 0 && equal >= 0 && key == Key, "invalid or duplicate opening totals");
+                index = i;
+            }
+            return lines;
+        }
+    }
+
+    // room.py copies the input into world-0 before starting the engine. Only
+    // that private copy goes into StartingWorld and all subsequent seat ZIPs.
+    internal static void PublishOpening(string directory)
+    {
+        Check(new DirectoryInfo(directory).Name == "world-0", "expected a private authority world");
+        string path = Path.Combine(directory, "header.txt");
+        var lines = Opening.Header(path, out int index);
+        object state = Hud.LevelState();
+        Check(state != null, "missing opening level");
+        string line = Opening.Key + "=1";
+        foreach (var field in Opening.Totals)
+            line += "," + ((int)field.GetValue(state)).ToString(CultureInfo.InvariantCulture);
+        if (index < 0) lines.Add(line);
+        else lines[index] = line; // A copied prior run can carry its own, now stale totals.
+        string text = string.Join("\r\n", lines) + "\r\n";
+        Check(System.Text.Encoding.UTF8.GetByteCount(text) <= Opening.MaxBytes, "opening header too large");
+        File.WriteAllText(path, text);
+    }
+
+    internal static bool RestoreOpening(string directory)
+    {
+        var lines = Opening.Header(Path.Combine(directory, "header.txt"), out int index);
+        if (index < 0) return false; // Older rooms still receive a complete tick-zero packet.
+        string[] parts = lines[index].Substring(Opening.Key.Length + 1).Split(',');
+        var values = new int[Opening.Totals.Length];
+        Check(parts.Length == values.Length + 1 && parts[0] == "1", "unsupported opening totals");
+        for (int i = 0; i < values.Length; ++i)
+            Check(int.TryParse(parts[i + 1], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture,
+                    out values[i]) && values[i].ToString(CultureInfo.InvariantCulture) == parts[i + 1],
+                "malformed opening total");
+        object state = Hud.LevelState();
+        Check(state != null, "missing opening level");
+        for (int i = 0; i < values.Length; ++i) Opening.Totals[i].SetValue(state, values[i]);
+        return true;
+    }
 
     // The Silent Beholder and scripted map events can reveal the world
     // without changing a single cell. Preserve the three original switches

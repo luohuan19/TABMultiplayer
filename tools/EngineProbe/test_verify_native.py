@@ -58,6 +58,40 @@ class ReceiptTests(unittest.TestCase):
         self.assertNotIn(D, ' '.join(data))
         self.assertTrue(self.compare(a=client()[:-1]))
 
+    def test_restored_opening_must_match_the_authority(self):
+        loaded = f'AUTH READY slot=0 players=2 start={D}'
+        restored = f'SEAT OPENING local={"0" * 16} restored={D}'
+        first = [restored] + client()
+        second = [restored.replace("0" * 16, "F" * 16)] + client(2, returned=True)
+        server = [loaded] + host()
+        self.assertTrue(self.compare(server, first, second))
+        for authority, a, b in [
+            (host(), first, second),
+            ([loaded.replace(D, 'F'*16)] + host(), first, second),
+            ([loaded.replace('players=2', 'players=1')] + host(), first, second),
+            ([loaded] + server, first, second),
+            (server, [restored.replace(D, 'F'*16)] + client(), second),
+            (server, [restored] + first, second),
+            (server, client() + [restored], second),
+            (server, first, client(2)),
+            (server, first, [restored + ' invalid'] + client(2))
+        ]:
+            with self.assertRaises(ValueError):
+                self.compare(authority, a, b)
+
+    def test_authority_load_without_seat_opening_records(self):
+        loaded = f'AUTH READY slot=0 players=2 start={D}'
+        self.assertTrue(self.compare([loaded] + host()))
+        # Unanimous client hashes cannot override the authority's evidence.
+        mismatch = loaded.replace(D, 'F' * 16)
+        for line in (mismatch, loaded.replace('players=2', 'players=1')):
+            with self.assertRaisesRegex(ValueError, 'before tick zero'):
+                self.compare([line] + host())
+        binding = f'NATIVE BEGIN source=True count=7025 rows={D}'
+        joined = binding.replace('True', 'False')
+        self.assertTrue(self.compare([mismatch, binding] + host(), [joined] + client(),
+                                     [joined] + client(2), published=True))
+
     @unittest.skipUnless(shutil.which('sh') and shutil.which('bash') and shutil.which('grep'),
                          'needs the Linux host shell')
     def test_managed_room_keeps_full_numeric_receipts_from_one_file(self):
@@ -73,8 +107,9 @@ class ReceiptTests(unittest.TestCase):
         filename = 'TABMP_replay_woven_room.log'
         scratch = self.root / 'tmp123/0/bin/logs' / filename
         scratch.parent.mkdir(parents=True)
-        self.save(scratch, host())
-        self.assertEqual(list(verify_native.messages(extract())), host())
+        loaded = f'AUTH READY slot=0 players=2 start={D}'
+        self.save(scratch, [loaded + ' private', loaded.replace('slot=0', 'slot=1'), loaded] + host())
+        self.assertEqual(list(verify_native.messages(extract())), [loaded] + host())
         moved = self.root / 'world-0/logs' / filename
         moved.parent.mkdir(parents=True)
         numeric = [line.replace('positionsMs=0.5', 'positionsMs=0,5 modelsMs=10,5 worldMs=1,0 '

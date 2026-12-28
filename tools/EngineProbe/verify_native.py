@@ -18,6 +18,8 @@ FINAL = re.compile(r'AUTH FINAL slot=([1-6]) ack=(\d+) duplicates=\d+ failure=no
 READY = re.compile(r'NATIVE READY authorityTick=0 authorityHash=([0-9A-F]{16}) localTicks=0')
 RETURN = re.compile(r'NATIVE RETURN slot=([1-6]) tick=(\d+) localTicks=0 retained=(?:True|False)')
 SEAT = re.compile(r'SEAT READY slot=([1-6]) players=([1-6]) start=([0-9A-F]{16})')
+LOADED = re.compile(r'AUTH READY slot=0 players=([1-6]) start=([0-9A-F]{16})')
+OPENING = re.compile(r'SEAT OPENING local=([0-9A-F]{16}) restored=([0-9A-F]{16})')
 BEGIN = re.compile(r'NATIVE BEGIN source=(True|False) count=([1-9]\d*) rows=([0-9A-F]{16})')
 END = re.compile(r'AUTH COMPLETE ticks=([1-9]\d*) slot=0')
 RENDER = re.compile(r'NATIVE RENDER players=([1-6]) through=(\d+) .* intervals=(\d+) .* '
@@ -46,6 +48,7 @@ class Evidence:
         self.acks = {}
         self.render = None
         self.bindings = []
+        self.loaded = self.opening = None
         self.start = self.end = self.seat = self.origin = self.last = None
         for msg in messages(path):
             m = STATE.fullmatch(msg)
@@ -61,7 +64,11 @@ class Evidence:
             elif msg.startswith('NATIVE BEGIN '):
                 self.bindings.append(BEGIN.fullmatch(msg))
             elif server:
-                if msg.startswith('AUTH START '):
+                if msg.startswith('AUTH READY '):
+                    check(self.loaded is None, 'Duplicate authority opening')
+                    self.loaded = LOADED.fullmatch(msg)
+                    check(self.loaded, 'Invalid authority opening')
+                elif msg.startswith('AUTH START '):
                     check(self.start is None, 'Duplicate start')
                     self.start = START.fullmatch(msg)
                     check(self.start, 'Invalid start')
@@ -73,6 +80,10 @@ class Evidence:
                     final = FINAL.fullmatch(msg)
                     check(final and int(final[1]) not in self.acks, 'Missing or duplicate receipt')
                     self.acks[int(final[1])] = int(final[2])
+            elif msg.startswith('SEAT OPENING '):
+                check(self.opening is None and self.seat is None, 'Duplicate or late seat opening')
+                self.opening = OPENING.fullmatch(msg)
+                check(self.opening, 'Invalid seat opening')
             elif msg.startswith('SEAT READY '):
                 check(self.seat is None, 'Duplicate seat')
                 self.seat = SEAT.fullmatch(msg)
@@ -104,11 +115,12 @@ def compare(server_path, clients, *, min_ticks=1, require_fps=None, max_p95_ms=N
     expected = host.states.keys()
     check(1 in expected and len(expected) == 1 + ticks // 300 and
           all(t == 1 or t <= ticks and t % 300 == 0 for t in expected), 'Missing authority samples')
-    # SEAT READY includes transient production totals from each load. The
-    # normal check includes them. A separate publication audit requires the
-    # authority and every original seat to show identical entity bindings,
-    # the verified first tick and all published samples, with no returns.
+    # Some legacy logs lack the authority's initial hash. Whenever present,
+    # compare it even if the seats predate the optional restoration record.
+    # A separate publication audit requires identical entity bindings, the
+    # verified first tick and all published samples, with no returns.
     initial = set()
+    restored = 0
     if published:
         check(not offline and len(host.bindings) == 1 and host.bindings[0] and
               host.bindings[0][1] == 'True', 'Missing authority binding or late admission')
@@ -128,6 +140,13 @@ def compare(server_path, clients, *, min_ticks=1, require_fps=None, max_p95_ms=N
                   f'Seat {slot} missing or mismatched initial binding, or returned')
         else:
             check(len(initial) == 1, 'Different pre-tick load checksums')
+            if host.loaded:
+                check(int(host.loaded[1]) == seats and host.loaded[2] == peer.seat[3],
+                      f'Seat {slot} differs from authority before tick zero')
+            if peer.opening:
+                restored += 1
+                check(host.loaded and peer.opening[2] == peer.seat[3],
+                      f'Seat {slot} has inconsistent opening evidence')
         first = 1
         if returned:
             first = int(peer.origin[2]) + 1
@@ -160,6 +179,7 @@ def compare(server_path, clients, *, min_ticks=1, require_fps=None, max_p95_ms=N
             check(0 < float(render[5].replace(',', '.')) <= max_p95_ms,
                   f'Seat {slot} missed P95 frame time target')
         reports[slot] = report
+    check(restored in (0, seats), 'Incomplete seat opening evidence')
     label = f'PUBLISHED MATCH loadChecksums={len(initial)}' if published else 'MATCH'
     return [f'{label} players={seats} ticks={ticks} rows={host.last[5]} bytes={host.last[12]}'] + [
         reports[n] for n in sorted(reports)]

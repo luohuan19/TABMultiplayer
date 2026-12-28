@@ -2,10 +2,12 @@
 
 Drive the real engine/edge multiplexers in memory and the .NET receivers over
 pinned loopback TLS. Both player paths get 20 ms each way. Delay ordered writes
-on each primary for 400, 1000 and 2500 ms. This models delayed delivery, not
-packet-level TCP loss or shared congestion. There is no game or real ticket.
+on each primary for 400, 1000 and 2500 ms. With --both, also run a third
+trial holding both downstreams on the same clock. This models ordered
+delivery delays only. There is no game or real ticket.
 """
 
+import argparse
 import asyncio
 from collections import deque
 from contextlib import AsyncExitStack, suppress
@@ -153,11 +155,12 @@ class DelayedPath:
         self.pending.clear()
 
 
-async def trial(root, packets, repair):
+async def trial(root, packets, repair, both=False):
     digest = hashlib.sha256(b''.join(packets)).digest()
     context, pin = public_room.identity('1.1.1.1')
     writers, paths, verified = {}, [], set()
     ready = asyncio.Event()
+    start = None
 
     async def game(reader, writer):
         try:
@@ -178,6 +181,8 @@ async def trial(root, packets, repair):
 
     async def player(reader, writer):
         path = DelayedPath(reader, writer)
+        if both:
+            path.start = start  # A repair socket may attach after frame zero.
         paths.append(path)
         try:
             await gateway.accept_player(path, path, KEY)
@@ -212,6 +217,9 @@ async def trial(root, packets, repair):
             if ready.is_set():
                 loop = asyncio.get_running_loop()
                 start = loop.time()
+                if both:
+                    for path in paths:
+                        path.start = start
                 for index, packet in enumerate(packets):
                     await asyncio.sleep(max(0, start + index / HZ - loop.time()))
                     for writer in writers.values():
@@ -229,19 +237,25 @@ async def trial(root, packets, repair):
             await edge._cancel([admitted, result, *jobs])
 
     primaries = [p for p in paths if p.primary]
+    interrupted = paths if both else primaries
     if (engine.connections != PLAYERS or gateway.connections != PLAYERS or len(primaries) != PLAYERS
-            or len(paths) != PLAYERS * (1 + repair) or any(len(p.holds) != len(HOLDS) for p in primaries)):
+            or len(paths) != PLAYERS * (1 + repair) or any(len(p.holds) != len(HOLDS) for p in interrupted)):
         raise RuntimeError('Not all expected paths and interruptions were exercised')
     lines = sorted(line for line in output.decode().splitlines() if line.startswith('seat='))
-    if len(lines) != PLAYERS or any((int(line.split('rescuedBytes=')[1]) > 0) != repair for line in lines):
+    # When both paths stall together, the primary can arrive first for
+    # every frame. Both paths still have to encounter every hold above.
+    if len(lines) != PLAYERS or (not both and
+            any((int(line.split('rescuedBytes=')[1]) > 0) != repair for line in lines)):
         raise RuntimeError(f'Unexpected recovery metrics: {lines}')
+    if both:
+        print('sharedDelays=True paths=' + str(len(interrupted)), flush=True)
     print(f'repair={repair} comparisons={PLAYERS * TICKS} digests={len(verified)} '
           f'rawBytes={engine.raw} encodedBytes={engine.encoded} '
           f'encodedMbpsAt30Hz={engine.encoded * 8 * HZ / TICKS / 1e6:.3f}', flush=True)
     print(*lines, sep='\n', flush=True)
 
 
-async def main():
+async def main(both=False):
     preamble, marker, _ = CLIENT.partition('byte[] grant = null;')
     if not marker:
         raise RuntimeError('Update the client fixture in edge_delay_lab.py')
@@ -260,7 +274,13 @@ async def main():
         for enabled in (False, True):
             async with asyncio.timeout(90):
                 await trial(root, packets, enabled)
+        if both:
+            async with asyncio.timeout(90):
+                await trial(root, packets, True, both=True)
 
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--both', action='store_true',
+                        help='Also delay both the primary and repair deliveries together')
+    asyncio.run(main(parser.parse_args().both))
