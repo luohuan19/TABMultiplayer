@@ -35,6 +35,18 @@ class CloudPackageTest(TestCase):
         for name in package.PROGRAM:
             self.assertEqual((self.output / name).read_bytes(), b'normal')
 
+    def test_five_seat_checks_are_client_only(self):
+        self.files['JoinRoom.exe'] += b'\0FiveSeatExport\0'
+        self.files['SHA256SUMS'] = ('\n'.join(package.sums(self.files)) + '\n').encode('ascii')
+        package.write_room(self.archive, self.files)
+        package.stage(self.output, self.archive)
+        self.assertEqual(package.read_room(self.archive), self.files)
+        self.assertPayload(self.files | {
+            'FiveSeatCheck/five_seats.py': (package.HERE / 'five_seats.py').read_bytes(),
+            'FiveSeatCheck/verify_native.py': (package.HERE / 'verify_native.py').read_bytes(),
+            'FiveSeatCheck/README-zh-CN.md': (package.ROOT / 'docs/windows-five.zh-CN.md').read_bytes(),
+        })
+
     def test_reuse_trusted_payload_without_building(self):
         package.write_room(self.archive, self.files)
         with patch.object(package, 'build_room', side_effect=AssertionError):

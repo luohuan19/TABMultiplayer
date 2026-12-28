@@ -29,7 +29,7 @@ class NativeRecallTests(TestCase):
         self.assertIn('bool OpenLobby => phase == Phase.Lobby && !recallOnly;', host)
         self.assertIn('TABMP_CLOUD_REJOIN', host)
         self.assertIn('TABMP_CLOUD_ROOM_ID', host)
-        self.assertIn('cloud-host-v432.sh', host)
+        self.assertIn('cloud-host-v433.sh', host)
         self.assertNotIn('cloud-host-v395.sh', host)
         self.assertIn('if (request.Rejoin) return Return(', launch)
         self.assertIn('if (previous != null) throw new InvalidDataException', launch)

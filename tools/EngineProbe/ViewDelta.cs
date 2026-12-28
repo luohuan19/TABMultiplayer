@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.CompilerServices;
 using Row = TABMP.Sim.Checksum.Row;
 using Snapshot = TABMP.Sim.Checksum.Snapshot;
 
@@ -225,8 +226,12 @@ internal static class ViewDelta
         return result;
     }
 
+    // Sizing and emitting each moving row visit these primitives repeatedly.
+    // Keep the caller's phase and bit widths visible to the JIT.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     static int Code(uint bits) => bits < 256 ? BitCounts[bits] :
         bits < 65536 ? Math.Min(14, 8 + BitCounts[bits >> 8]) : 15;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     static int MotionWidth(int code) => code < 14 ? code : code == 14 ? 16 : 32;
     static uint Zig(int delta) => unchecked((uint)((delta << 1) ^ (delta >> 31)));
     static uint Unzig(uint code) => unchecked((code >> 1) ^ (0u - (code & 1)));
@@ -238,6 +243,7 @@ internal static class ViewDelta
         ulong pending;
         int used;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void Put(BinaryWriter w, uint value, int width)
         {
             pending |= (ulong)value << used;
@@ -309,6 +315,7 @@ internal static class ViewDelta
             int bits, copies;
             internal int Size => bits + Math.Min(copies, 25);
             internal void Break() { bits = Size; copies = 0; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal void Add(uint x, uint y, bool compact = false)
             {
                 if ((x | y) == 0) { copies++; return; }
@@ -335,6 +342,7 @@ internal static class ViewDelta
         // These are only coding estimates. Both endpoints wrap at 32 bits
         // and truncate signed division toward zero, including at a sign or
         // exponent change. The receiver always applies the exact residual.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static Shift Estimate(ref Trail t, int phase)
         {
             unchecked
@@ -552,6 +560,7 @@ internal static class ViewDelta
     // The first six pairs use one fewer bit. The last tag escapes to a
     // normal four-bit width. Odd phases use 0..8 for the inner square,
     // 9..14 for widths 2..7, and 15 plus three bits for widths 8..15.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     static uint ActiveTag(uint x, uint y, int phase, out int prefix, out int width)
     {
         bool small = ShortCodes(phase);

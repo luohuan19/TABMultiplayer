@@ -1141,6 +1141,52 @@ static class Program
         NativeGrid.Extra = Array.Empty<byte>();
     }
 
+    static void CompressedBurst()
+    {
+        var source = new Scene(true);
+        var live = new Scene();
+        var scratch = typeof(NativeWorld).GetField("packedScratch", BindingFlags.Instance | BindingFlags.NonPublic);
+        MemoryStream Buffer() => (MemoryStream)scratch.GetValue(source.World);
+        live.Read(0, source.Write());
+        Check(Buffer() == null, "quiet world allocated a deflate output buffer");
+        var noise = new byte[224 * 1024];
+        new Random(381).NextBytes(noise);
+        NativeGrid.Extra = noise;
+        var first = source.Write(wire:true);
+        var saved = first.ToArray();
+        live.Read(1, Unpack(first, false));
+        var buffer = Buffer();
+        Check(buffer != null && buffer.Capacity >= noise.Length && buffer.Capacity <= NativePacket.MaxPacketBytes,
+              "unbounded deflate scratch");
+        // The compressed size falls sharply, then grows again. A fresh
+        // reader must not see the stale tail of the previous delta.
+        NativeGrid.Extra = new byte[140 * 1024];
+        var shortFrame = source.Write(wire:true);
+        Check(shortFrame.Length < 8192, "deflate scratch leaked previous frame");
+        live.Read(2, Unpack(shortFrame, false));
+        var checkpoint = source.Checkpoint();
+        var returning = new Scene();
+        returning.Read(2, checkpoint, returning:true);
+        returning.Match(source);
+        NativeGrid.Extra = noise;
+        const int frames = 16;
+        long allocated = 0, wire = 0;
+        for (int i = 0; i < frames; i++)
+        {
+            noise[i] ^= 15;
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            var packet = source.Write(wire:true);
+            allocated += GC.GetAllocatedBytesForCurrentThread() - before;
+            wire += packet.Length;
+            live.Read(i + 3, Unpack(packet, false));
+            Check(ReferenceEquals(buffer, Buffer()), "reallocated deflate output buffer");
+        }
+        Check((allocated - wire) / frames < 64 * 1024, "extra compressed-frame allocation per tick");
+        Check(saved.SequenceEqual(first), "changed an in-flight packet");
+        live.Match(source);
+        NativeGrid.Extra = Array.Empty<byte>();
+    }
+
     static void AllocationBudget()
     {
         // Warm up the same world twice. Compare against the standalone payload
@@ -1580,6 +1626,7 @@ static class Program
         DistributedLookups();
         SharedWireFrames();
         CompressedFrames();
+        CompressedBurst();
         AllocationBudget();
         LargeFrames();
         PrefetchedFrames();

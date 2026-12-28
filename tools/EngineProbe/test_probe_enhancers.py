@@ -62,8 +62,11 @@ namespace TABMP.Game
     static class Hud
     {
         public static Level Current;
-        public static int Calls;
-        public static object LevelState() { Calls++; return Current; }
+        public static int Calls, Reflections;
+        public static readonly MethodInfo Accessor = typeof(Hud).GetMethod(nameof(GetLevel));
+        public static MethodInfo LevelStateCurrent = Accessor;
+        public static Level GetLevel() { Calls++; return Current; }
+        public static object LevelState() { Reflections++; return Accessor.Invoke(null, null); }
     }
     static class G
     {
@@ -75,6 +78,7 @@ namespace TABMP.Game
     }
 }
 namespace TABMP { static class ReplayClock { public static bool Optimize, NativeSeat; } }
+static class Log { public static void Info(string line) { } }
 namespace TABMP.MP { static class Session { public static bool LockstepRunning; } }
 namespace TABMP.Sim { static class SimContext { public static bool InSim, Active; } }
 
@@ -108,13 +112,13 @@ static class Test
     static readonly Building target = new();
     static readonly Building sentinel = new();
     static readonly object untouched = new();
-    static bool fast;
+    static bool fast, typed;
 
     static List<Building> Check(params Building[] expected)
     {
         var source = Hud.Current?.Items;
         var snapshot = source?.ToArray();
-        int calls = Hud.Calls;
+        int calls = Hud.Calls, reflections = Hud.Reflections;
         long count = Original.FreshLists;
         object a = untouched, b = untouched;
         bool original = before.Call(target, ref a);
@@ -124,6 +128,8 @@ static class Test
         if (staged != original || staged != bypass || Original.FreshLists != Enhancers.FreshLists ||
             Original.FreshLists != count + (bypass ? 0 : 1) || Hud.Calls != calls + (bypass ? 0 : 2))
             throw new Exception("simulation guard or list counter changed");
+        if (Hud.Reflections != reflections + (bypass ? 0 : typed ? 1 : 2))
+            throw new Exception("typed coverage selected unexpectedly");
         if (bypass)
         {
             if (a != untouched || b != untouched) throw new Exception("overwrote simulation result");
@@ -139,12 +145,15 @@ static class Test
         return (List<Building>)b;
     }
 
-    static void Exercise(bool authority, bool seat, bool alternate = false)
+    static void Exercise(bool authority, bool seat, bool alternate = false, bool enable = false, bool missing = false)
     {
+        Environment.SetEnvironmentVariable("TABMP_PROBE_COVERAGE", enable ? "1" : null);
+        Hud.LevelStateCurrent = missing ? null : Hud.Accessor;
         ReplayClock.Optimize = authority;
         ReplayClock.NativeSeat = seat;
         G.Alternate = alternate;
         fast = (authority || seat) && !alternate;
+        typed = authority && fast && enable && !missing;
         Original.Patch(before);
         Enhancers.Patch(after);
         Hud.Current = null;
@@ -192,6 +201,54 @@ static class Test
         Exercise(true, false);
         Exercise(false, true);
         Exercise(true, false, alternate: true);
+        Exercise(true, false, enable: true);
+        Exercise(false, true, enable: true);
+        Exercise(false, false, enable: true);
+        Exercise(true, false, alternate: true, enable: true);
+        Exercise(true, false, enable: true, missing: true);
+        if (Environment.GetEnvironmentVariable("TABMP_COVERAGE_BENCH") == "1")
+            foreach (int n in new[] { 0, 8, 32 }) Measure(n);
+    }
+
+    // Optional isolated measurement. No wall-time threshold in correctness tests.
+    static void Measure(int count)
+    {
+        ReplayClock.Optimize = Session.LockstepRunning = true;
+        ReplayClock.NativeSeat = SimContext.InSim = SimContext.Active = G.Alternate = false;
+        var rect = target.CellArea = new Rectangle(9, 11, 3, 3);
+        Hud.Current = new Level { Items = new() };
+        for (int i = 0; i < count; ++i)
+        {
+            Building b = i % 3 == 0 ? new Market() : i % 3 == 1 ? new Bank() : new UpgradedMarket();
+            b.EnhancerCellArea = (i & 3) == 0 ? rect : Rectangle.Empty;
+            Hud.Current.Items.Add(b);
+        }
+        Hud.LevelStateCurrent = Hud.Accessor;
+        void MeasureBatch(bool enabled, int queries, bool report)
+        {
+            Environment.SetEnvironmentVariable("TABMP_PROBE_COVERAGE", enabled ? "1" : null);
+            Enhancers.Patch(after);
+            object result = null;
+            int total = 0, calls = Hud.Reflections;
+            long bytes = GC.GetAllocatedBytesForCurrentThread();
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            for (int i = 0; i < queries; i++)
+            {
+                if (after.Call(target, ref result)) throw new Exception("unexpected bypass");
+                total += ((List<Building>)result).Count;
+            }
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(start);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - bytes;
+            if (total != queries * Math.Min(3, count / 4) || Hud.Reflections - calls != (enabled ? 0 : queries))
+                throw new Exception("coverage measurement used different targets or path");
+            if (report) Console.WriteLine($"COVERAGE buildings={count} typed={enabled} queries={queries} " +
+                $"ms={elapsed.TotalMilliseconds:F3} bytes={allocated} hits={total}");
+        }
+        for (int i = -2; i < 6; i++)
+        {
+            MeasureBatch(i % 2 == 0, 204800, i >= 0);
+            MeasureBatch(i % 2 != 0, 204800, i >= 0);
+        }
     }
 }
 '''

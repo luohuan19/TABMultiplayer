@@ -45,6 +45,7 @@ internal sealed partial class NativeWorld
     readonly ViewDelta.MotionHistory motion = new ViewDelta.MotionHistory();
     byte[] unpackBuffer = Array.Empty<byte>();
     readonly MemoryStream output = new MemoryStream(65536);
+    MemoryStream packedScratch;
     readonly BinaryWriter frameWriter;
     readonly Dictionary<Type, int> tags = new();
     readonly List<Actor> moving = new();
@@ -546,20 +547,28 @@ internal sealed partial class NativeWorld
 
     // Large starts and waves can exceed an individual packet. Compression is
     // lossless and bounded in both directions. Regular frames avoid Deflate.
-    static byte[] Pack(MemoryStream plain, bool full, out int worldBytes, byte[] standard = null,
+    byte[] Pack(MemoryStream plain, bool full, out int worldBytes, byte[] standard = null,
                        long tick = 0, ulong hash = 0, byte[] receipts = null)
     {
         if (plain.Length > MaxRaw) throw new InvalidDataException("Native frame exceeds raw budget");
-        using var compressed = plain.Length > 128 * 1024 ? new MemoryStream() : null;
-        if (compressed != null)
+        var encoded = plain;
+        if (plain.Length > 128 * 1024)
         {
+            // A burst of large deltas used to regrow the deflate output
+            // buffer for each tick. Borrow it only on the authority thread.
+            // Keep one bounded buffer, never a checkpoint or failed frame.
+            var compressed = full ? new MemoryStream() : packedScratch ?? new MemoryStream();
+            if (!full) packedScratch = null;
+            compressed.SetLength(0);
+            compressed.Position = 0;
             using (var w = new BinaryWriter(compressed, Encoding.UTF8, true)) w.Write(-(int)plain.Length);
             using (var zip = new DeflateStream(compressed, CompressionLevel.Fastest, true))
                 zip.Write(plain.GetBuffer(), 0, (int)plain.Length);
             if (compressed.Length > (full ? NativePacket.MaxCheckpointBytes : MaxWire))
                 throw new InvalidDataException($"Native frame exceeds packet budget ({compressed.Length})");
+            encoded = compressed;
+            if (!full && compressed.Capacity <= MaxRetainedRaw) packedScratch = compressed;
         }
-        var encoded = compressed ?? plain;
         worldBytes = (int)encoded.Length;
         // A checkpoint owns its standalone bytes. For live frames, copy only
         // the used portion directly into the final immutable transport packet.

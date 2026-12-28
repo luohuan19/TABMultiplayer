@@ -18,9 +18,9 @@ using TABMP.MP;
 
 [assembly: AssemblyTitle("TABMP 云端房间")]
 [assembly: AssemblyProduct("TABMP Cloud Room")]
-[assembly: AssemblyVersion("4.3.2.0")]
-[assembly: AssemblyFileVersion("4.3.2.0")]
-[assembly: AssemblyInformationalVersion("4.3.2")]
+[assembly: AssemblyVersion("4.3.3.0")]
+[assembly: AssemblyFileVersion("4.3.3.0")]
+[assembly: AssemblyInformationalVersion("4.3.3")]
 
 internal static class JoinRoom
 {
@@ -277,7 +277,7 @@ internal static class JoinRoom
             else if (!inspectedImage.SequenceEqual(image))
                 throw new InvalidDataException("云端联机组件已更换，请关闭并重新打开加入程序。");
             if (inspectedModule == Guid.Empty)
-                throw new InvalidDataException("云端组件与 v4.3.2 不匹配。请将房主提供的同一份完整安装包解压到新目录。");
+                throw new InvalidDataException("云端组件与 v4.3.3 不匹配。请将房主提供的同一份完整安装包解压到新目录。");
             return inspectedModule;
         }
     }
@@ -867,7 +867,7 @@ internal static class JoinRoom
         internal Window(string gameDirectory)
         {
             game.Text = gameDirectory;
-            Text = "TABMP 云端房间 v4.3.2";
+            Text = "TABMP 云端房间 v4.3.3";
             Font = RoomFont;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
@@ -884,6 +884,9 @@ internal static class JoinRoom
                 var copy = new ToolStripMenuItem("复制性能摘要…") { AutoSize = true, Alignment = ToolStripItemAlignment.Right };
                 copy.Click += CopyPerformance;
                 menu.Items.Add(copy);
+                var export = new ToolStripMenuItem("导出五席记录…") { AutoSize = true, Alignment = ToolStripItemAlignment.Right };
+                export.Click += ExportFiveSeats;
+                menu.Items.Add(export);
                 MainMenuStrip = menu;
                 Controls.Add(menu);
             }
@@ -892,8 +895,8 @@ internal static class JoinRoom
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             var protocol = Paragraph();
             protocol.Text = NativeRecall.Enabled
-                ? "v4.3.2 云端同步 · 全员须使用与服务器相同的安装包，无法加入 v4.3.1 及更早的房间。"
-                : "诊断模式 · 云端同步已停用。仅限配套诊断房间，请从主启动器进入 v4.3.2。";
+                ? "v4.3.3 云端同步 · 全员须使用与服务器相同的安装包，无法加入 v4.3.2 及更早的房间。"
+                : "诊断模式 · 云端同步已停用。仅限配套诊断房间，请从主启动器进入 v4.3.3。";
             Wide(protocol);
             Wide(new Label { Text = "加入前请关闭其他游戏实例。只加入可信房主的房间。", AutoSize = true });
             Row("游戏目录", game, new Button { Text = "选择目录", AutoSize = true }, PickGame);
@@ -999,6 +1002,43 @@ internal static class JoinRoom
                     else Join(rejoin, EventArgs.Empty);
                 };
             }
+        }
+
+        async void ExportFiveSeats(object sender, EventArgs e)
+        {
+            var item = (ToolStripMenuItem)sender;
+            if (!item.Enabled) return;
+            const string title = "导出五席记录";
+            if (launchUtc != DateTime.MinValue)
+            {
+                MessageBox.Show(this, "请等房主保存并关房，游戏正常退出后再导出。", title);
+                return;
+            }
+            item.Enabled = false;
+            try
+            {
+                var record = await Task.Run(() => FiveSeatExport.Read(1));
+                if (IsDisposed) return;
+                using (var folder = new FolderBrowserDialog {
+                    Description = "选择本机文件夹保存 " + record.Name + "。只含最近一局的校验摘要、计数和耗时，不自动上传。"
+                })
+                {
+                    if (folder.ShowDialog(this) != DialogResult.OK) return;
+                    string saved = record.Save(folder.SelectedPath);
+                    MessageBox.Show(this, "已保存到\r\n" + saved + "\r\n\r\n请只把这份文件私发给房主。无需发送完整日志或席位包。",
+                        title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            }
+            catch (FiveSeatExport.Unavailable error)
+            {
+                if (!IsDisposed) MessageBox.Show(this, error.Message, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception)
+            {
+                if (!IsDisposed) MessageBox.Show(this, "导出失败。请确认游戏已退出，并选择一个可写的新文件夹。",
+                    title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally { if (!IsDisposed) item.Enabled = true; }
         }
 
         async void CopyPerformance(object sender, EventArgs e)

@@ -160,6 +160,14 @@ def stage(output, room_zip=None, server_config=None, entry_public=None):
             (staging / 'RoomServer.txt').write_bytes(profile)
         if entry:
             (staging / 'RoomEntry.txt').write_bytes(entry)
+        # Client-side reports have no role on a running server. Keep the
+        # exact room ZIP and manifest intact, including for earlier builds.
+        if b'FiveSeatExport\0' in files['JoinRoom.exe']:
+            reports = staging / 'FiveSeatCheck'
+            reports.mkdir()
+            for name in ('five_seats.py', 'verify_native.py'):
+                (reports / name).write_bytes((HERE / name).read_bytes())
+            (reports / 'README-zh-CN.md').write_bytes((ROOT / 'docs/windows-five.zh-CN.md').read_bytes())
         staging.rename(destination)
     return room_zip
 

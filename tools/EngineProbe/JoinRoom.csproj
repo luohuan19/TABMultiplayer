@@ -11,6 +11,7 @@
   <ItemGroup>
     <Compile Include="JoinRoom.cs" />
     <Compile Include="PerformanceSummary.cs" />
+    <Compile Include="FiveSeatExport.cs" />
     <Compile Include="NativeRecall.cs" />
     <Compile Include="RoomInvite.cs" />
     <Compile Include="CloudHost.cs" />
