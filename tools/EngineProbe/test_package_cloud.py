@@ -44,6 +44,7 @@ class CloudPackageTest(TestCase):
         self.assertPayload(self.files | {
             'FiveSeatCheck/five_seats.py': (package.HERE / 'five_seats.py').read_bytes(),
             'FiveSeatCheck/verify_native.py': (package.HERE / 'verify_native.py').read_bytes(),
+            'FiveSeatCheck/room_timing.py': (package.HERE / 'room_timing.py').read_bytes(),
             'FiveSeatCheck/README-zh-CN.md': (package.ROOT / 'docs/windows-five.zh-CN.md').read_bytes(),
         })
 

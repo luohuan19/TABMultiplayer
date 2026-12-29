@@ -104,7 +104,7 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 房主先在管理窗口输入原存档 ID，点「取回最近存档」。若恢复失败但云端还有可用备份，下载会明确提示末帧未确认。仅在进一步排查时，管理员可在服务器上运行下列命令。把占位文字换成该局的 32 位存档 ID。
 
 ```bash
-bash ~/tabmp-check/tools/cloud-host-v4411.sh recover 这里换成本局存档ID
+bash ~/tabmp-check/tools/cloud-host-v4411w.sh recover 这里换成本局存档ID
 ```
 
 只处理标记为待恢复的本局。命令会核对房间目录、容器 ID 及标签，然后直接从容器读取对应版本的两个文件。不会启动引擎。只有正常结束、引擎末帧记录和下载版本三者一致时才输出 `finished`。非正常退出时最多恢复已经写好的版本，不能保证最后几秒的进度。相同版本文件内容不一致时会保留原件并报错。若服务器磁盘已满，请先腾出空间。未确认取回之前不要删除该房间数据。
@@ -122,9 +122,18 @@ bash ~/tabmp-check/tools/cloud-host-v4411.sh recover 这里换成本局存档ID
 
 ### 已有 Wine 节点的升级
 
+奇观修复版沿用 v4.4.11 的协议和存档格式。部署时保留旧文件，用下表区分两套入口。启动器、脚本和房间包要配套，同一台节点一次只能开一个房间。
+
+| 启动器窗口 | 房主管理脚本 | 启动脚本 | 房间包 |
+|---|---|---|---|
+| v4.4.11 · 奇观修复版 | `cloud-host-v4411w.sh` | `try-room-v4411w.sh` | `TABMP-catchup.7-room-v4411w.zip` |
+| v4.4.11 原包 | `cloud-host-v4411.sh` | `try-room-v4411.sh` | `TABMP-catchup.7-room-v4411.zip` |
+
+恢复同一局时，使用开房时的客户端和脚本。要切回旧版新开房，先保存、取回存档并结束当前房间，再让所有人切回原包。即使源码相同，重新编译也可能改变模块标识。要保留已测模块，请用原房间 ZIP 复包。
+
 `try-room.sh` 依赖本项目的预置 Wine 镜像、`tools/runtime-10/image.id`、`runtime/gog-lq`、`logs` 目录及 Docker 权限。该脚本针对已有的单房间验证机，无法自行安装游戏或配置全新主机。服务器还需要 Python 3.9+ 和 OpenSSL。节点上的安装和初始化使用开房账户。
 
-1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v4411.sh`、`try-room-v4411.sh`、`cloud_archive.py`、`init-room-identity.sh`。
+1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v4411w.sh`、`try-room-v4411w.sh`、`cloud_archive.py`、`init-room-identity.sh`。
 2. 原有 v3.9 的房间号配置和证书可以继续使用。首次启用房间号邀请时，在节点上执行下列命令一次。把 `PUBLIC_IPV4` 换成玩家可达的公网 IPv4。只用 ZIP 邀请可以跳过这一步。
 
    ```bash
@@ -144,12 +153,12 @@ bash ~/tabmp-check/tools/cloud-host-v4411.sh recover 这里换成本局存档ID
    ./build.sh --with-cloud-room
    ```
 
-4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。原服务器配置只进入客户端的 `CloudRoom/RoomServer.txt`。若按[分发节点说明](../../docs/cloud-v4-edge.zh-CN.md#让队友通过分发机领取席位)设置了 `TABMP_ROOM_ENTRY_PUBLIC`，客户端还会包含 `CloudRoom/RoomEntry.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v4411.zip`。若已有同一次构建的 v4.4.11 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
-5. 在服务器私有的 `try-room-v4411.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
+4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。原服务器配置只进入客户端的 `CloudRoom/RoomServer.txt`。若按[分发节点说明](../../docs/cloud-v4-edge.zh-CN.md#让队友通过分发机领取席位)设置了 `TABMP_ROOM_ENTRY_PUBLIC`，客户端还会包含 `CloudRoom/RoomEntry.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v4411w.zip`。若已有同一次构建的奇观修复版房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
+5. 在服务器私有的 `try-room-v4411w.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
 
 保留原版开房脚本、房间包和独立客户端目录，便于回退。每台验证机一次只开一间房，切换版本需先结束当前房间，所有人使用配套的客户端。服务器的 `~/tabmp-check/cloud/<存档ID>/saves/` 保留每个已归档版本，目前没有自动清理。托管房间检测到容器可用磁盘不足 1.5 GiB 时会请求保存并结束。请定期检查空间，提前备份。
 
-新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。新生存地图沿用房主选定的主题，临时档案的解锁进度不会影响开局。主题无效或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v4411.sh` 仍使用旧测试开局，不启用云存档。
+新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。新生存地图沿用房主选定的主题，临时档案的解锁进度不会影响开局。主题无效或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v4411w.sh` 仍使用旧测试开局，不启用云存档。
 
 ### 构建机离线检查开房组件
 

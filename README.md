@@ -1,6 +1,8 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
-**[云端房间 v4.4.11 使用指南](docs/cloud-v4.zh-CN.md)** · 仅限 GOG 64 位 1.1.4 · 1～6 人共享基地 · 房间号和密码 · 本地存档续玩 · 断线重返
+**[云端房间 v4.4.11 奇观修复版使用指南](docs/cloud-v4.zh-CN.md)** · 仅限 GOG 64 位 1.1.4 · 1～6 人共享基地 · 房间号和密码 · 本地存档续玩 · 断线重返
+
+**当前测试基准为 v4.4.11 奇观修复版（`v4411w`）。** 云端房间窗口标题带「奇观修复版」。奇观卡恢复原版外框和关闭按钮，每名玩家可以单独收起。已有[单人试玩和五席开房验证](docs/cloud-v4-validation.zh-CN.md#v4411-奇观弹窗修复版)，[五台 Windows 电脑实战](docs/windows-five.zh-CN.md)待测。旧房请继续用原包重返。
 
 In Cloud Room v4.4.11, one game server runs the simulation for a shared colony. Each desktop runs the game's interface and
 renders the incoming state. The host can start from a local save and download a new copy while play continues.
@@ -205,7 +207,7 @@ sharing invitations, the lobby, the hidden helper and in-game status.
 
 云端运行一个 GOG 引擎，玩家本机加载原游戏画面和操作界面。按 `Ctrl+Shift+I` 查看画面 FPS、客户端收到并应用的 TPS 和往返延迟。建议五六人先用标准面积，原版速度目标为 30 TPS，地图规模和后期尸潮仍会影响模拟速度。独立基地继续使用原联机大厅。
 
-服务器需部署 `tabmp-check/tools/cloud-host-v4411.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#中文启动器开房)。
+服务器需部署 `tabmp-check/tools/cloud-host-v4411w.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#中文启动器开房)。
 
 | Build | Windows PowerShell | Linux |
 | --- | --- | --- |

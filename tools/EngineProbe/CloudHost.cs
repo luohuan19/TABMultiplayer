@@ -1392,7 +1392,7 @@ internal sealed class CloudHost : Form
     static string Command(string action, string id)
     {
         if (!ValidId(id)) throw new ArgumentException("存档 ID 须为 32 位小写十六进制字符。");
-        return "bash tabmp-check/tools/cloud-host-v4411.sh " + action + " " + id;
+        return "bash tabmp-check/tools/cloud-host-v4411w.sh " + action + " " + id;
     }
 
     // Never ask for a server's current ID. Match only known native requests,
@@ -1525,7 +1525,7 @@ internal sealed class CloudHost : Form
                 if (child.ExitCode == 76 && (action == "pause" || action == "resume"))
                     throw new EmptyHold();
                 if (child.ExitCode == 127)
-                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v4411.sh。");
+                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v4411w.sh。");
                 if (child.ExitCode == 255) throw new IOException(RoomTunnel.Error(errors.ToString()));
                 if (child.ExitCode != 0)
                 {

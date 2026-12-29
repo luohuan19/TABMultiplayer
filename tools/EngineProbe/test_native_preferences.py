@@ -35,7 +35,7 @@ class NativePreferencesTests(TestCase):
         self.assertIn('info.EnvironmentVariables["TABMP_NATIVE_ROOM"] = NativeRecall.Enabled ? "1" : "0";', JOIN)
         self.assertIn('if (request.Classic) info.EnvironmentVariables["TABMP_SEAT_CLASSIC"] = "1";', JOIN)
         self.assertIn('画面兼容模式', JOIN)
-        self.assertIn('无法加入 v4.4.10 及更早的房间', JOIN)
+        self.assertIn('请全员使用同一修复包，原版房间仍用原安装包加入', JOIN)
         for key in ('Ctrl+Shift+I', 'Ctrl+Shift+J', 'Ctrl+Shift+P', 'Shift+中键', '按住 ~', '空格'):
             self.assertIn(key, JOIN)
 
@@ -44,7 +44,7 @@ class NativePreferencesTests(TestCase):
         self.assertIn('AssemblyVersion("4.4.11.0")', JOIN)
         self.assertIn('AssemblyFileVersion("4.4.11.0")', JOIN)
         self.assertIn('AssemblyInformationalVersion("4.4.11")', JOIN)
-        self.assertIn('Text = "TABMP 云端房间 v4.4.11"', JOIN)
+        self.assertIn('Text = "TABMP 云端房间 v4.4.11 · 奇观修复版"', JOIN)
         self.assertIn('Text = "TABMP 云端开房 v4.4.11"', HOST)
         self.assertIn('TABMP v4.4.11 云端房间', (HERE / 'PerformanceSummary.cs').read_text())
         self.assertIn('version.ProductName == "TABMP Cloud Room" && version.FileMajorPart >= 4', FORM)
@@ -56,13 +56,14 @@ class NativePreferencesTests(TestCase):
 
         start = (HERE / 'cloud-host.sh').read_text()
         room = (HERE / 'try-room.sh').read_text()
-        self.assertIn('bash tabmp-check/tools/cloud-host-v4411.sh ', HOST)
-        self.assertIn('bash tools/try-room-v4411.sh ', start)
-        self.assertIn('bash tools/cloud-host-v4411.sh collect ', room)
-        self.assertIn('pkg=tools/TABMP-catchup.7-room-v4411.zip', room)
+        self.assertIn('bash tabmp-check/tools/cloud-host-v4411w.sh ', HOST)
+        self.assertIn('bash tools/try-room-v4411w.sh ', start)
+        self.assertIn('bash tools/cloud-host-v4411w.sh collect ', room)
+        self.assertIn('pkg=tools/TABMP-catchup.7-room-v4411w.zip', room)
         for source in (HOST, start, room):
             self.assertNotIn('-v401.', source)
             self.assertNotIn('-v410.', source)
+            self.assertNotIn('-v4411.', source)
 
     def test_credential_roles_and_native_paths(self):
         self.assertIn('env["TABMP_CLOUD_ROLE"] = settings.Hosting ? "host" : "join";', FORM)

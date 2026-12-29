@@ -165,7 +165,7 @@ def stage(output, room_zip=None, server_config=None, entry_public=None):
         if b'FiveSeatExport\0' in files['JoinRoom.exe']:
             reports = staging / 'FiveSeatCheck'
             reports.mkdir()
-            for name in ('five_seats.py', 'verify_native.py'):
+            for name in ('five_seats.py', 'verify_native.py', 'room_timing.py'):
                 (reports / name).write_bytes((HERE / name).read_bytes())
             (reports / 'README-zh-CN.md').write_bytes((ROOT / 'docs/windows-five.zh-CN.md').read_bytes())
         staging.rename(destination)

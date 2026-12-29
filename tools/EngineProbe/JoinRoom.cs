@@ -881,7 +881,7 @@ internal static class JoinRoom
         internal Window(string gameDirectory)
         {
             game.Text = gameDirectory;
-            Text = "TABMP 云端房间 v4.4.11";
+            Text = "TABMP 云端房间 v4.4.11 · 奇观修复版";
             Font = RoomFont;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.Font;
@@ -909,7 +909,7 @@ internal static class JoinRoom
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             var protocol = Paragraph();
             protocol.Text = NativeRecall.Enabled
-                ? "v4.4.11 云端同步 · 全员须使用与服务器相同的安装包，无法加入 v4.4.10 及更早的房间。"
+                ? "v4.4.11 奇观修复版 · 请全员使用同一修复包，原版房间仍用原安装包加入。"
                 : "诊断模式 · 云端同步已停用。仅限配套诊断房间，请从主启动器进入 v4.4.11。";
             Wide(protocol);
             Wide(new Label { Text = "加入前请关闭其他游戏实例。只加入可信房主的房间。", AutoSize = true });

@@ -7,9 +7,9 @@ export DOCKER_HOST=unix:///var/run/docker.sock
 n=${1:-1}
 ticks=${2:-1800}
 usage() {
-    echo '用法 bash tools/try-room-v4411.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
+    echo '用法 bash tools/try-room-v4411w.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
     echo '不限时开房请用云端房主窗口。' >&2
-    echo "查看状态 bash tools/try-room-v4411.sh --status" >&2
+    echo "查看状态 bash tools/try-room-v4411w.sh --status" >&2
     exit 2
 }
 public_port=25565
@@ -216,7 +216,7 @@ while monotonic() < deadline:
 fi
 expected=${TABMP_ROOM_SHA256:-}
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || { echo '尚未配置房间包校验值。'; exit 2; }
-pkg=tools/TABMP-catchup.7-room-v4411.zip
+pkg=tools/TABMP-catchup.7-room-v4411w.zip
 test "$(sha256sum "$pkg" | cut -d ' ' -f1)" = "$expected" || { echo '房间程序校验失败，未创建房间。'; exit 1; }
 image=$(cat tools/runtime-10/image.id)
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -385,7 +385,7 @@ cleanup() {
                     collected=
                     break
                 fi
-                if collected=$(bash tools/cloud-host-v4411.sh collect "$cloud_id" </dev/null) &&
+                if collected=$(bash tools/cloud-host-v4411w.sh collect "$cloud_id" </dev/null) &&
                     [[ $collected == finished || -n $outcome || $status != 0 ]]; then
                     if [[ $expected == final ]] && ! {
                         cp -- "$base/latest" "$base/.finished" &&
