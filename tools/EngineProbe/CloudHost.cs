@@ -107,7 +107,7 @@ internal sealed class CloudHost : Form
         player = playerName ?? Setting("PLAYER");
         password.Text = roomPassword ?? (Setting("ROLE") == "host" ? Setting("PASSWORD") : "");
         alias.Text = string.IsNullOrWhiteSpace(server) ? "mc" : server.Trim();
-        Text = "TABMP 云端开房 v4.4.9";
+        Text = "TABMP 云端开房 v4.4.10";
         Font = JoinRoom.RoomFont;
         StartPosition = FormStartPosition.CenterParent;
         AutoScaleMode = AutoScaleMode.Font;
@@ -1392,7 +1392,7 @@ internal sealed class CloudHost : Form
     static string Command(string action, string id)
     {
         if (!ValidId(id)) throw new ArgumentException("存档 ID 须为 32 位小写十六进制字符。");
-        return "bash tabmp-check/tools/cloud-host-v449.sh " + action + " " + id;
+        return "bash tabmp-check/tools/cloud-host-v4410.sh " + action + " " + id;
     }
 
     // Never ask for a server's current ID. Match only known native requests,
@@ -1525,7 +1525,7 @@ internal sealed class CloudHost : Form
                 if (child.ExitCode == 76 && (action == "pause" || action == "resume"))
                     throw new EmptyHold();
                 if (child.ExitCode == 127)
-                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v449.sh。");
+                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v4410.sh。");
                 if (child.ExitCode == 255) throw new IOException(RoomTunnel.Error(errors.ToString()));
                 if (child.ExitCode != 0)
                 {

@@ -9,7 +9,8 @@ def apply(lab):
     engine = lab / 'TABMP.Game/Engine.cs'
     driver = lab / 'TABMP.Sim/Driver.cs'
     tiles = lab / 'TABMP.Sim/TilePhase.cs'
-    e, d, t = (p.read_text(encoding='utf-8') for p in (engine, driver, tiles))
+    context = lab / 'TABMP.Sim/SimContext.cs'
+    e, d, t, c = (p.read_text(encoding='utf-8') for p in (engine, driver, tiles, context))
     for check in ('AccessTools.FieldRefAccess<DXEntity, Action>("EventOnUpdate")',
                   'AccessTools.FieldRefAccess<DXEntity, float>("_H")',
                   'AccessTools.PropertyGetter(typeof(DXEntity), "FreeingToPool")',
@@ -23,9 +24,37 @@ def apply(lab):
         raise ValueError('Unexpected shared event dispatch')
     # Only replace the two field access delegates. Keep the original event
     # snapshot, sprite progress, ID reads, reseeds and every callback in order.
-    e = _replace(e, dispatch, _BIND + '\n\n\t' + dispatch.replace('DispatchUpdate', 'SharedEvents')
-                 + '\n\t{\n' + body[:-len(end)] + '\n\t}\n\n\t' + dispatch)
-    tick = 'public static void FastTick(long n, int entities)\n\t{'
+    shared = dispatch.replace('DispatchUpdate', 'SharedEvents') + '\n\t{\n' + body[:-len(end)] + '\n\t}'
+    # The compiled tile receives references to this worker's TLS, never
+    # copies of its values. Nested updates and draws use those same slots.
+    seeded = 'internal static void InvokeSeededHandlers(DXEntity e, Action snapshot)'
+    handlers = _body(c, seeded)
+    aliases = '''		ref bool installed = ref _installed;
+		ref ulong context = ref _ctxKey;
+		ref ulong stream = ref _rngState;
+'''
+    prefix, separator, invoke = handlers.partition(aliases)
+    if not separator or any(line.strip() and not line.strip().startswith('//') for line in prefix.splitlines()):
+        raise ValueError('Unexpected seeded handler aliases')
+    refs = 'ref bool installed, ref ulong context, ref ulong stream'
+    args = 'ref installed, ref context, ref stream'
+    c = _replace(c, seeded, f'''internal delegate void UnitLoop(TilePhase.Tile tile, {refs});
+
+	internal static Action<TilePhase.Tile> BindUnitThread(UnitLoop loop)
+		=> tile => loop(tile, ref _installed, ref _ctxKey, ref _rngState);
+
+	internal static void InvokeUnitHandlers(DXEntity e, Action snapshot, {refs})
+	{{
+{invoke}
+	}}
+
+	{seeded}''')
+    unit = _replace(shared, 'SharedEvents(DXEntity e, Action action, bool isZX)',
+                    f'UnitEvents(DXEntity e, Action action, bool isZX, {refs})')
+    unit = _replace(unit, 'SimContext.InvokeSeededHandlers(e, action);',
+                    f'SimContext.InvokeUnitHandlers(e, action, {args});')
+    e = _replace(e, dispatch, '\n\n\t'.join((_BIND, shared, unit, dispatch)))
+    tick = 'if (_seedHandlers) Log.Info("RESEED handler loop enabled");\n\t\t}'
     e = _replace(e, tick, tick + '''
 		if (!_sharedLoopChecked && ReplayClock.Optimize) PrepareSharedLoop();''')
 
@@ -75,7 +104,7 @@ def apply(lab):
 			}''')
     field = 'private static DXEntity[] _ents;'
     t = _replace(t, field, field + '\n\n\tinternal static DXEntity SharedEntityAt(int i) => _ents[i];')
-    for path, source in ((engine, e), (driver, d), (tiles, t)):
+    for path, source in ((engine, e), (driver, d), (tiles, t), (context, c)):
         path.write_text(source, encoding='utf-8')
 
 
@@ -87,9 +116,15 @@ _BIND = '''private static bool _sharedLoopChecked;
 		_sharedLoopChecked = true;
 		if (Environment.GetEnvironmentVariable("TABMP_PROBE_SHARED_LOOP") != "1" ||
 			ModInfo.Build?.Id != "gog" || ModInfo.Build.Md5 != ModInfo.ExpectedExeMd5) return;
+		if (_seedHandlers && Environment.GetEnvironmentVariable("TABMP_PROBE_UNIT_LOOP") == "1")
+		{
+			try { SharedLoop = BindSharedLoop(true); }
+			catch (Exception) { SharedLoop = null; }
+			Log.Info("UNIT LOOP enabled=" + (SharedLoop != null));
+		}
 		try
 		{
-			SharedLoop = BindSharedLoop();
+			if (SharedLoop == null) SharedLoop = BindSharedLoop(false);
 		}
 		catch (Exception)
 		{
@@ -100,7 +135,7 @@ _BIND = '''private static bool _sharedLoopChecked;
 
 	// One compiled call per tile. Resolve each live entity at its original
 	// index and check its current lifecycle, even after earlier callbacks.
-	private static Action<TilePhase.Tile> BindSharedLoop()
+	private static Action<TilePhase.Tile> BindSharedLoop(bool unit)
 	{
 		const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic |
 			BindingFlags.Public | BindingFlags.DeclaredOnly;
@@ -129,10 +164,22 @@ _BIND = '''private static bool _sharedLoopChecked;
 
 		// EventOnUpdate is captured before sprite progress. Read _H only
 		// after the last callback and always use the actual LastH setter.
+		ParameterExpression installed = null, context = null, stream = null;
+		var action = Expression.Field(e, onUpdate);
+		MethodCallExpression events;
+		if (unit)
+		{
+			installed = Expression.Parameter(typeof(bool).MakeByRefType(), "installed");
+			context = Expression.Parameter(typeof(ulong).MakeByRefType(), "context");
+			stream = Expression.Parameter(typeof(ulong).MakeByRefType(), "stream");
+			var method = typeof(Engine).GetMethod(nameof(UnitEvents), BindingFlags.NonPublic | BindingFlags.Static);
+			events = Expression.Call(method, e, action, Expression.Constant(true), installed, context, stream);
+		}
+		else
+			events = Expression.Call(typeof(Engine), nameof(SharedEvents), null, e, action, Expression.Constant(true));
 		var update = Expression.IfThenElse(fast.Body,
 			Expression.Block(
-				Expression.Call(typeof(Engine), nameof(SharedEvents), null,
-					e, Expression.Field(e, onUpdate), Expression.Constant(true)),
+				events,
 				Expression.Call(e, last, Expression.Field(e, height))),
 			Expression.Call(typeof(Engine), nameof(UpdateSharedTile), null, e));
 		var owned = Expression.Block(
@@ -148,6 +195,12 @@ _BIND = '''private static bool _sharedLoopChecked;
 			Expression.Assign(i, start),
 			Expression.Loop(Expression.IfThenElse(Expression.LessThan(i, Expression.Add(start, count)),
 				step, Expression.Break(done)), done));
+		if (unit)
+		{
+			var seeded = Expression.Lambda<SimContext.UnitLoop>(loop, t, installed, context, stream).Compile();
+			RuntimeHelpers.PrepareDelegate(seeded);
+			return SimContext.BindUnitThread(seeded);
+		}
 		var run = Expression.Lambda<Action<TilePhase.Tile>>(loop, t).Compile();
 		RuntimeHelpers.PrepareDelegate(run);
 		return run;

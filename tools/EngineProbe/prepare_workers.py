@@ -59,11 +59,12 @@ def apply(lab):
             'Action<DXEntity> update, int threads, bool near = false)')
     replace('ParallelFor(count, _tileJob, threads);',
             'ParallelFor(count, _tileJob, threads, near ? WaitPhase.Near : WaitPhase.Shared);')
-    replace('_next = 0;', '''// Only independent classifier blocks and raw private finders
-		// can borrow the coordinator. All gameplay callbacks still run later.
+    replace('_next = 0;', '''// Only independent classifier and cell reads, and private
+		// finders can borrow the coordinator. No gameplay callbacks.
 		// Reserve block zero before allowing any worker to claim a block.
 		bool assist = ReplayClock.Optimize && (
 			(phase == WaitPhase.Classify && count >= 8 && _assistClassify) ||
+			(phase == WaitPhase.Cells && count >= 4 && BalanceTiles) ||
 			(phase == WaitPhase.Routes && count >= 4 && _workers.Length == 3));
 		_next = assist ? 1 : 0;''')
     replace('Volatile.Write(ref _pending, _workers.Length);', '''Volatile.Write(ref _pending, _elastic ? 1 : _workers.Length);
@@ -141,8 +142,9 @@ def apply(lab):
 
 
 TIMING = r'''private static long _spinTicks = Stopwatch.Frequency / 2000;
-	public enum WaitPhase { Default, Shared, Near, Capture, Classify, Routes }
+	public enum WaitPhase { Default, Shared, Near, Capture, Classify, Routes, Cells }
 	private static bool _assistClassify;
+	internal static bool BalanceTiles { get; private set; }
 	private static long _coordinatorTicks, _nearCoordinatorTicks, _sharedCoordinatorTicks;
 	private static long _captureSpinTicks, _roundSpinTicks;
 	private static PhaseTiming _timing;
@@ -204,6 +206,7 @@ TIMING = r'''private static long _spinTicks = Stopwatch.Frequency / 2000;
 			throw new InvalidOperationException("Invalid TABMP_PROBE_ELASTIC");
 		_elastic = elastic == "1";
 		_assistClassify = (n == 3 || n == 4) && Environment.GetEnvironmentVariable("TABMP_PROBE_CLASSIFY") == "1";
+		BalanceTiles = n == 3 && Environment.GetEnvironmentVariable("TABMP_PROBE_TILE_BALANCE") == "1";
 		string measure = Environment.GetEnvironmentVariable("TABMP_PROBE_BARRIER");
 		if (!string.IsNullOrEmpty(measure) && measure != "1" && measure != "0")
 			throw new InvalidOperationException("Invalid TABMP_PROBE_BARRIER");

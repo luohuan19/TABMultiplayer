@@ -1,4 +1,4 @@
-"""Avoid a redundant tile pass and contended counters in optimized cloud rooms."""
+"""Reduce redundant tile work and balance independent jobs in optimized cloud rooms."""
 
 from textwrap import indent
 
@@ -44,6 +44,7 @@ def apply(lab):
         raise ValueError('Unexpected tile indexing loop')
     serial = d[d.index(start) + len('\t\tint num2 = 0;\n'):d.index(end)]
     d = _replace(d, serial, '''		_markResident = null;
+		_balanceTiles = false;
 		if (ReplayClock.Optimize && ((count >= 8 * TileCellBlock && ThreadsWanted >= 4) ||
 			(ThreadsWanted == 3 && TilePhase.ThreeWorkerCells && count >= 4 * TileCellBlock)) &&
 			TileCells > 0 && ModInfo.Build?.Id == "gog" && ModInfo.Build.Md5 == ModInfo.ExpectedExeMd5)
@@ -58,8 +59,21 @@ def apply(lab):
 				case "MapTileCells": return 7;''')
     sort = 'TilePhase.ParallelFor(_allCount, _sortTile, ThreadsWanted);'
     d = _replace(d, sort, 'if (!ordered) ' + sort)
-    # The sprite and position passes select their existing 2x2 groups in
-    # RunPass. Pass the same flag through without changing any run order.
+    # Only the job indices are reordered. Both near passes still visit the
+    # same 2x2 groups and commit in rank order. Prepare their queue once.
+    d = _replace(d, '_tilesEnts = count;', '''if (_balanceTiles) PrepareNearOrder();
+		_tilesEnts = count;''')
+    queue = 'for (int j = 0; j < num; j++)\n\t\t\t{\n\t\t\t\t_runOrder[j] = j;'
+    d = _replace(d, queue, '''if (_balanceTiles && ReplayClock.Optimize && !_tileRev && _orderSeed == 0)
+			{
+				// Resident compaction mutates the shared queue. Never pass
+				// that buffer to either of the two near passes.
+				if (!near) QueueBySize(_runOrder, array[i], num);
+				TilePhase.RunColour(array[i], num, near ? _nearOrder[i] : _runOrder, _tileEnts, body, ThreadsWanted,
+					near: near, residents: _markResident == null ? null : _residentCells);
+				continue;
+			}
+			''' + queue)
     colour = 'TilePhase.RunColour(array[i], num, _runOrder, _tileEnts, body, ThreadsWanted'
     d = _replace(d, colour + ');', colour + ', near: near, residents: _markResident == null ? null : _residentCells);')
 
@@ -175,6 +189,57 @@ CELL_JOBS = '''private const int TileCellBlock = 512;
 	private const int ResidentFlag = 1 << 12;
 	private static readonly bool[] _residentCells = new bool[ResidentFlag];
 	private static Func<DXEntity, bool> _markResident;
+	private static bool _balanceTiles;
+	private static readonly int[][] _nearOrder = new int[4][];
+	private static readonly int[] _sizeBins = new int[512];
+
+	// Same descending size and ascending rank as ScheduleTiles. Avoid
+	// allocating a comparer and closure even for a dense late-wave tile.
+	private static void QueueBySize(int[] order, TilePhase.Tile[] tiles, int count)
+	{
+		const int dense = 511;
+		int largest = 0;
+		for (int i = 0; i < count; ++i)
+		{
+			int size = Math.Min(dense, tiles[i].Count);
+			++_sizeBins[size];
+			if (size > largest) largest = size;
+		}
+		int heavy = _sizeBins[dense], next = 0;
+		for (int size = largest; size >= 0; --size)
+		{
+			int length = _sizeBins[size];
+			_sizeBins[size] = next;
+			next += length;
+		}
+		for (int i = 0; i < count; ++i)
+			order[_sizeBins[Math.Min(dense, tiles[i].Count)]++] = i;
+		Array.Clear(_sizeBins, 0, largest + 1);
+		// Only the first bucket can include different sizes.
+		for (int i = 1; i < heavy; ++i)
+		{
+			int rank = order[i], j = i;
+			while (j > 0 && tiles[order[j - 1]].Count < tiles[rank].Count)
+			{
+				order[j] = order[j - 1];
+				--j;
+			}
+			order[j] = rank;
+		}
+	}
+
+	private static void PrepareNearOrder()
+	{
+		for (int i = 0; i < _groupCount.Length; ++i)
+		{
+			int count = _groupCount[i];
+			if (count == 0) continue;
+			int[] order = _nearOrder[i];
+			if (order == null || order.Length < count)
+				order = _nearOrder[i] = new int[_groupTiles[i].Length];
+			QueueBySize(order, _groupTiles[i], count);
+		}
+	}
 
 	// The checked GOG build reads _Cell and _ID without lazy writes. The
 	// shared list is complete at this barrier. Workers never update an
@@ -211,9 +276,12 @@ CELL_JOBS = '''private const int TileCellBlock = 512;
 
 	private static bool MapTileCells(int count, out int extent)
 	{
-		if (!_tileRev && _orderSeed == 0 && TilePhase.ScheduleResidents)
-			_markResident = TilePhase.IsColonist;
-		TilePhase.ParallelFor((count + TileCellBlock - 1) / TileCellBlock, _readTileCells, ThreadsWanted);
+		bool normal = !_tileRev && _orderSeed == 0;
+		if (normal && TilePhase.ScheduleResidents) _markResident = TilePhase.IsColonist;
+		TilePhase.ParallelFor((count + TileCellBlock - 1) / TileCellBlock, _readTileCells, ThreadsWanted,
+			normal ? TilePhase.WaitPhase.Cells : TilePhase.WaitPhase.Default);
+		// ParallelFor initializes the pool options even on the first tick.
+		_balanceTiles = normal && TilePhase.BalanceTiles;
 		bool ordered = true;
 		for (int start = 0; start < count; start += TileCellBlock)
 		{

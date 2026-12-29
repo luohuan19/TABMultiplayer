@@ -332,16 +332,49 @@ public sealed partial class Session
 
     internal sealed class AuthorityTiming
     {
-        const int Window = 300;
+        const int Window = 300, Warmup = 30;
         readonly Stopwatch clock;
         readonly long[] frame = new long[(int)RoomPhase.Count], sums = new long[(int)RoomPhase.Count],
             slow = new long[(int)RoomPhase.Count];
+        readonly long[] boundaries = new long[Window];
+        readonly Pace[] pace = { new Pace(20), new Pace(100), new Pace(Window) };
         long frameElapsed, firstFrame, total, peak, peakTick, phaseStart, completed;
         int samples;
         double logic, frameLogic, peakLogic;
 
         internal AuthorityTiming(Stopwatch clock) { this.clock = clock; }
         internal long Now => clock.ElapsedTicks;
+
+        // Compare every pair of completed boundaries N ticks apart, including
+        // pairs spanning a report. The room clock runs through normal pacing
+        // but stops for saves, votes, pauses and empty-room waits.
+        sealed class Pace
+        {
+            readonly int width;
+            long peak, end, low, count;
+
+            internal Pace(int width) { this.width = width; }
+
+            internal void Add(long ticks, long now, long[] history)
+            {
+                if (ticks < Warmup + width) return;
+                long elapsed = now - history[(ticks - width) % Window];
+                if (count == 0 || elapsed > peak)
+                {
+                    peak = elapsed;
+                    end = ticks - 1;
+                }
+                if (elapsed > Stopwatch.Frequency * width / 20) low++;
+                count++;
+            }
+
+            internal string Report()
+            {
+                // Round up so even a sub-microsecond overrun remains visible.
+                long us = (long)Math.Ceiling(peak * 1000000.0 / Stopwatch.Frequency);
+                return $"end{width}={end} us{width}={us} low{width}={low} count{width}={count}";
+            }
+        }
 
         // The synchronous room driver records boundaries around whole passes,
         // never inside an entity or on a worker. No sampling or extra barrier.
@@ -378,10 +411,13 @@ public sealed partial class Session
 
         internal void Finish(long ticks, long begin)
         {
-            long work = Now - begin;
+            long now = Now, work = now - begin;
             // Only a finished tick contributes to the window. A failure in
             // publication can leave Frame and Split populated for the next tick.
             completed = ticks;
+            // Read the oldest boundary before overwriting its ring slot.
+            foreach (var p in pace) p.Add(ticks, now, boundaries);
+            boundaries[ticks % Window] = now;
             firstFrame += frameElapsed;
             logic += frameLogic;
             total += work;
@@ -417,6 +453,7 @@ public sealed partial class Session
             long PeakUs(RoomPhase part) => (long)(slow[(int)part] * 1000000.0 / Stopwatch.Frequency);
             Log.Info($"AUTH SLOW ticks={ticks} tick={peakTick} totalUs={maxUs} logicUs={(long)(peakLogic * 1000)} " +
                 $"deferredUs={PeakUs(RoomPhase.Deferred)} publishUs={PeakUs(RoomPhase.Publish)} " + Breakdown(slow, 1));
+            Log.Info($"AUTH PACE ticks={ticks} {pace[0].Report()} {pace[1].Report()} {pace[2].Report()}");
             Array.Clear(sums, 0, sums.Length);
             firstFrame = total = peak = 0;
             samples = 0;
@@ -542,7 +579,8 @@ public sealed partial class Session
                 // world until its receipt has been counted by VerifyRoomStart.
                 if (tick > 0 && !completedGame && !timedOut && Mayors.RoomRound == 0 && tick + 1 < limit) ApplyReturns();
                 csv?.WriteLine($"{tick},{clock.ElapsedMilliseconds}," + string.Join(",", peers.Select(p => p.VerifiedTick)));
-                // Exclude pacing, admission, manual pauses, elections and saves.
+                // Compute time starts after pacing. Pace uses the interval
+                // from the previous completed boundary, including pacing.
                 roomTiming.Finish(tick + 1, begin);
                 if (tick == 0)
                 {

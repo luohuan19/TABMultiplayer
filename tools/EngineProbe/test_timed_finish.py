@@ -42,13 +42,14 @@ class Session {
     internal class Stopwatch {
         public static long Time;
         public const long Frequency = 1000;
-        readonly long start = Time;
+        long start = Time;
+        long? stopped;
         public static Stopwatch StartNew() => new Stopwatch();
-        public long ElapsedMilliseconds => Time - start;
+        public long ElapsedMilliseconds => (stopped ?? Time) - start;
         public long ElapsedTicks => ElapsedMilliseconds;
         public TimeSpan Elapsed => TimeSpan.FromMilliseconds(ElapsedMilliseconds);
-        public void Start() {}
-        public void Stop() {}
+        public void Start() { if (stopped != null) start += Time - stopped.Value; stopped = null; }
+        public void Stop() { stopped ??= Time; }
     }
     class DXGame {}
     class NetCommand {
@@ -84,8 +85,10 @@ class Session {
     static class Log {
         public static readonly List<string> Timings = new();
         public static readonly List<string> Phases = new();
+        public static readonly List<string> Pace = new();
         public static void Info(string line) {
             if (line.StartsWith("AUTH TIMING ")) Timings.Add(line);
+            if (line.StartsWith("AUTH PACE ")) Pace.Add(line);
             if (line.StartsWith("AUTH PHASES ") || line.StartsWith("AUTH SLOW ")) Phases.Add(line);
         }
     }
@@ -204,6 +207,7 @@ class Session {
     }
     NetCommand WaitMayor(AuthorityWire.Peer[] peers, long tick) {
         Check(tick == timerTicks + votes && Mayors.RoomRound > 0 && !peers[0].FinishReceived);
+        Stopwatch.Time += 60000;
         votes++;
         return new NetCommand();
     }
@@ -248,6 +252,12 @@ class Session {
         // Exclude 100 ms of pacing per tick and 200 ms of admission.
         // Include the single 300 ms stall only in the first window.
         Run(0, timer:"600");
+        Check(Log.Pace.SequenceEqual(new[] {
+            "AUTH PACE ticks=300 end20=49 us20=2380000 low20=251 count20=251 " +
+            "end100=129 us100=11900000 low100=171 count100=171 end300=0 us300=0 low300=0 count300=0",
+            "AUTH PACE ticks=600 end20=319 us20=2420000 low20=551 count20=551 " +
+            "end100=399 us100=12100000 low100=471 count100=471 end300=599 us300=36300000 low300=271 count300=271"
+        }));
         Check(Log.Timings.SequenceEqual(new[] {
             "AUTH TIMING ticks=300 logicUs=7000 physicsOrdersUs=4000 deferredUs=2000 publishUs=6000 otherUs=1000 totalUs=20000 maxUs=319000",
             "AUTH TIMING ticks=600 logicUs=9000 physicsOrdersUs=3000 deferredUs=2000 publishUs=6000 otherUs=1000 totalUs=21000 maxUs=21000"
@@ -266,6 +276,8 @@ class Session {
         Log.Timings.Clear();
         Log.Phases.Clear();
         Run(0, timer:"301");
+        Check(Log.Pace.Last() == "AUTH PACE ticks=301 end20=300 us20=2382000 low20=252 count20=252 " +
+              "end100=300 us100=11902000 low100=172 count100=172 end300=0 us300=0 low300=0 count300=0");
         Check(Log.Timings.Count == 2 && Log.Phases.Count == 4);
         Check(Log.Timings[1] == "AUTH TIMING ticks=301 logicUs=9000 physicsOrdersUs=3000 deferredUs=2000 publishUs=6000 otherUs=1000 totalUs=21000 maxUs=21000");
         Check(Log.Phases[2] == "AUTH PHASES ticks=301 " + Costs(2000, 7000));
@@ -296,9 +308,30 @@ class Session {
         sample.Flush();
         Check(Log.Timings.Single() == "AUTH TIMING ticks=1 logicUs=7000 physicsOrdersUs=1000 deferredUs=2000 publishUs=0 otherUs=0 totalUs=10000 maxUs=10000");
         Check(Log.Phases.Count == 2);
+        Check(Log.Pace.Last() == "AUTH PACE ticks=1 end20=0 us20=0 low20=0 count20=0 " +
+              "end100=0 us100=0 low100=0 count100=0 end300=0 us300=0 low300=0 count300=0");
+    }
+    static void CheckPace() {
+        // Two 1ms overruns on either side of a reporting boundary. Every
+        // other measured interval meets 20 TPS exactly. A paused minute
+        // inside the sample and a warm-up stall must both be invisible.
+        var clock = Stopwatch.StartNew();
+        var sample = new AuthorityTiming(clock);
+        for (int tick = 0; tick < 631; tick++) {
+            if (tick == 400) { clock.Stop(); Stopwatch.Time += 60000; clock.Start(); }
+            long begin = clock.ElapsedTicks;
+            Stopwatch.Time += tick == 29 ? 5000 : (tick == 299 || tick == 300) ? 51 : 50;
+            sample.Finish(tick + 1, begin);
+        }
+        sample.Flush();
+        Check(Log.Pace.Last() == "AUTH PACE ticks=631 end20=300 us20=1002000 low20=21 count20=582 " +
+              "end100=300 us100=5002000 low100=101 count100=502 end300=329 us300=15002000 low300=271 count300=302");
+        Run(1);
+        Check(Log.Pace.Last().StartsWith("AUTH PACE ticks=241 end20=49 us20=2380000 low20=192 count20=192 "));
     }
     public static void Main() {
         CheckTimingWindows();
+        CheckPace();
         Run(0); Run(1); Run(2); Run(0, lost:true); Run(1, lost:true);
         saveFailure = true;
         try { Run(1); throw new Exception("Failed timed checkpoint passed"); }

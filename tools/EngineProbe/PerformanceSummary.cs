@@ -196,7 +196,7 @@ internal static class PerformanceSummary
         if (!native) return null;
         if (render == null && display == null && mirror == null)
             throw new NoData("本局尚无可用的性能采样。请将游戏切到前台并继续运行几秒后再试。");
-        var result = new StringBuilder("TABMP v4.4.9 云端房间");
+        var result = new StringBuilder("TABMP v4.4.10 云端房间");
         if (render != null) result.Append(Format($" · {Number(render, 1):0} 人"));
         result.AppendLine();
         if (render != null && Number(render, 2) > 0 && Number(render, 3) > 0)

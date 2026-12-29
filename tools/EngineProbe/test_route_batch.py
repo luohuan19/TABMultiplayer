@@ -133,6 +133,7 @@ namespace Algorithms
     {
         public static uint[,] Map = new uint[256, 256];
         public static int Live, Workers;
+        public static List<int> WorkerTrace;
         public static bool Corrupt;
         public HeuristicFormula Formula;
         public bool ModeAvailableCellsAreZero, Diagonals, HeavyDiagonals, PunishChangeDirection,
@@ -146,7 +147,9 @@ namespace Algorithms
         public List<PathFinderNode> Search(Point a, Point b)
         {
             bool live = mGrid == Map;
+            if (Paths.IsRouteWorker(this) == live) throw new Exception("wrong audit finder");
             if (live) Live++; else System.Threading.Interlocked.Increment(ref Workers);
+            if (!live) WorkerTrace?.Add(a.X);
             if (!live && a.X == 50) throw new InvalidOperationException("worker failed");
             var scratch = (List<PathFinderNode>)(_Result ??= new List<PathFinderNode>());
             scratch.Clear();
@@ -165,6 +168,7 @@ namespace TABMP.Sim
     {
         internal static (int Searched, int Accepted, int Stale, int Errors, int Duplicates, int Saved) Counts =>
             (offered, used, rejected, errors, duplicates, saved);
+        internal static void RestoreAudit() => auditRequested = auditMatched;
         public static List<PathFinderNode> Patched(PathFinderFast pf, Point a, Point b, uint mask, bool near)
         {
             List<PathFinderNode> result = null;
@@ -235,6 +239,8 @@ static class Test
         Environment.SetEnvironmentVariable(Assist, null);
         const string Burst = "TABMP_PROBE_ROUTE_BURST";
         Environment.SetEnvironmentVariable(Burst, null);
+        const string Peak = "TABMP_PROBE_ROUTE_PEAK";
+        Environment.SetEnvironmentVariable(Peak, null);
         const string Dedup = "TABMP_PROBE_ROUTE_DEDUP";
 #if UNSAFE_SCRATCH
         Environment.SetEnvironmentVariable(Dedup, "1");
@@ -320,7 +326,16 @@ static class Test
         Paths.Process();
         Paths.ReportRoutes();
         Require(PathFinderFast.Live == live + 2 && PathFinderFast.Workers == workers + 1 &&
-                Log.Lines.Last() == "NATIVE ROUTE DEDUP duplicates=1 saved=1", "duplicate skipped live audit");
+                Log.Lines.Contains("NATIVE ROUTE DEDUP duplicates=1 saved=1"), "duplicate skipped live audit");
+        // A failed original lookup can skip the postfix. Exercise the gap
+        // separately so a later mismatch cannot mask it.
+        Harmony.Compare = false;
+        Add(0); Add(10); Paths.Process();
+        try { Paths.ReportRoutes(); throw new Exception("audit accepted missing postfix"); }
+        catch (InvalidOperationException error) when (error.Message.Contains("incomplete")) {}
+        Harmony.Compare = true;
+        Paths.RestoreAudit();
+        Paths.ReportRoutes();
         // Only the duplicate's live middle node has a different parent.
         Add(0).OnPathFound += _ => PathFinderFast.Corrupt = true;
         Add(0);
@@ -569,6 +584,91 @@ static class Test
                 Paths.Counts.Accepted == before.Accepted + 16 && PathFinderFast.Live == live + 16 &&
                 trace.Count == 32, "alternating masks restarted live batches");
 
+        // Different masks, including two adjacent cacheable requests, share a
+        // snapshot. Only the worker indices move, never callbacks or reseeds.
+        Environment.SetEnvironmentVariable(Peak, "1");
+        foreach (string dedup in new[] { "0", "1" })
+        {
+            Paths.Clear();
+            trace.Clear();
+            Environment.SetEnvironmentVariable(Dedup, dedup);
+            Install("1");
+            before = Paths.Counts;
+            live = PathFinderFast.Live;
+            PathFinderFast.WorkerTrace = new();
+            var firstMask = Add(110, true); firstMask.UseCache = true;
+            var other = Add(111); other.UseCache = true; other.Mask = 2;
+            var fromCache = Add(112); fromCache.UseCache = true; fromCache.Mask = 2;
+            Add(7); Add(17); Add(7);
+            Add(97).Destiny = new(245, 0); // Same length as the 148-cell route below.
+            Add(107);
+            var shortOne = Add(25); shortOne.Mask = 2; shortOne.Destiny = new(55, 0);
+            for (int i = 0; i < 9; i++) Add(200 + i).Destiny = new(205 + i, 0);
+            Paths.Process();
+            int[] expected = dedup == "1" ? new[] { 7, 17, 97, 107, 110, 111, 25 }
+                                          : new[] { 7, 7, 17, 97, 107, 110, 111, 25 };
+            // The harness drains worker indexes in reverse to exercise scratch reuse.
+            Require(PathFinderFast.WorkerTrace.SequenceEqual(expected.Reverse()), "peak dispatch order");
+            PathFinderFast.WorkerTrace = null;
+            Require(trace.Count == 18 && string.Join(",", trace.Take(9)) ==
+                "110/1,111/2,112/3,7/4,17/5,7/6,97/7,107/8,25/9" && Paths.Pending == 0,
+                "peak reordered callbacks or reseeds");
+            Require(Paths.Counts.Searched == before.Searched + expected.Length &&
+                    Paths.Counts.Accepted == before.Accepted + 8 && PathFinderFast.Live == live + 9 &&
+                    !ReferenceEquals(firstMask.Path, other.Path) && ReferenceEquals(other.Path, fromCache.Path),
+                    "peak merged different masks, lost a cache hit or ran a tiny route");
+        }
+
+        // A short-only burst cannot start a speculative batch. The same
+        // request can join an existing one, subject to all the live guards.
+        Paths.Clear();
+        before = Paths.Counts;
+        for (int i = 0; i < 22; i++) Add(i).Destiny = new(i + 35, 0);
+        Paths.Process();
+        Require(Paths.Counts.Searched == before.Searched, "peak started a short-only burst");
+        Paths.Clear();
+        trace.Clear();
+        before = Paths.Counts;
+        live = PathFinderFast.Live;
+        var leading = Add(3);
+        var changedGrid = Add(42); changedGrid.Destiny = new(71,0); changedGrid.Mask = 2;
+        var changedMask = Add(32);
+        var stopped = Add(13);
+        for (int i = 0; i < 13; i++) Add(200 + i).Destiny = new(205 + i, 0);
+        leading.OnPathFound += _ => {
+            PathFinderFast.Map[255,255]++;
+            changedMask.Mask = 2;
+            Paths.Cancel(stopped.UserData);
+            Add(21, true);
+        };
+        Paths.Process();
+        Require(Paths.Counts.Searched == before.Searched + 4 && Paths.Counts.Stale == before.Stale + 2 &&
+                Paths.Counts.Accepted == before.Accepted + 1 && PathFinderFast.Live == live + 16 &&
+                changedGrid.Path[1].Y == PathFinderFast.Map[255,255] &&
+                stopped.Status == Request.TStatus.Cancelled && trace.Count == 17 &&
+                string.Join(",", trace.Take(5)) == "3/1,21/2,42/3,32/4,200/6",
+                "peak accepted stale map/mask or lost priority/cancellation");
+
+        // An inserted priority request must not repeatedly discard the
+        // remaining mixed batch on a smaller drain either.
+        foreach (string mode in new[] { "1", "audit" })
+        {
+            Paths.Clear();
+            trace.Clear();
+            Install(mode);
+            before = Paths.Counts;
+            live = PathFinderFast.Live;
+            Add(11).OnPathFound += _ => Add(12, true);
+            Add(13).Mask = 2;
+            Add(14); Add(15); Add(16); Add(17);
+            Paths.Process();
+            Require(Paths.Counts.Searched == before.Searched + 6 && Paths.Counts.Accepted == before.Accepted + 6 &&
+                    Paths.Counts.Errors == before.Errors && PathFinderFast.Live == live + (mode == "audit" ? 7 : 1) &&
+                    string.Join(",", trace) == "11/1,12/2,13/3,14/4,15/5,16/6,17/7",
+                    "peak restarted a mixed batch or failed audit");
+        }
+        Environment.SetEnvironmentVariable(Peak, "0");
+
         // Run for both the thread-static and the per-instance finder variants.
         var finder = DXVision.DXWorldGrid.LiveFinder;
         var scratch = typeof(PathFinderFast).GetField("_Result",
@@ -609,6 +709,7 @@ static class Test
         CheckOwner("1", 4, false);
         CheckOwner("1", 3, false, duplicate: true); // only three unique searches
         CheckOwner("1", 3, true, interrupt: true);
+        Environment.SetEnvironmentVariable(Peak, "1");
         CheckOwner("1", 3, true);
 
         scratch.SetValue(finder, null);

@@ -29,6 +29,14 @@ class SharedLoop(TestCase):
 
     def test_refuse_source_drift_atomically(self):
         self.tiles.write_text(self.tiles.read_text().replace('_update(dXEntity);', 'Other(dXEntity);'))
+        self.assert_rejected()
+
+    def test_refuse_new_side_effect_before_aliases(self):
+        self.context.write_text(self.context.read_text().replace(
+            'ref bool installed = ref _installed;', 'Observe();\n\t\tref bool installed = ref _installed;'))
+        self.assert_rejected()
+
+    def assert_rejected(self):
         files = [self.tiles, self.driver, self.engine, self.context]
         before = [p.read_bytes() for p in files]
         with self.assertRaises(ValueError):
@@ -38,17 +46,29 @@ class SharedLoop(TestCase):
     def test_preserve_ordinary_dispatch_and_commit(self):
         engine = self.engine.read_text()
         tiles = self.tiles.read_text()
-        context = self.context.read_bytes()
+        context = self.context.read_text()
         prepare_sharedloop.apply(self.lab)
         for old, new, anchor in ((engine, self.engine.read_text(), 'private static void DispatchUpdate('),
                                  (tiles, self.tiles.read_text(), 'public static void RunColour(')):
             self.assertEqual(old[old.index(anchor):], new[new.index(anchor):])
-        self.assertEqual(context, self.context.read_bytes())
+        patched = self.context.read_text()
+        extra = part(patched, 'internal delegate void UnitLoop(', 'internal static void InvokeSeededHandlers(')
+        self.assertEqual(context, patched.replace(extra, ''))
+        self.assertIn('loop(tile, ref _installed, ref _ctxKey, ref _rngState)', extra)
+        body = extra.split('internal static void InvokeUnitHandlers(')[1]
+        for field in ('_installed', '_ctxKey', '_rngState'):
+            self.assertNotIn(field, body)
+        self.assertIn(body.split('\n\t{\n')[1].strip(), context)
 
     def program(self):
         prepare_sharedloop.apply(self.lab)
         e, c, d, t = (p.read_text() for p in (self.engine, self.context, self.driver, self.tiles))
         sim = part(c, 'public static class SimContext', '/// <summary>Host and client use different local bands')
+        sim = sim.replace('=> tile => loop(tile, ref _installed, ref _ctxKey, ref _rngState);',
+                          '''=> AccessTools.NoByRef ? throw new NotSupportedException() : tile => {
+                              Interlocked.Increment(ref Engine.UnitTiles);
+                              loop(tile, ref _installed, ref _ctxKey, ref _rngState);
+                          };''')
         engine = part(e, 'private sealed class RefEq', '/// <summary>DXGame._Entities')
         engine += part(e, 'public static void FastTick', '/// <summary>A plain entity')
         engine += part(e, 'internal static void UpdateSharedTile', '/// <summary>The same with timing')
@@ -105,7 +125,7 @@ static class ModInfo {
     public static BuildInfo Build = new();
 }
 static class AccessTools {
-    public static bool Bad;
+    public static bool Bad, NoByRef;
     public static MethodInfo PropertyGetter(Type type, string name) =>
         Bad ? null : type.GetProperty(name).GetMethod;
 }
@@ -120,13 +140,13 @@ static class Engine {
     public static bool FreeingToPool(DXEntity e) => e.FreeingToPool;
     static void EntityUpdate(DXEntity e) => Trace.Values.Add(7000 + e.ID);
     // ENGINE
-    public static int LoopCalls;
+    public static int LoopCalls, UnitTiles;
     public static bool Seeded => _seedHandlers;
     public static void Reset() {
         SharedLoop = null;
         _sharedLoopChecked = _seedOptionRead = false;
         FastTick(0, 100);
-        LoopCalls = 0;
+        LoopCalls = UnitTiles = 0;
         var bound = SharedLoop;
         if (bound != null) SharedLoop = t => { Interlocked.Increment(ref LoopCalls); bound(t); };
     }
@@ -158,6 +178,7 @@ static class TilePhase {
 }
 class Test {
     const string Setting = "TABMP_PROBE_SHARED_LOOP";
+    const string UnitSetting = "TABMP_PROBE_UNIT_LOOP";
     static void Check(bool ok) { if (!ok) throw new Exception("shared tile dispatch mismatch"); }
     static List<ulong>[] Round(bool optimize, bool trace, bool own, bool fast) {
         Environment.SetEnvironmentVariable(Setting, optimize ? "1" : "0");
@@ -199,6 +220,16 @@ class Test {
                     a.ID++;
                     Check(SimContext.TryNext(native, out var draw));
                     Trace.Values.Add(draw);
+                    using (SimContext.Enter()) {
+                        Engine.UpdateSharedTile(new DXEntity {
+                            ID=a.ID+1000, EventOnUpdate=() => {
+                                SimContext.Observe();
+                                Check(SimContext.TryNext(DXRandom.Global, out var nested));
+                                Trace.Values.Add(nested);
+                            }
+                        });
+                    }
+                    SimContext.Observe();
                 };
                 a.EventOnUpdate += () => {
                     SimContext.Observe();
@@ -228,10 +259,15 @@ class Test {
         }
         foreach (var worker in workers) worker.Join();
         Check(Engine.LoopCalls == (optimize ? 2 * threads : 0));
+        bool units = optimize && Engine.Seeded && !AccessTools.NoByRef &&
+            Environment.GetEnvironmentVariable(UnitSetting) == "1";
+        Check(Engine.UnitTiles == (units ? 2 * threads : 0));
         return output;
     }
     static void Main() {
         Environment.SetEnvironmentVariable(Setting, "1");
+        Environment.SetEnvironmentVariable(UnitSetting, "1");
+        Environment.SetEnvironmentVariable("TABMP_PROBE_RESEED", "1");
         ReplayClock.Optimize = false; Engine.Reset(); Check(Engine.SharedLoop == null);
         ReplayClock.Optimize = true;
         ModInfo.Build.Id = "steam"; Engine.Reset(); Check(Engine.SharedLoop == null);
@@ -239,12 +275,21 @@ class Test {
         ModInfo.Build.Md5 = ModInfo.ExpectedExeMd5;
         AccessTools.Bad = true; Engine.Reset(); Check(Engine.SharedLoop == null);
         AccessTools.Bad = false;
+        AccessTools.NoByRef = true;
+        Round(true, false, false, true); // Fall back to the existing compiled tile.
+        AccessTools.NoByRef = false;
+        foreach (string invalid in new[] { "0", "true", " 1" }) {
+            Environment.SetEnvironmentVariable(UnitSetting, invalid);
+            Round(true, false, false, true);
+        }
+        foreach (string unit in new string[] { null, "1" })
         foreach (bool trace in new[] { false, true })
         foreach (bool owner in new[] { false, true })
         foreach (bool fast in new[] { true, false }) {
             // Use the ordinary event loop as the reference for both reseed
             // modes. Round checks that both original subscriptions fired,
             // despite the sprite replacing the event before OnUpdate.
+            Environment.SetEnvironmentVariable(UnitSetting, unit);
             Environment.SetEnvironmentVariable("TABMP_PROBE_RESEED", "0");
             var old = Round(false, trace, owner, fast);
             Check(!Engine.Seeded);

@@ -5,6 +5,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
+import room_timing
 import verify_native
 
 
@@ -128,10 +129,15 @@ class ReceiptTests(unittest.TestCase):
                   'spritesUs=300 systemsUs=0 pathsUs=2000 interpUs=0 checksumUs=239')
         average = 'AUTH PHASES ticks=300 ' + phases
         peak = 'AUTH SLOW ticks=300 tick=127 totalUs=140040 logicUs=90000 deferredUs=100 publishUs=5000 ' + phases
-        numeric[4:4] = [average, peak]
+        pace = ('AUTH PACE ticks=300 end20=187 us20=1169000 low20=12 count20=251 '
+                'end100=201 us100=5217000 low100=3 count100=171 end300=0 us300=0 low300=0 count300=0')
+        numeric[4:4] = [average, peak, pace]
         # Serve flushes the last 60 completed samples after the final ACKs.
         numeric[-1:-1] = [line.replace('ticks=300', 'ticks=360').replace('tick=127', 'tick=359')
                           for line in (timing, average, peak)]
+        numeric.insert(-1, 'AUTH PACE ticks=360 end20=187 us20=1169000 low20=12 count20=311 '
+                       'end100=201 us100=5217000 low100=3 count100=231 '
+                       'end300=329 us300=13977000 low300=0 count300=31')
         binding = f'NATIVE BEGIN source=True count=7025 rows={D}'
         numeric.insert(0, binding)
         self.save(moved, numeric[:2] + ['unrelated event'] * 150 +
@@ -140,6 +146,8 @@ class ReceiptTests(unittest.TestCase):
                    events + ' private', events.replace('effects=7', 'effects=private'),
                    timing + ' private', timing.replace('logicUs=53102', 'logicUs=private'),
                    average + ' private', peak.replace('tick=127', 'tick=private'),
+                   pace + ' private', pace.replace('end100=201', 'end100=private'),
+                   pace.replace(' count300=0', ''), pace.replace('low20=12', 'low20=-1'),
                    average.replace('sharedUs=42000', 'sharedUs=private'), peak + ' name=private',
                    binding + ' private', binding.replace('True', 'False'),
                    'AUTH FINAL slot=2 ack=0 duplicates=0 failure=private',
@@ -147,6 +155,9 @@ class ReceiptTests(unittest.TestCase):
                    'unrelated ' + numeric[2], 'SEAT READY slot=1 private'] + numeric[2:])
         result = extract()
         self.assertEqual(list(verify_native.messages(result)), numeric)
+        report = room_timing.summary(result.read_text(encoding='utf-8-sig').splitlines())
+        self.assertIn('低于 20 TPS 的窗口 12/311 个', report)
+        self.assertIn('低于 20 TPS 的窗口 0/31 个', report)
         self.assertNotIn(b'private', result.read_bytes())
         peers = [self.save('one', client()), self.save('two', client(2, returned=True))]
         self.assertTrue(verify_native.compare(result, peers, min_ticks=360, require_fps=80))

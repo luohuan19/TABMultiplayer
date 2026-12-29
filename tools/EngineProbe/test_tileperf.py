@@ -36,8 +36,13 @@ class TileHooks(TestCase):
         colour = 'TilePhase.RunColour(array[i], num, _runOrder, _tileEnts, body, ThreadsWanted'
         scheduled = colour + ', near: near, residents: _markResident == null ? null : _residentCells);'
         self.assertEqual(after.count(scheduled), 1)
+        dispatch = after.split('private static void RunPass')[1]
+        guard = 'if (_balanceTiles && ReplayClock.Optimize && !_tileRev && _orderSeed == 0)'
+        self.assertIn(guard, dispatch)
+        self.assertIn('TilePhase.RunColour(array[i], num, near ? _nearOrder[i] : _runOrder,', dispatch)
+        ordinary = dispatch[:dispatch.index(guard)] + dispatch[dispatch.index('for (int j = 0; j < num; j++)'):]
         self.assertEqual(before.split('private static void RunPass')[1],
-                         after.split('private static void RunPass')[1].replace(scheduled, colour + ');'))
+                         ordinary.replace(scheduled, colour + ');'))
         phase = self.phase.read_text()
         for counter in ('OpsCaptured', 'TilesRun'):
             self.assertIn('else Interlocked.Increment(ref ' + counter + ');', phase)
@@ -87,6 +92,9 @@ class TileHooks(TestCase):
         mod = Path(__file__).resolve().parents[2] / 'mod/TABMP.LS2/TABMP'
         for source in ('ModInfo.cs', 'GameBuild.cs'):
             shutil.copyfile(mod / source, self.lab / source)
+        shutil.copyfile(Path(__file__).with_name('EntityChecks.cs'), self.lab / 'EntityChecks.cs')
+        (self.lab / 'Checksum.cs').write_text(
+            'namespace TABMP.Sim { class Checksum { public struct Row { public ulong Id; } } }')
         # Count actual sort jobs and allow a failure after a successful read.
         sort = sort.replace('TilePhase.Tile tile = _allTiles[i];', '''
             Interlocked.Increment(ref sorts);
@@ -102,14 +110,16 @@ class TileHooks(TestCase):
         self._build_harness()
         (self.lab / 'Test.csproj').write_text(
             '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
-            '<OutputType>Exe</OutputType><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
+            '<AllowUnsafeBlocks>true</AllowUnsafeBlocks><OutputType>Exe</OutputType>'
+            '<NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
         subprocess.run(['dotnet', 'build', '--configuration', 'Release'], cwd=self.lab, check=True, timeout=90)
         binary = self.lab / 'bin/Release/net8.0/Test.dll'
 
-        def run(threads=4, elastic=1, barriers=0, schedule=None, three=0):
+        def run(threads=4, elastic=1, barriers=0, schedule=None, three=0, balance=0):
             env = {k: v for k, v in os.environ.items() if not k.startswith('TABMP_PROBE_')}
             env.update(TILE_TEST_THREADS=str(threads), TABMP_PROBE_ELASTIC=str(elastic),
-                       TABMP_PROBE_BARRIER=str(barriers), TABMP_PROBE_THREE_CELLS=str(three))
+                       TABMP_PROBE_BARRIER=str(barriers), TABMP_PROBE_THREE_CELLS=str(three),
+                       TABMP_PROBE_TILE_BALANCE=str(balance))
             if schedule is not None:
                 env['TABMP_PROBE_TILE_SCHEDULE'] = str(schedule)
             return subprocess.run(['dotnet', binary], cwd=self.lab, check=True, timeout=90,
@@ -126,6 +136,10 @@ class TileHooks(TestCase):
         self.assertIn('cells=True traces=ok', run(threads=3, three=1))
         self.assertIn('cells=True traces=ok', run(threads=3, three=1, elastic=0, schedule=0))
         self.assertIn('cells=False traces=ok', run(threads=2, three=1))
+        for elastic in (0, 1):
+            self.assertIn('cells=True traces=ok', run(threads=3, three=1, elastic=elastic, balance=1))
+        self.assertIn('cells=False traces=ok', run(threads=3, balance=1))
+        self.assertIn('cells=True traces=ok', run(threads=4, balance=1))
 
 
 ENTITY = r'''
@@ -154,6 +168,7 @@ TEST = r'''
         static readonly int ThreadsWanted = int.Parse(Environment.GetEnvironmentVariable("TILE_TEST_THREADS") ?? "4");
         static bool Three => ThreadsWanted == 3 && Environment.GetEnvironmentVariable("TABMP_PROBE_THREE_CELLS") == "1";
         static bool Enabled => ThreadsWanted >= 4 || Three;
+        static bool Balance => Three && Environment.GetEnvironmentVariable("TABMP_PROBE_TILE_BALANCE") == "1";
         static int Cutoff => Three ? 2048 : 4096;
         static int sorts;
         static bool failSort;
@@ -172,9 +187,12 @@ TEST = r'''
             if (sorts != ((fast || desktop) && sorted ? 0 : TilesUsed)) throw new Exception("incorrect fast path");
             var log = new System.Text.StringBuilder();
             bool workers = !reference && fast && supported && Enabled && _shared.Count >= Cutoff;
+            bool balanced = workers && Balance && !_tileRev && _orderSeed == 0;
+            if (!reference && _balanceTiles != balanced) throw new Exception("unexpected tile schedule");
             for (int i = 0; i < _shared.Count; ++i) {
                 var unit = _shared[i];
-                if (unit.Reads != 1 || workers != unit.OnWorker) throw new Exception("cell read count or thread");
+                if (unit.Reads != 1 || (!balanced && workers != unit.OnWorker) || (balanced && i < 512 && unit.OnWorker))
+                    throw new Exception("cell read count or thread");
                 int x = Math.Min(62, Math.Max(0, unit.Raw.X) / TileCells);
                 int y = Math.Min(62, Math.Max(0, unit.Raw.Y) / TileCells);
                 if (_tileOf[i] != (x | y << 6)) throw new Exception("bad key at " + i);
@@ -182,6 +200,7 @@ TEST = r'''
             }
             foreach (bool near in new[] {false, true, true}) {
                 RunPass(7, unit => {
+                    if (!SimContext.Entered) throw new Exception("coordinator ran a tile");
                     if (!TilePhase.TryNextSimId(out var id)) throw new Exception("missing tile");
                     TilePhase.Capture(() => log.Append(unit.ID).Append(':').Append(id).Append(' '));
                 }, near);
@@ -195,6 +214,29 @@ TEST = r'''
             string original = Run(false, sorted, reference: true);
             if (original != Run(true, sorted) || original != Run(false, sorted, true) || original != Run(false, sorted))
                 throw new Exception("tile trace mismatch");
+        }
+        static void QueueChecks() {
+            // Compare the actual authority scheduler, including equal loads,
+            // both sides of the histogram cutoff, and a reused shorter prefix.
+            var rng = new Random(33);
+            var tiles = new TilePhase.Tile[1024];
+            var order = new int[tiles.Length + 1];
+            var expected = new int[order.Length];
+            foreach (int count in new[] {1, 5, 64, 65, 1024, 127, 18, 512, 2}) {
+                foreach (int upper in new[] {3, 510, 511, 512, 850}) {
+                    for (int i = 0; i < count; ++i) {
+                        tiles[i] = new TilePhase.Tile { Count = i % 5 == 0 ? upper : rng.Next(1, upper + 1) };
+                        expected[i] = i;
+                        order[i] = -1;
+                    }
+                    order[count] = -1;
+                    TABMP.MP.EntityChecks.ScheduleTiles(expected, tiles, count);
+                    QueueBySize(order, tiles, count);
+                    for (int i = 0; i < count; ++i)
+                        if (expected[i] != order[i]) throw new Exception("wrong priority or tie break");
+                    if (order[count] != -1) throw new Exception("queue overflow");
+                }
+            }
         }
         static void ColonistOrder() {
             // Two entities per tile. Some residents are second in their tile.
@@ -260,7 +302,8 @@ TEST = r'''
                 workers = coordinator = 0;
                 Run(true, false);
                 bool marked = schedule && mode < 2;
-                if (marked && (workers != _shared.Count || coordinator != 0))
+                if (marked && (workers + coordinator != _shared.Count ||
+                    (Balance ? coordinator < 512 : coordinator != 0)))
                     throw new Exception("duplicate or missing resident classification");
                 if (!marked && (workers != 0 || coordinator == 0))
                     throw new Exception("unsupported resident scheduling");
@@ -381,7 +424,8 @@ TEST = r'''
                         var unit = _tileEnts[j];
                         int index = unit.Index;
                         int expected = (index + round) % 7 | (((index / 7 + round) % 9) << 6);
-                        if (unit.Reads != 1 || unit.OnWorker != (Enabled && count >= Cutoff) ||
+                        if (unit.Reads != 1 || (!_balanceTiles && unit.OnWorker != (Enabled && count >= Cutoff)) ||
+                            (_balanceTiles && index < 512 && unit.OnWorker) ||
                             tile.Key != expected || _tileOf[index] != expected || unit.ID <= prev)
                             throw new Exception("stale key, generation or order");
                         prev = unit.ID;
@@ -438,6 +482,7 @@ TEST = r'''
             ReplayClock.Optimize = true;
             TilePhase.ParallelFor(1, i=>{}, ThreadsWanted);
             if (Environment.GetEnvironmentVariable("TABMP_PROBE_BARRIER") == "1") { Diagnostics(); return; }
+            QueueChecks();
             ColonistOrder();
             ResidentCells();
             Compare(true);
@@ -465,6 +510,7 @@ TEST = r'''
             _shared[1].ID = _shared[513].ID = _shared[2048].ID = _shared[6144].ID = 0;
             Compare(false);
             TileCells = 16;
+            _orderSeed = 0;
             Fences();
             Measure();
         }

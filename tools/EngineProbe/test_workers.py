@@ -88,8 +88,11 @@ class WorkerHooks(TestCase):
             run('capture', CLASSIFY='1', ELASTIC=elastic)
             run('classify', CLASSIFY='1', ELASTIC=elastic)
             run('classify3', CLASSIFY='1', ELASTIC=elastic)
+            run('cells3', TILE_BALANCE='1', ELASTIC=elastic)
             for mode in ('routes3', 'routes2', 'routes4'):
                 run(mode, CLASSIFY='1', ELASTIC=elastic)
+        run('cells3-off', CLASSIFY='1', ELASTIC='1')
+        run('cells4', TILE_BALANCE='1', ELASTIC='1')
         run('classify-off', CLASSIFY='0', ELASTIC='1')
         run('classify3-off', CLASSIFY='0', ELASTIC='1')
         run('classify2', CLASSIFY='1', ELASTIC='1')
@@ -232,13 +235,15 @@ namespace TABMP {
                 if (done != prior + 5 || calls != 3) throw new Exception("Owner leaked into later generation");
                 return;
             }
-            if (args[0].StartsWith("classify") || args[0].StartsWith("routes")) {
+            if (args[0].StartsWith("classify") || args[0].StartsWith("routes") || args[0].StartsWith("cells")) {
                 bool routes = args[0].StartsWith("routes");
-                int workers = routes ? int.Parse(args[0].Substring(6)) :
-                    args[0].StartsWith("classify3") ? 3 : args[0] == "classify2" ? 2 : 4;
-                bool enabled = routes ? workers == 3 : args[0] == "classify" || args[0] == "classify3";
-                var selected = routes ? TilePhase.WaitPhase.Routes : TilePhase.WaitPhase.Classify;
-                int threshold = routes ? 4 : 8;
+                bool cells = args[0].StartsWith("cells");
+                int workers = args[0].Contains("3") ? 3 : args[0].Contains("2") ? 2 : 4;
+                bool enabled = routes ? workers == 3 : cells ? args[0] == "cells3" :
+                    args[0] == "classify" || args[0] == "classify3";
+                var selected = routes ? TilePhase.WaitPhase.Routes :
+                    cells ? TilePhase.WaitPhase.Cells : TilePhase.WaitPhase.Classify;
+                int threshold = routes || cells ? 4 : 8;
                 Thread owner = Thread.CurrentThread;
                 for (int round = 0; round < 200; round++) {
                     ReplayClock.Optimize = round % 5 != 4;

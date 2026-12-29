@@ -1,16 +1,43 @@
 """Summarize one completed room's numeric authority timings, including older logs."""
 
+from datetime import datetime, timezone
+from pathlib import Path
 import re
 import sys
 
 
 WINDOW = 300
+WARMUP = 30
+WIDTHS = (20, 100, 300)
+PACE_FIELDS = {f'{name}{width}' for width in WIDTHS for name in ('end', 'us', 'low', 'count')}
 TOTALS = dict(logicUs='主模拟', physicsOrdersUs='物理与指令（含基地统计）', deferredUs='延迟回调',
               publishUs='发布', otherUs='其他')
 PHASES = dict(physicsUs='物理', colonyUs='基地统计', ordersUs='指令', beginUs='系统启动',
               localUs='本地对象', tilesUs='分块', sharedUs='单位和建筑', spritesUs='精灵',
               systemsUs='系统收尾', pathsUs='寻路', interpUs='插值', checksumUs='校验')
-RECORD = re.compile(r'(?:[0-9:.]+ \[INF\] \[T[0-9]+\] )?AUTH (TIMING|PHASES|SLOW) (.*)')
+RECORD = re.compile(r'(?:[0-9:.]+ \[INF\] \[T[0-9]+\] )?AUTH (TIMING|PHASES|SLOW|PACE) (.*)')
+
+
+def check_pace(data, window, previous):
+    if set(data) != PACE_FIELDS:
+        raise ValueError('推进速度记录不完整')
+    for width in WIDTHS:
+        end, us, low, count = (data[f'{key}{width}'] for key in ('end', 'us', 'low', 'count'))
+        if count != max(0, window['end'] - WARMUP - width + 1) or low > count:
+            raise ValueError('推进速度窗口数不一致')
+        if not count:
+            if end or us or low:
+                raise ValueError('不足窗口长度却记录了推进速度')
+            continue
+        if not WARMUP + width - 1 <= end < window['end'] or not us or bool(low) != (us > width * 50_000):
+            raise ValueError('最慢推进区间与窗口不匹配')
+        if previous:
+            old_end, old_us, old_low, old_count = (previous[f'{key}{width}']
+                                                   for key in ('end', 'us', 'low', 'count'))
+            if (not 0 <= low - old_low <= count - old_count or us < old_us or
+                    (end == old_end and us != old_us) or
+                    (end != old_end and (end < window['start'] or (low and low == old_low)))):
+                raise ValueError('累计推进速度记录不一致')
 
 
 def read_windows(lines):
@@ -21,7 +48,7 @@ def read_windows(lines):
         if not match:
             continue
         kind, fields = match.groups()
-        if not re.fullmatch(r'[a-zA-Z]+=[0-9]{1,18}( [a-zA-Z]+=[0-9]{1,18})*', fields):
+        if not re.fullmatch(r'[a-zA-Z]+[0-9]*=[0-9]{1,18}( [a-zA-Z]+[0-9]*=[0-9]{1,18})*', fields):
             raise ValueError('耗时记录格式错误')
         data = {k: int(v) for k, v in (field.split('=') for field in fields.split())}
         end = data.pop('ticks', 0)
@@ -38,6 +65,10 @@ def read_windows(lines):
         else:
             if not windows or last != end or kind in windows[-1]:
                 raise ValueError('分项与窗口不匹配')
+            if kind == 'PACE':
+                check_pace(data, windows[-1], windows[-2].get(kind) if len(windows) > 1 else None)
+                windows[-1][kind] = data
+                continue
             expected = set(PHASES)
             if kind == 'SLOW':
                 expected.update(('tick', 'totalUs', 'logicUs', 'deferredUs', 'publishUs'))
@@ -55,6 +86,8 @@ def read_windows(lines):
             windows[-1][kind] = data
     if not windows:
         raise ValueError('没有找到 AUTH TIMING 记录')
+    if any('PACE' in w for w in windows) and not all('PACE' in w for w in windows):
+        raise ValueError('缺少部分 AUTH PACE 记录')
     return windows
 
 
@@ -66,6 +99,22 @@ def summary(lines):
     base, worst = ranked[(len(ranked) - 1) // 2], ranked[-1]
     over = sum(w['TIMING']['totalUs'] * 30 > 1_000_000 for w in complete)
     out = [f"记录 {windows[-1]['end']} 帧，完整窗口 {len(complete)} 个，其中 {over} 个平均超出 30 TPS 预算"]
+    pace = windows[-1].get('PACE')
+    if pace:
+        out.append(f"实测房间推进速度含正常限速，排除前 {WARMUP} 帧、存档、投票、暂停及空房等待。各滑动窗口可能重叠。")
+        for width in WIDTHS:
+            count, low = pace[f'count{width}'], pace[f'low{width}']
+            if not count:
+                out.append(f"预热后不足 {width} 帧")
+                continue
+            end, us = pace[f'end{width}'], pace[f'us{width}']
+            rate = width * 1_000_000 / us
+            # A small overrun can round to exactly 20.000 at three decimals.
+            digits = 6 if low and round(rate, 3) == 20 else 3
+            out.append(f"连续 {width} 帧最慢 {rate:.{digits}f} TPS"
+                       f"（第 {end - width + 1}～{end} 帧），低于 20 TPS 的窗口 {low}/{count} 个")
+    else:
+        out.append("未记录含限速的实际推进速度，仅能评估计算预算")
     # AUTH TIMING excludes pacing and pauses. Report the compute budget only,
     # without implying that the inverse mean is a measured delivery rate.
     if complete:
@@ -112,8 +161,39 @@ def summary(lines):
     return '\n'.join(out)
 
 
+def latest(logs):
+    # Read the newest archived receipt only. Never inspect the live game,
+    # follow links or silently substitute an older run when parsing fails.
+    if logs.is_symlink() or not logs.is_dir():
+        raise ValueError('没有找到房间日志目录')
+    newest = None
+    for room in logs.iterdir():
+        if not re.fullmatch(r'room-[A-Za-z0-9]{8}', room.name) or room.is_symlink() or not room.is_dir():
+            continue
+        receipt = room / 'native-authority.log'
+        if receipt.is_symlink() or not receipt.is_file():
+            continue
+        key = (receipt.stat().st_mtime_ns, receipt)
+        if newest is None or key > newest:
+            newest = key
+    if newest is None:
+        raise ValueError('尚无关房记录，请在关房完成后再试')
+    modified, receipt = newest
+    stamp = datetime.fromtimestamp(modified // 1_000_000_000, timezone.utc)
+    with receipt.open(encoding='utf-8-sig') as stream:
+        report = summary(stream)
+    return f'最近归档于 {stamp:%Y-%m-%d %H:%M:%S} UTC，进行中的房间不计入\n{report}'
+
+
 if __name__ == '__main__':
     try:
-        print(summary(sys.stdin))
+        if sys.argv[1:] == ['--latest']:
+            print(latest(Path(__file__).resolve().parents[1] / 'logs'))
+        elif len(sys.argv) == 1:
+            print(summary(sys.stdin))
+        else:
+            sys.exit('请从标准输入传入单局日志，或在服务器上使用 --latest')
+    except (OSError, UnicodeError):
+        sys.exit('读取房间日志失败')
     except ValueError as error:
         sys.exit(str(error))
