@@ -100,18 +100,30 @@ def apply(lab):
     fill = _job(c, '_fillChunk')
     narrow = _replace(fill, '_fillChunk = delegate', '_shortFillChunk = delegate')
     narrow = _replace(narrow, '''int num = ci * 4096;
-		int num2 = Math.Min(fillList.Count, num + 4096);''', '''int start = 2 * ci;
-		int stop = Math.Min(ShortCheck.Blocks, start + 2);''')
+		int num2 = Math.Min(fillList.Count, num + 4096);''', '''int stripe = ShortCheck.Stripe;
+		int start = stripe > 0 ? ci : 2 * ci;
+		int stop = stripe > 0 ? ci + 1 : Math.Min(ShortCheck.Blocks, start + 2);''')
     # Reuse the exact filter and row writer, including type hashing and
-    # floating-point bits. Preserve the original order and 4096-row chunks.
+    # floating-point bits. Each output chunk holds at most 4096 rows.
     narrow = _replace(narrow, '''for (int i = num; i < num2; i++)
 		{
 			DXEntity dXEntity = fillList[i];''', '''for (int block = start; block < stop; block++)
-		for (int k = block * 2048, end = ShortCheck.End[block] - 1; k < end; k++)
+		for (int k = stripe > 0 ? block * stripe : block * 2048,
+			end = stripe > 0 ? Math.Min(k + stripe, ShortCheck.Used) : ShortCheck.End[block] - 1; k < end; k++)
 		{
 			int i = ShortCheck.Indices[k];
 			if (i >= fillList.Count) return; // Changed range. The coordinator will rescan.
 			DXEntity dXEntity = fillList[i];''')
+    # TypeHash takes a global lock even on a hit. Its values are immutable
+    # for the lifetime of this engine. Only the original method may create
+    # a mapping or write the name table, including for a worker's first hit.
+    narrow = _replace(narrow, 'Type type = null;', """var types = stripe > 0 ? ShortCheck.WorkerTypes : null;
+		Type type = null;""")
+    narrow = _replace(narrow, 'type2 = TypeHash(type3);', """if (types == null || !types.TryGetValue(type3, out type2))
+					{
+						type2 = TypeHash(type3);
+						if (types != null) types[type3] = type2;
+					}""")
     c = _replace(c, fill, fill + '\n\n\t' + narrow + _STATE)
     c = _replace(c, 'int FillParallel(List<DXEntity> list, ref Row[] buf)',
                  'int FillParallel(List<DXEntity> list, ref Row[] buf, long tick)')
@@ -196,7 +208,12 @@ _STATE = '''
 		static readonly bool Requested = Environment.GetEnvironmentVariable("TABMP_PROBE_SHORT_CHECK") == "1";
 		internal static bool Enabled => Requested && ReplayClock.Optimize;
 		internal static int[] Indices, End;
-		internal static int Blocks;
+		static readonly bool Balance = Environment.GetEnvironmentVariable("TABMP_PROBE_CHECK_BALANCE") == "1";
+		internal static int Blocks, Stripe, Used;
+		internal static long Packed;
+		[System.ThreadStatic] private static Dictionary<Type, int> _workerTypes;
+		internal static Dictionary<Type, int> WorkerTypes =>
+			_workerTypes ?? (_workerTypes = new Dictionary<Type, int>());
 		internal static bool Complete, ReadPlain;
 		internal static long Hits, Fallback, Candidates, Total;
 		static List<DXEntity> source;
@@ -205,12 +222,12 @@ _STATE = '''
 		static long tick;
 
 		internal static string Report =>
-			$"  parallel short-check hits={Hits} fallback={Fallback} candidates={Candidates} total={Total}";
+			$"  parallel short-check hits={Hits} fallback={Fallback} candidates={Candidates} total={Total} packed={Packed}";
 
 		internal static void Reset()
 		{
 			Clear();
-			Hits = Fallback = Candidates = Total = 0;
+			Hits = Fallback = Candidates = Total = Packed = 0;
 		}
 
 		internal static void Clear()
@@ -249,6 +266,7 @@ _STATE = '''
 		}
 		internal static int Count(List<DXEntity> list, long at)
 		{
+			Stripe = Used = 0;
 			if (!Matches(list, at)) return -1;
 			int candidates = 0;
 			for (int i = 0; i < Blocks; i++)
@@ -257,6 +275,23 @@ _STATE = '''
 				int n = End[i] - 1 - i * 2048;
 				if (n < 0 || n > Math.Min(2048, list.Count - i * 2048)) return -1;
 				candidates += n;
+			}
+			if (Balance && ReadPlain && candidates >= 1024 && Blocks >= 8 && candidates < length)
+			{
+				// The index is consumed once. Compact after all classifier
+				// jobs finish, never moving an index past an unread block.
+				// Array.Copy handles a partially overlapping source range.
+				for (int block = 0; block < Blocks; block++)
+				{
+					int start = block * 2048, n = End[block] - 1 - start;
+					if (n != 0 && start != Used) Array.Copy(Indices, start, Indices, Used, n);
+					Used += n;
+				}
+				// Retain the same number of output buffers. Even an almost
+				// full index fits because candidates cannot exceed length.
+				int jobs = (Blocks + 1) / 2;
+				Stripe = (candidates + jobs - 1) / jobs;
+				Packed++;
 			}
 			return candidates;
 		}

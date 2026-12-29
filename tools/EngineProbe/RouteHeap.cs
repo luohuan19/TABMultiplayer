@@ -26,31 +26,44 @@ internal sealed class RouteHeap
         Count = 0;
     }
 
-    // Use value-type adapters for both specializations so that resolving
-    // the generic receiver adds no indirection to the fallback loop.
-    readonly struct EngineOrder : IComparer<int>
+    // Read each candidate's live key once during a sift. The engine's
+    // node array is private to the locked finder and may change between
+    // operations, even for repeated indices already on the frontier.
+    interface IOrder
+    {
+        int Key(int node);
+        int Compare(int a, int b);
+    }
+
+    readonly struct EngineOrder : IOrder
     {
         readonly IComparer<int> order;
         internal EngineOrder(IComparer<int> order) => this.order = order;
+        public int Key(int node) => node;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Compare(int a, int b) => order.Compare(a, b);
     }
 
     internal int Push(int v) => PushCore(v, new EngineOrder(comparer));
 
-    int PushCore<TOrder>(int v, TOrder order) where TOrder : struct, IComparer<int>
+    int PushCore<TOrder>(int v, TOrder order) where TOrder : struct, IOrder
     {
         int i = Count;
         if (i == nodes.Length) Array.Resize(ref nodes, nodes.Length * 2);
         Count++;
         var a = nodes;
-        while (i > 0)
+        if (i > 0)
         {
-            int parent = (i - 1) >> 1;
-            int other = a[parent];
-            if (order.Compare(v, other) >= 0) break;
-            a[i] = other;
-            i = parent;
+            int key = order.Key(v);
+            do
+            {
+                int parent = (i - 1) >> 1;
+                int other = a[parent];
+                if (order.Compare(key, order.Key(other)) >= 0) break;
+                a[i] = other;
+                i = parent;
+            }
+            while (i > 0);
         }
         a[i] = v;
         return i;
@@ -58,53 +71,72 @@ internal sealed class RouteHeap
 
     internal int Pop() => PopCore(new EngineOrder(comparer));
 
-    int PopCore<TOrder>(TOrder order) where TOrder : struct, IComparer<int>
+    int PopCore<TOrder>(TOrder order) where TOrder : struct, IOrder
     {
         var a = nodes;
         int first = a[0];
         int length = --Count;
         if (length == 0) return first;
         int v = a[length], i = 0;
-        // Move the hole instead of swapping two list elements at every level.
-        while (i < length / 2)
+        if (length >= 2)
         {
-            int left = i * 2 + 1, right = left + 1;
-            int child = order.Compare(v, a[left]) > 0 ? left : i;
-            if (right < length && order.Compare(child == i ? v : a[left], a[right]) > 0) child = right;
-            if (child == i) break;
-            a[i] = a[child];
-            i = child;
+            int key = order.Key(v);
+            do
+            {
+                int left = i * 2 + 1, right = left + 1;
+                int leftKey = order.Key(a[left]);
+                int child = order.Compare(key, leftKey) > 0 ? left : i;
+                // Unchecked subtraction can overflow. Compare against
+                // the parent first, then the current best against right.
+                int best = child == i ? key : leftKey;
+                if (right < length && order.Compare(best, order.Key(a[right])) > 0) child = right;
+                if (child == i) break;
+                a[i] = a[child];
+                i = child;
+            }
+            while (i < length / 2);
         }
         a[i] = v;
         return first;
     }
 
-    // Specialize only the comparer. Both routes execute the same heap
-    // operations, including repeated indices whose scores have since changed.
     Array matrix;
-    readonly struct Scores<T> : IComparer<int> where T : unmanaged
+    readonly unsafe struct Scores<T> : IOrder where T : unmanaged
     {
-        readonly T[] rows;
-        internal Scores(T[] rows) => this.rows = rows;
+        readonly T* rows;
+        readonly int length;
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        unsafe int Read(int index)
+        internal Scores(T* rows, int length)
         {
-            // Binding checks the first field is Int32 at offset zero. Read
-            // a fresh node each time without pinning the array.
-            T node = rows[index];
-            return *(int*)&node;
+            this.rows = rows;
+            this.length = length;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int Compare(int a, int b) => unchecked(Read(a) - Read(b));
+        public int Key(int index)
+        {
+            // BindScores checks that F is the first Int32 at offset 0.
+            // Retain managed index checks before the one field load.
+            if ((uint)index >= (uint)length) throw new IndexOutOfRangeException();
+            return *(int*)(rows + index);
+        }
+
+        public int Compare(int a, int b) => unchecked(a - b);
     }
 
-    int PushLive<T>(int v) where T : unmanaged =>
-        matrix is T[] rows ? PushCore(v, new Scores<T>(rows)) : Push(v);
+    unsafe int PushLive<T>(int v) where T : unmanaged
+    {
+        if (!(matrix is T[] rows)) return Push(v);
+        fixed (T* data = rows)
+            return PushCore(v, new Scores<T>(data, rows.Length));
+    }
 
-    int PopLive<T>() where T : unmanaged =>
-        matrix is T[] rows ? PopCore(new Scores<T>(rows)) : Pop();
+    unsafe int PopLive<T>() where T : unmanaged
+    {
+        if (!(matrix is T[] rows)) return Pop();
+        fixed (T* data = rows)
+            return PopCore(new Scores<T>(data, rows.Length));
+    }
 
     // Engine binding. Limit this substitution to the five queue operations
     // of the known finder. The engine owns the lock, nodes, costs, neighbours,
@@ -112,7 +144,7 @@ internal sealed class RouteHeap
     static readonly ConditionalWeakTable<object, RouteHeap> heaps = new();
     static readonly ConditionalWeakTable<object, RouteHeap>.CreateValueCallback factory = _ => new RouteHeap();
     static FieldInfo open, orderField, matrixField;
-    static bool audit;
+    static bool audit, visited;
 
     static FieldInfo BindScores(Type finder)
     {
@@ -193,6 +225,8 @@ internal sealed class RouteHeap
     {
         if (Environment.GetEnvironmentVariable("TABMP_PROBE_ROUTE_HEAP") != "1") return;
         audit = Environment.GetEnvironmentVariable("TABMP_PROBE_BATCH_ROUTES") == "audit";
+        steps = Environment.GetEnvironmentVariable("TABMP_PROBE_ROUTE_STEPS") == "1";
+        visited = Environment.GetEnvironmentVariable("TABMP_PROBE_ROUTE_VISITED") == "1";
         bool scores = Environment.GetEnvironmentVariable("TABMP_PROBE_ROUTE_COMPARE") == "1";
         // A normal room can fall back. An explicit audit must actually
         // exercise the requested implementations on the two sides.
@@ -232,6 +266,231 @@ internal sealed class RouteHeap
             Log.Warn("NATIVE ROUTE HEAP using original queue: " + ex.GetType().Name);
             return false;
         }
+    }
+
+    // Worker scratch belongs to a single locked finder. No other thread
+    // can observe its previous neighbour, dx or dy. Both deltas are
+    // overwritten before use. Restrict the arithmetic to coordinates
+    // which cannot overflow the original Abs(Int32) calls.
+    static bool CanSkipVisited(PathFinderFast finder, Point end) =>
+        Paths.IsRouteWorker(finder) && !finder.DebugProgress && !finder.DebugFoundPath &&
+        finder.Formula == HeuristicFormula.Fast && !finder.PunishChangeDirection &&
+        end.X >= 0 && end.X <= ushort.MaxValue && end.Y >= 0 && end.Y <= ushort.MaxValue;
+
+    static bool steps;
+    static uint[,] stepGrid;
+    static uint stepMask;
+    static byte[] stepTable, openCells;
+    static int stepHits;
+    internal static int StepHits => stepHits;
+    internal static bool StepsEnabled => steps;
+
+    // Prepare once on the coordinator, between two worker barriers. Index by
+    // destination using the finder's own mNewLocation. Bits 0..3 are cardinal
+    // entries, 4..7 need both elbow cells clear too. No reuse across snapshots.
+    internal static void PrepareSteps(uint[,] cells, uint mask)
+    {
+        stepGrid = null;
+        const int size = 512, pitch = size + 2;
+        if (!steps || cells == null || cells.GetLength(0) != size || cells.GetLength(1) != size ||
+            cells.GetLowerBound(0) != 0 || cells.GetLowerBound(1) != 0) return;
+        var pass = openCells ??= new byte[pitch * pitch];
+        var table = stepTable ??= new byte[size * size];
+        for (int x = 0; x < size; ++x)
+            for (int y = 0, p = pitch + 1 + x; y < size; ++y, p += pitch)
+                pass[p] = (byte)((cells[x, y] & mask) == 0 ? 1 : 0);
+        int k = 0;
+        for (int y = 0; y < size; ++y)
+            for (int x = 0, p = (y + 1) * pitch + 1; x < size; ++x, ++p)
+            {
+                int left = pass[p - 1], right = pass[p + 1];
+                int up = pass[p - pitch], down = pass[p + pitch];
+                table[k++] = (byte)(pass[p] * (15 | ((left & down) << 4) | ((left & up) << 5) |
+                    ((right & up) << 6) | ((right & down) << 7)));
+            }
+        stepMask = mask;
+        stepGrid = cells;
+    }
+    internal static void EndSteps() => stepGrid = null;
+
+    static byte[] GetSteps(PathFinderFast finder, Point origin, uint mask, uint[,] cells, sbyte[,] dir, int shift)
+    {
+        if (stepGrid == null || !Paths.IsRouteWorker(finder) || stepGrid != cells || mask != stepMask ||
+            (uint)origin.X >= 512 || (uint)origin.Y >= 512 || shift != 9 || !finder.Diagonals || finder.ModeAvailableCellsAreZero ||
+            finder.DebugProgress || finder.DebugFoundPath || finder.PunishChangeDirection ||
+            finder.Formula != HeuristicFormula.Fast || dir == null || dir.GetLength(0) != 8 ||
+            dir.GetLength(1) != 2 || dir.GetLowerBound(0) != 0 || dir.GetLowerBound(1) != 0 ||
+            dir[4,0] != 1 || dir[4,1] != -1 || dir[5,0] != 1 || dir[5,1] != 1 ||
+            dir[6,0] != -1 || dir[6,1] != 1 || dir[7,0] != -1 || dir[7,1] != -1) return null;
+        System.Threading.Interlocked.Increment(ref stepHits);
+        return stepTable;
+    }
+
+    static bool AddStepsGuard(List<CodeInstruction> code, ILGenerator generator)
+    {
+        var finder = typeof(PathFinderFast);
+        FieldInfo Field(string name) => AccessTools.Field(finder, name);
+        var grid = Field("mGrid");
+        var dir = Field("mDirection");
+        var shift = Field("mGridYLog2");
+        var location = Field("mNewLocation");
+        if (grid?.FieldType != typeof(uint[,]) || dir?.FieldType != typeof(sbyte[,]) ||
+            shift?.FieldType != typeof(ushort) || location?.FieldType != typeof(int)) return false;
+        int At(string name) => code.FindIndex(c => c.opcode == OpCodes.Ldfld && Equals(c.operand, Field(name)));
+        int mode = At("ModeAvailableCellsAreZero"), pass = At("mHeavyDiagonals") - 1;
+        if (mode < 2 || pass <= mode + 2 || code[pass].opcode != OpCodes.Ldarg_0 ||
+            code[mode - 2].opcode != OpCodes.Bge || !(code[mode - 2].operand is Label skip) ||
+            code[mode + 1].opcode != OpCodes.Brfalse || !(code[mode + 1].operand is Label nonzero)) return false;
+        // Harmony may assign several labels to the same destination.
+        // Compare the actual target instructions, not the labels.
+        int next = code.FindIndex(c => c.labels.Contains(skip));
+        bool To(int i, OpCode op, OpCode shortOp, int target) =>
+            (code[i].opcode == op || code[i].opcode == shortOp) &&
+            code[i].operand is Label label && code[target].labels.Contains(label);
+        bool Mask(int i) => code[i].opcode == OpCodes.Call &&
+            code[i].operand is MethodInfo method && method.DeclaringType == typeof(uint[,]) &&
+            method.Name == "Get" && code[i + 1].opcode == OpCodes.Ldarg_3 && code[i + 2].opcode == OpCodes.And;
+        int start = code.FindIndex(c => c.labels.Contains(nonzero));
+        if (start <= mode || pass - start != 117 || code[start].opcode != OpCodes.Ldarg_0 ||
+            next <= pass || !Equals(code[start + 1].operand, grid) || !Mask(start + 6) ||
+            !To(start + 9, OpCodes.Brtrue, OpCodes.Brtrue_S, next) ||
+            !To(start + 12, OpCodes.Brfalse, OpCodes.Brfalse_S, pass) ||
+            code[start + 13].opcode != OpCodes.Ldloc_3 ||
+            code[start + 14].opcode != OpCodes.Ldc_I4_4 || code[start + 15].opcode != OpCodes.Sub ||
+            code[start + 16].opcode != OpCodes.Switch || !(code[start + 16].operand is Label[] cases) ||
+            cases.Length != 4 || !(code[start + 17].operand is Label success) ||
+            !code[pass].labels.Contains(success)) return false;
+        for (int n = 0; n < 4; ++n)
+        {
+            int i = start + 18 + 25 * n;
+            if (!code[i].labels.Contains(cases[n]) || !Equals(code[i + 1].operand, grid) ||
+                !Equals(code[i + 13].operand, grid) ||
+                code[i + 7].opcode != (n == 0 || n == 3 ? OpCodes.Add : OpCodes.Sub) ||
+                code[i + 17].opcode != (n < 2 ? OpCodes.Sub : OpCodes.Add) ||
+                !Mask(i + 8) || !Mask(i + 20) ||
+                !To(i + 11, OpCodes.Brtrue, OpCodes.Brtrue_S, next)) return false;
+            if (n == 3 ? !To(i + 23, OpCodes.Brtrue, OpCodes.Brtrue_S, next)
+                       : !To(i + 23, OpCodes.Brfalse, OpCodes.Brfalse_S, pass) ||
+                         !To(i + 24, OpCodes.Br, OpCodes.Br_S, next)) return false;
+        }
+        for (int i = start; i <= pass; ++i) if (code[i].blocks.Count != 0) return false;
+        var table = generator.DeclareLocal(typeof(byte[]));
+        var original = generator.DefineLabel();
+        var guard = new List<CodeInstruction>();
+        void Emit(OpCode op, object operand = null) => guard.Add(new CodeInstruction(op, operand));
+        Emit(OpCodes.Ldloc, table);
+        Emit(OpCodes.Brfalse, original);
+        Emit(OpCodes.Ldloc, table);
+        Emit(OpCodes.Ldarg_0); Emit(OpCodes.Ldfld, location);
+        Emit(OpCodes.Ldelem_U1);
+        Emit(OpCodes.Ldc_I4_1); Emit(OpCodes.Ldloc_3); Emit(OpCodes.Shl); Emit(OpCodes.And);
+        Emit(OpCodes.Brfalse, skip); Emit(OpCodes.Br, success);
+        guard[0].labels.AddRange(code[start].labels);
+        code[start].labels.Clear();
+        code[start].labels.Add(original);
+        code.InsertRange(start, guard);
+        code.InsertRange(0, new[] {
+            new CodeInstruction(OpCodes.Ldarg_0), new CodeInstruction(OpCodes.Ldarg_1), new CodeInstruction(OpCodes.Ldarg_3),
+            new CodeInstruction(OpCodes.Ldarg_0), new CodeInstruction(OpCodes.Ldfld, grid),
+            new CodeInstruction(OpCodes.Ldarg_0), new CodeInstruction(OpCodes.Ldfld, dir),
+            new CodeInstruction(OpCodes.Ldarg_0), new CodeInstruction(OpCodes.Ldfld, shift),
+            new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(RouteHeap), nameof(GetSteps))),
+            new CodeInstruction(OpCodes.Stloc, table)
+        });
+        return true;
+    }
+
+    static bool AddVisitedGuard(List<CodeInstruction> code, ILGenerator generator)
+    {
+        // Locate and verify the original closed/open dominance test. If
+        // the engine changes the test or jumps anywhere else, do nothing.
+        var finder = typeof(PathFinderFast);
+        bool Field(int i, OpCode op, Type type, string name) =>
+            code[i].opcode == op && code[i].operand is FieldInfo f && f.DeclaringType == type && f.Name == name;
+        bool Load(int i, string name) => Field(i, OpCodes.Ldfld, finder, name);
+        bool Self(int i) => code[i].opcode == OpCodes.Ldarg_0;
+        bool Branch(int i, OpCode op, OpCode shortOp, int target) =>
+            (code[i].opcode == op || code[i].opcode == shortOp) && code[i].operand is Label label &&
+            code[target].labels.Contains(label);
+        bool Delta(int i, string axis)
+        {
+            var addr = code[i + 3];
+            bool end = addr.operand is ParameterInfo p ? p.Position == 1 :
+                addr.operand is int n ? n == 2 : addr.operand is byte b && b == 2;
+            return Self(i) && Self(i + 1) && Load(i + 2, "mNewLocation" + axis) &&
+                (addr.opcode == OpCodes.Ldarga_S || addr.opcode == OpCodes.Ldarga) && end &&
+                code[i + 4].opcode == OpCodes.Call &&
+                Equals(code[i + 4].operand, typeof(Point).GetProperty(axis).GetGetMethod()) &&
+                code[i + 5].opcode == OpCodes.Sub && code[i + 6].opcode == OpCodes.Call &&
+                Equals(code[i + 6].operand, typeof(Math).GetMethod("Abs", new[] { typeof(int) })) &&
+                Field(i + 7, OpCodes.Stfld, finder, axis == "X" ? "dx" : "dy");
+        }
+        int start = code.FindIndex(ins => ins.opcode == OpCodes.Stfld &&
+            ins.operand is FieldInfo f && f.DeclaringType == finder && f.Name == "dx") - 7;
+        if (start < 1 || start + 18 >= code.Count || !Field(start - 1, OpCodes.Stfld, finder, "mNewG") ||
+            !Delta(start, "X") || !Delta(start + 8, "Y") ||
+            !Self(start + 16) || !Load(start + 17, "mPunishChangeDirection") ||
+            !(code[start + 18].operand is Label noPenalty)) return false;
+        int at = code.FindIndex(ins => ins.labels.Contains(noPenalty));
+        if (at <= start + 18 || at + 26 >= code.Count || !Branch(start + 18, OpCodes.Brfalse, OpCodes.Brfalse_S, at) ||
+            !Self(at) || !Self(at + 1) || !Load(at + 2, "mCalcGrid") ||
+            !Self(at + 3) || !Load(at + 4, "mNewLocation") ||
+            code[at + 5].opcode != OpCodes.Ldelem || !(code[at + 5].operand is Type node) ||
+            !node.IsValueType || ((FieldInfo)code[at + 2].operand).FieldType != node.MakeArrayType() ||
+            !Field(at + 6, OpCodes.Stfld, finder, "mCalcGrid_mNewLocation")) return false;
+
+        bool Scratch(int i, string field) => Self(i) &&
+            Field(i + 1, OpCodes.Ldflda, finder, "mCalcGrid_mNewLocation") &&
+            Field(i + 2, OpCodes.Ldfld, node, field);
+        if (!Scratch(at + 7, "Status") || !Self(at + 10) || !Load(at + 11, "mOpenNodeValue") ||
+            !Branch(at + 12, OpCodes.Beq, OpCodes.Beq_S, at + 19) ||
+            !Scratch(at + 13, "Status") || !Self(at + 16) || !Load(at + 17, "mCloseNodeValue") ||
+            !Branch(at + 18, OpCodes.Bne_Un, OpCodes.Bne_Un_S, at + 25) ||
+            !Scratch(at + 19, "G") || !Self(at + 22) || !Load(at + 23, "mNewG") ||
+            !(code[at + 24].operand is Label skip)) return false;
+        int next = code.FindIndex(ins => ins.labels.Contains(skip));
+        if (next <= at + 25 || next + 3 >= code.Count ||
+            !Branch(at + 24, OpCodes.Ble, OpCodes.Ble_S, next) ||
+            code[next].opcode != OpCodes.Ldloc_3 || code[next + 1].opcode != OpCodes.Ldc_I4_1 ||
+            code[next + 2].opcode != OpCodes.Add || code[next + 3].opcode != OpCodes.Stloc_3) return false;
+        for (int i = start; i <= next; i++) if (code[i].blocks.Count != 0) return false;
+
+        // Preserve the original body for every accepted node. A managed
+        // element address keeps null and bounds checks, and never escapes.
+        var enabled = generator.DeclareLocal(typeof(bool));
+        var cell = generator.DeclareLocal(node.MakeByRefType());
+        var original = generator.DefineLabel();
+        var cost = generator.DefineLabel();
+        var guard = new List<CodeInstruction>();
+        void Emit(OpCode op, object operand = null) => guard.Add(new CodeInstruction(op, operand));
+        void Read(int i) => Emit(OpCodes.Ldfld, code[at + i].operand);
+        Emit(OpCodes.Ldloc, enabled);
+        Emit(OpCodes.Brfalse, original);
+        Emit(OpCodes.Ldarg_0); Read(2);
+        Emit(OpCodes.Ldarg_0); Read(4);
+        Emit(OpCodes.Ldelema, node);
+        Emit(OpCodes.Stloc, cell);
+        Emit(OpCodes.Ldloc, cell); Read(9);
+        Emit(OpCodes.Ldarg_0); Read(11);
+        Emit(OpCodes.Beq, cost);
+        Emit(OpCodes.Ldloc, cell); Read(9);
+        Emit(OpCodes.Ldarg_0); Read(17);
+        Emit(OpCodes.Bne_Un, original);
+        Emit(OpCodes.Ldloc, cell);
+        guard[guard.Count - 1].labels.Add(cost);
+        Read(21);
+        Emit(OpCodes.Ldarg_0); Read(23);
+        Emit(OpCodes.Ble, skip);
+        guard[0].labels.AddRange(code[start].labels);
+        code[start].labels.Clear();
+        code[start].labels.Add(original);
+        code.InsertRange(start, guard);
+        code.InsertRange(0, new[] {
+            new CodeInstruction(OpCodes.Ldarg_0), new CodeInstruction(OpCodes.Ldarg_2),
+            new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(RouteHeap), nameof(CanSkipVisited))),
+            new CodeInstruction(OpCodes.Stloc, enabled)
+        });
+        return true;
     }
 
     static IEnumerable<CodeInstruction> Replace(IEnumerable<CodeInstruction> source, ILGenerator generator)
@@ -294,6 +553,18 @@ internal sealed class RouteHeap
             }
         }
         if (calls != sequence.Length || loads != calls) throw new InvalidOperationException("Incomplete finder");
+        if (steps)
+        {
+            if (AddStepsGuard(code, generator)) Log.Info("NATIVE ROUTE STEPS installed");
+            else if (audit) throw new InvalidOperationException("Requested step table unavailable for audit");
+            else { steps = false; Log.Warn("NATIVE ROUTE STEPS using engine checks"); }
+        }
+        if (visited)
+        {
+            if (AddVisitedGuard(code, generator)) Log.Info("NATIVE ROUTE VISITED installed");
+            else if (audit) throw new InvalidOperationException("Requested visited guard unavailable for audit");
+            else Log.Warn("NATIVE ROUTE VISITED using original check");
+        }
         return code;
     }
 }

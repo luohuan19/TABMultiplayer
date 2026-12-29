@@ -35,18 +35,18 @@ class NativePreferencesTests(TestCase):
         self.assertIn('info.EnvironmentVariables["TABMP_NATIVE_ROOM"] = NativeRecall.Enabled ? "1" : "0";', JOIN)
         self.assertIn('if (request.Classic) info.EnvironmentVariables["TABMP_SEAT_CLASSIC"] = "1";', JOIN)
         self.assertIn('画面兼容模式', JOIN)
-        self.assertIn('无法加入 v4.4.9 及更早的房间', JOIN)
+        self.assertIn('无法加入 v4.4.10 及更早的房间', JOIN)
         for key in ('Ctrl+Shift+I', 'Ctrl+Shift+J', 'Ctrl+Shift+P', 'Shift+中键', '按住 ~', '空格'):
             self.assertIn(key, JOIN)
 
     def test_cloud_version_and_host_scripts(self):
         self.assertIn('AssemblyProduct("TABMP Cloud Room")', JOIN)
-        self.assertIn('AssemblyVersion("4.4.10.0")', JOIN)
-        self.assertIn('AssemblyFileVersion("4.4.10.0")', JOIN)
-        self.assertIn('AssemblyInformationalVersion("4.4.10")', JOIN)
-        self.assertIn('Text = "TABMP 云端房间 v4.4.10"', JOIN)
-        self.assertIn('Text = "TABMP 云端开房 v4.4.10"', HOST)
-        self.assertIn('TABMP v4.4.10 云端房间', (HERE / 'PerformanceSummary.cs').read_text())
+        self.assertIn('AssemblyVersion("4.4.11.0")', JOIN)
+        self.assertIn('AssemblyFileVersion("4.4.11.0")', JOIN)
+        self.assertIn('AssemblyInformationalVersion("4.4.11")', JOIN)
+        self.assertIn('Text = "TABMP 云端房间 v4.4.11"', JOIN)
+        self.assertIn('Text = "TABMP 云端开房 v4.4.11"', HOST)
+        self.assertIn('TABMP v4.4.11 云端房间', (HERE / 'PerformanceSummary.cs').read_text())
         self.assertIn('version.ProductName == "TABMP Cloud Room" && version.FileMajorPart >= 4', FORM)
         self.assertIn('{Txt.CloudRoom} v{version.FileMajorPart}.{version.FileMinorPart}', FORM)
         self.assertIn('version.FileBuildPart > 0 ? $".{version.FileBuildPart}" : ""', FORM)
@@ -56,10 +56,10 @@ class NativePreferencesTests(TestCase):
 
         start = (HERE / 'cloud-host.sh').read_text()
         room = (HERE / 'try-room.sh').read_text()
-        self.assertIn('bash tabmp-check/tools/cloud-host-v4410.sh ', HOST)
-        self.assertIn('bash tools/try-room-v4410.sh ', start)
-        self.assertIn('bash tools/cloud-host-v4410.sh collect ', room)
-        self.assertIn('pkg=tools/TABMP-catchup.7-room-v4410.zip', room)
+        self.assertIn('bash tabmp-check/tools/cloud-host-v4411.sh ', HOST)
+        self.assertIn('bash tools/try-room-v4411.sh ', start)
+        self.assertIn('bash tools/cloud-host-v4411.sh collect ', room)
+        self.assertIn('pkg=tools/TABMP-catchup.7-room-v4411.zip', room)
         for source in (HOST, start, room):
             self.assertNotIn('-v401.', source)
             self.assertNotIn('-v410.', source)
@@ -161,7 +161,7 @@ class Test {
 
     static void Check(bool ok) { if (!ok) throw new Exception("Desktop preference invariant"); }
     static void TestComponents() {
-        foreach (string tag in new[] { null, "4.4.9", "4.4.10" })
+        foreach (string tag in new[] { null, "4.4.10", "4.4.11" })
         foreach (bool previous in new[] { true, false }) {
         var asm=AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("RoomFixture"), AssemblyBuilderAccess.Run);
         var module=asm.DefineDynamicModule("RoomFixture");
@@ -191,7 +191,7 @@ class Test {
         var write = phase.DefineNestedType("TileWrite", TypeAttributes.NestedAssembly);
         phase.CreateType();
         write.CreateType();
-        Check(RoomComponents(asm) == (!previous && tag == "4.4.10"));
+        Check(RoomComponents(asm) == (!previous && tag == "4.4.11"));
         }
     }
     static void TestTransfer() {

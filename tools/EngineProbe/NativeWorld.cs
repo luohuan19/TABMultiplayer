@@ -20,7 +20,7 @@ namespace TABMP.MP;
 // from the scene. The separate browser reader never receives this stream.
 internal sealed partial class NativeWorld
 {
-    internal const string CloudBuild = "4.4.10";
+    internal const string CloudBuild = "4.4.11";
     internal const int Version = 0x49564154; // TAV revision 18, persistent music phase
     const int Lifetime = 1, Shape = 2, Appearance = 4, Queue = 8;
     const int MaxRaw = 16 * 1024 * 1024;

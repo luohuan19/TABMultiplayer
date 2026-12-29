@@ -1,4 +1,4 @@
-# 云端房间 v4.4.10 和引擎验证工具
+# 云端房间 v4.4.11 和引擎验证工具
 
 本页适用于 `0.20.2-catchup.7` 的云端房间和 GOG 64 位 1.1.4。玩家请看[中文启动器开房](#中文启动器开房)与[队友如何加入](#队友如何加入)。后半部分为维护和复测步骤。游戏文件由各玩家自行安装，服务端使用房主提供的独立副本。
 
@@ -19,7 +19,7 @@ python3 -B tools/EngineProbe/select_runtime.py "/data/They Are Billions.zip" /da
 
 可选参数 `--language CHS` 用于简体中文房间。它修改独立副本的语言并关闭自动选择。省略时沿用安装包配置。
 
-请用完整的个人安装包重新生成 v4.4.10 的运行目录。需保留原版 `SoundsFilesCache.zxsounds` 索引和游戏音效所在目录中的编号文件名。生成器只为这批音效创建同名空文件，音乐和视频只创建空目录。跳过音视频内容、VLib、x86 目录、中高画质贴图、旧 Mod、存档、个人设置和日志。游戏世界和测试程序单独准备。示例仅适用于新建的专用测试前缀，其中 Wine 用户目录名为 `ubuntu`。已有前缀请先确认目录对应的测试账户，避免覆盖个人配置。
+请用完整的个人安装包重新生成 v4.4.11 的运行目录。需保留原版 `SoundsFilesCache.zxsounds` 索引和游戏音效所在目录中的编号文件名。生成器只为这批音效创建同名空文件，音乐和视频只创建空目录。跳过音视频内容、VLib、x86 目录、中高画质贴图、旧 Mod、存档、个人设置和日志。游戏世界和测试程序单独准备。示例仅适用于新建的专用测试前缀，其中 Wine 用户目录名为 `ubuntu`。已有前缀请先确认目录对应的测试账户，避免覆盖个人配置。
 
 ```bash
 export WINEPREFIX=/home/probe/prefix
@@ -41,7 +41,7 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 
 此版本适用于 1～6 人共享基地。云端节点和所有玩家都须使用 GOG 64 位 1.1.4。所有人使用同一整合包，解压到新文件夹，打开根目录的 `They Are Billions Unofficial Multiplayer Mod.exe`。直连、中继、独立基地和 Steam 混联仍使用原联机大厅。保留完整的 `CloudRoom` 子目录。
 
-**升级前请用原包保存并结束旧房，确认存档已取回。** v4.4.10 使用第 18 版世界更新协议。云端和所有玩家换用同一批构建后，房主可选择已取回的共享基地存档重新开房。旧席位包和回席记录不能跨版本使用。保留旧包和旧开房脚本便于回退。
+**升级前请用原包保存并结束旧房，确认存档已取回。** v4.4.11 使用第 18 版世界更新协议。云端和所有玩家换用同一批构建后，房主可选择已取回的共享基地存档重新开房。旧席位包和回席记录不能跨版本使用。保留旧包和旧开房脚本便于回退。
 
 **五六人推荐配置**　先选标准地图面积、自动工作线程、默认画面和单位插值。四核专用服务器可配置 `TABMP_CLOUD_CPUS=4`。云端执行游戏 AI、寻路、物理、经济、随机事件和存档，并向所有人发送同一份状态更新。玩家本机使用原版场景、镜头、选中和建造界面。双倍面积和大规模尸潮会增加服务器模拟及客户端绘制负担，读取旧档不会缩小地图。
 
@@ -104,7 +104,7 @@ cmp /data/gog-lq/Configuration.txt "$docs/Configuration.txt"
 房主先在管理窗口输入原存档 ID，点「取回最近存档」。若恢复失败但云端还有可用备份，下载会明确提示末帧未确认。仅在进一步排查时，管理员可在服务器上运行下列命令。把占位文字换成该局的 32 位存档 ID。
 
 ```bash
-bash ~/tabmp-check/tools/cloud-host-v4410.sh recover 这里换成本局存档ID
+bash ~/tabmp-check/tools/cloud-host-v4411.sh recover 这里换成本局存档ID
 ```
 
 只处理标记为待恢复的本局。命令会核对房间目录、容器 ID 及标签，然后直接从容器读取对应版本的两个文件。不会启动引擎。只有正常结束、引擎末帧记录和下载版本三者一致时才输出 `finished`。非正常退出时最多恢复已经写好的版本，不能保证最后几秒的进度。相同版本文件内容不一致时会保留原件并报错。若服务器磁盘已满，请先腾出空间。未确认取回之前不要删除该房间数据。
@@ -124,7 +124,7 @@ bash ~/tabmp-check/tools/cloud-host-v4410.sh recover 这里换成本局存档ID
 
 `try-room.sh` 依赖本项目的预置 Wine 镜像、`tools/runtime-10/image.id`、`runtime/gog-lq`、`logs` 目录及 Docker 权限。该脚本针对已有的单房间验证机，无法自行安装游戏或配置全新主机。服务器还需要 Python 3.9+ 和 OpenSSL。节点上的安装和初始化使用开房账户。
 
-1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v4410.sh`、`try-room-v4410.sh`、`cloud_archive.py`、`init-room-identity.sh`。
+1. 将源码 `tools/EngineProbe/` 下的 `cloud-host.sh`、`try-room.sh`、`cloud_archive.py`、`init-room-identity.sh` 分别安装到节点的 `~/tabmp-check/tools/` 下，文件名依次为 `cloud-host-v4411.sh`、`try-room-v4411.sh`、`cloud_archive.py`、`init-room-identity.sh`。
 2. 原有 v3.9 的房间号配置和证书可以继续使用。首次启用房间号邀请时，在节点上执行下列命令一次。把 `PUBLIC_IPV4` 换成玩家可达的公网 IPv4。只用 ZIP 邀请可以跳过这一步。
 
    ```bash
@@ -144,12 +144,12 @@ bash ~/tabmp-check/tools/cloud-host-v4410.sh recover 这里换成本局存档ID
    ./build.sh --with-cloud-room
    ```
 
-4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。原服务器配置只进入客户端的 `CloudRoom/RoomServer.txt`。若按[分发节点说明](../../docs/cloud-v4-edge.zh-CN.md#让队友通过分发机领取席位)设置了 `TABMP_ROOM_ENTRY_PUBLIC`，客户端还会包含 `CloudRoom/RoomEntry.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v4410.zip`。若已有同一次构建的 v4.4.10 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
-5. 在服务器私有的 `try-room-v4410.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
+4. 将 `dist/TABMP-<version>-cloud.zip` 分发给玩家。原服务器配置只进入客户端的 `CloudRoom/RoomServer.txt`。若按[分发节点说明](../../docs/cloud-v4-edge.zh-CN.md#让队友通过分发机领取席位)设置了 `TABMP_ROOM_ENTRY_PUBLIC`，客户端还会包含 `CloudRoom/RoomEntry.txt`。把同一次构建的 `dist/TABMP-<version>-cloud-room.zip` 原样上传为节点的 `~/tabmp-check/tools/TABMP-catchup.7-room-v4411.zip`。若已有同一次构建的 v4.4.11 房间包，亦可[复用它打包客户端](../../README.md#云端房间整合包--cloud-room-build)。
+5. 在服务器私有的 `try-room-v4411.sh` 副本中配置 `TABMP_ROOM_SHA256` 为验收后的房间包 SHA-256 小写值，`TABMP_PUBLIC_IP` 为上述公网 IPv4。检查网卡名、TCP 25565 监听和防火墙入站规则。入口只在开房时运行。不要公开引擎内部端口。
 
 保留原版开房脚本、房间包和独立客户端目录，便于回退。每台验证机一次只开一间房，切换版本需先结束当前房间，所有人使用配套的客户端。服务器的 `~/tabmp-check/cloud/<存档ID>/saves/` 保留每个已归档版本，目前没有自动清理。托管房间检测到容器可用磁盘不足 1.5 GiB 时会请求保存并结束。请定期检查空间，提前备份。
 
-新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。新生存地图沿用房主选定的主题，临时档案的解锁进度不会影响开局。主题无效或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v4410.sh` 仍使用旧测试开局，不启用云存档。
+新建地图只传所需字段，读档只传成对文件和原槽名。房间密码由房主通过 SSH 标准输入单独传递。导入时在独立 Wine 前缀加载原槽名，必要时由游戏另存为临时槽。云端只在模拟仍为第 0 帧时向房间发布五个开局文件。新生存地图沿用房主选定的主题，临时档案的解锁进度不会影响开局。主题无效或读档失败时停止开房。手动运行不带存档 ID 的 `try-room-v4411.sh` 仍使用旧测试开局，不启用云存档。
 
 ### 构建机离线检查开房组件
 
@@ -266,17 +266,22 @@ python3 tools/EngineProbe/verify_native_run.py results/managed --players 5 --tic
 
 <a id="v449-的尸潮耗时检查"></a>
 
-### v4.4.10 的尸潮耗时检查
+<a id="v4410-的尸潮耗时检查"></a>
 
-四核自动档启用下列 v4.4.10 选项，使用三个工作线程。手动指定线程数时不启用这组选项。
+### v4.4.11 的尸潮耗时检查
+
+四核自动档启用以下选项，使用三个工作线程。手动指定线程数时不启用这组选项。
 
 - `TABMP_PROBE_UNIT_LOOP=1` 每次进入区块时取得当前工作线程的上下文。仍逐个检查实体、读取实时事件并按原顺序执行。日志中出现 `UNIT LOOP enabled=True` 表示绑定成功，否则沿用旧循环。
 - `TABMP_PROBE_TILE_BALANCE=1` 协调线程可以参与独立的格子读取。优先派发实体多的区块，保留居民分组和同一组内的顺序。协调线程不执行单位回调。
+- `TABMP_PROBE_CHECK_BALANCE=1` 确认同帧的实体列表、版本和分块全部有效后，按原顺序压紧候选索引并均分工作量。校验行及合并顺序不变。线程只缓存原方法已登记的类型哈希。填表后再次核对列表，失效时重扫。`profile.txt` 中的 `packed` 是尝试压紧的次数，包含后来回退的帧。
+- `TABMP_PROBE_ROUTE_COMPARE=1` 只在确认节点布局和比较方法完全匹配后直接读取当前分数，保留同分处理和原版整数运算。查看 `NATIVE ROUTE COMPARE installed`。审计模式有 `NATIVE ROUTE HEAP audit=engine` 时，现场搜索使用游戏原队列，私有寻路器使用优化队列。
+- `TABMP_PROBE_ROUTE_VISITED=1` 只在匹配的 GOG 后台寻路器中，提前排除已经到达且代价没有降低的相邻格。开启方向惩罚或调试时仍走原流程。启动日志应出现 `NATIVE ROUTE VISITED installed`。
+- `TABMP_PROBE_ROUTE_STEPS=1` 在 512×512 的同一份地图快照上，积压超过 16 个请求且有至少 4 项同掩码搜索时，预先判定能否从各方向进入每个格子。斜向进入仍要求两侧都可通行。仅供本批后台试算使用，结束立即失效。地图、方向或搜索配置不符时使用原逻辑。日志需同时看到 `NATIVE ROUTE STEPS installed` 和非零的 `NATIVE ROUTE STEPS hits` 才能确认实际使用。指定此选项做审计时，零次命中也会报错。
 
-以下两项仅用于独立回放对照。实际开房脚本不开启。整组试验在长回放中有速度回退，另一轮提前退出。单独做审计时，若指定的队列或比较器无法安装，或原始搜索没有完成核对，审计会报错。
+以下选项仅用于独立回放对照。此前扩大寻路候选范围的试验曾发生速度回退和提前退出。实际开房脚本不启用。审计模式要求指定的队列和比较器成功安装，并完成原版搜索核对。
 
 - `TABMP_PROBE_ROUTE_PEAK=1` 允许不同通行掩码和目标的请求一起试算。在积压超过 16 项时仍需长路线发起批次，不读缓存的短路线可以加入。工作线程优先试算预计较长的路线。请求顺序和回调顺序不变，每次使用前仍复核请求、地图与参数。
-- `TABMP_PROBE_ROUTE_COMPARE=1` 只在确认节点布局和比较方法完全匹配后直接读取当前分数，保留同分处理和原版整数运算。查看 `NATIVE ROUTE COMPARE installed`。审计模式有 `NATIVE ROUTE HEAP audit=engine` 时，现场搜索使用游戏原队列，私有寻路器使用优化队列。
 
 配套开房脚本在 CPU 配额为 4 且选择自动档或手动 4 线程时启用下列优化。手动选 3 线程沿用原有配置，与自动档不同。服务器为默认 3.5 核配额时保持原路径。测试时可在独立回放进程中分别设置环境变量，对照时取消对应变量。
 
@@ -346,10 +351,10 @@ python3 -B tools/EngineProbe/compare_divergence.py "$reference" "$replay"
 
 从 v4.4.10 起，每次写出以上记录时还会输出一行 `AUTH PACE`。它从第 30 帧开始按整局累计实际推进时间，计入正常限速，排除存档、投票、暂停和空房等待。每次前移一帧，计算连续 20、100 和 300 帧的速度。跨过两次报告边界的窗口也会计入。
 
-管理员可将本目录下的 `room_timing.py` 安装到云端的 `~/tabmp-check/tools/room-timing-v4410.py`。关房完成后，用下面的命令查看最近归档的一局。先确认输出的 UTC 时间与对局结束时间相符。该命令只读归档数值日志，进行中的房间不会实时写入归档。
+管理员可将本目录下的 `room_timing.py` 安装到云端的 `~/tabmp-check/tools/room-timing-v4411.py`。关房完成后，用下面的命令查看最近归档的一局。先确认输出的 UTC 时间与对局结束时间相符。该命令只读归档数值日志，进行中的房间不会实时写入归档。
 
 ```powershell
-ssh mc "python3 -B ~/tabmp-check/tools/room-timing-v4410.py --latest"
+ssh mc "python3 -B ~/tabmp-check/tools/room-timing-v4411.py --latest"
 ```
 
 在仓库根目录用下面的命令分析已关房的单局日志。旧日志仍可分析计算耗时。若一局中只有部分报告有 `AUTH PACE`，工具会提示记录不完整。
@@ -581,6 +586,16 @@ python3 -B -m unittest discover -s tools/EngineProbe
 
 ## 单独测量权威服务器的模拟速度
 
+### 更换云主机前怎样比较
+
+在旧主机和候选主机上用相同的 x86-64 游戏运行目录、Wine 环境、整合包、地图、命令和火焰调度。选择专用的四核配额和自动工作线程。核对每台主机实际可用的核心数及每核线程数，超线程会让逻辑处理器数高于物理核心数。先检查 `cpu-stats.log` 中的限流和宿主机内存余量，再按下文的五席命令分别测试。
+
+1. 各跑三轮，避免两轮重叠。确认每次都有 `MATCH`，并逐字节核对 `hashes.bin`、`globals.bin`、`fire-clock.bin` 和 `probe-replayed.bin`。只用开局数据完整、火焰调度固定的同一份录制做这种比较。
+2. 分别记录每轮 `ROLLING` 中连续 20、100、300 帧的最低 TPS 和低于 20 TPS 的窗口数。对比三轮的中位数，也保留最差一轮。若目标是减少末波停顿，优先看相同密集区段的连续 20 帧和 100 帧。全局平均接近 30 TPS 时，正常限速会遮住差异。
+3. 五席回环无法反映公网。保留原分发节点，在常用游戏时段分别用两台候选主机开测试房，比较实际指令延迟、波动和积压。无需迁移正式存档。确认有人同时操作时仍然流畅，再切换常用节点。
+
+### 准备录制与运行
+
 用上面一次完整试验的 `world-0` 目录。它的顶层要有五份开局文件，唯一的 `replay-*` 子目录中要有 `commands.bin`、`hashes.bin` 和 `probe-replayed.bin`。也可将这八份文件放在同一级目录。仅接受本机生成、受信任的权威测试记录，至少包含一条有效的 HUD 操作。不能直接使用缺少命令历史的玩家存档。
 
 在隔离的测试前缀中依次运行。每次只启动一个游戏进程。示例中两个不限速测试使用同样的两个工作线程，第三次单独观察目标节拍。请按实际路径设置变量。
@@ -595,7 +610,7 @@ python3 -B benchmark.py "$game" "$source_dir" "$results" --workers 2
 python3 -B benchmark.py "$game" "$source_dir" "$results" --workers 2 --paced
 ```
 
-要复测 v4.4.10 四核自动档，请先在隔离测试进程中设置以下参数，再根据录制类型选择回放命令。
+要复测 v4.4.11 四核自动档，请先在隔离测试进程中设置以下参数，再根据录制类型选择回放命令。
 
 ```bash
 export COMPlus_gcConcurrent=0 TABMP_CLOUD_NO_NGEN=1 TABMP_PROBE_COVERAGE=1
@@ -607,7 +622,9 @@ export TABMP_PROBE_MIXED_ROUTES=1 TABMP_PROBE_ROUTE_DEDUP=1 TABMP_PROBE_PLAIN_RE
 export TABMP_PROBE_ROUTE_BURST=1 TABMP_PROBE_ROUTE_ASSIST=1 TABMP_PROBE_THREE_CELLS=1
 export TABMP_PROBE_SHARED_LOOP=1 TABMP_PROBE_COVERAGE_SCAN=1
 export TABMP_PROBE_UNIT_LOOP=1 TABMP_PROBE_TILE_BALANCE=1
-unset TABMP_PROBE_ROUTE_PEAK TABMP_PROBE_ROUTE_COMPARE
+export TABMP_PROBE_CHECK_BALANCE=1 TABMP_PROBE_ROUTE_COMPARE=1 TABMP_PROBE_ROUTE_VISITED=1
+export TABMP_PROBE_ROUTE_STEPS=1
+unset TABMP_PROBE_ROUTE_PEAK
 export TABMP_PROBE_CAPTURE_OVERLAP=1 TABMP_PROBE_REMOTE_HITS=1
 ```
 

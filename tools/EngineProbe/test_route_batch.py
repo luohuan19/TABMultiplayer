@@ -164,6 +164,13 @@ namespace Algorithms
 }
 namespace TABMP.Sim
 {
+    static class RouteHeap
+    {
+        public static bool StepsEnabled => false;
+        public static int StepHits => 0;
+        public static void PrepareSteps(uint[,] cells, uint mask) { }
+        public static void EndSteps() { }
+    }
     public static partial class Paths
     {
         internal static (int Searched, int Accepted, int Stale, int Errors, int Duplicates, int Saved) Counts =>

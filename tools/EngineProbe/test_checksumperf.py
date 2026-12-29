@@ -84,8 +84,8 @@ class ChecksumPass(TestCase):
             (test / 'Tests.csproj').write_text(
                 '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
                 '<AllowUnsafeBlocks>true</AllowUnsafeBlocks><OutputType>Exe</OutputType><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
-            for flag in ('', '0', '1'):
-                env = dict(os.environ, TABMP_PROBE_SHORT_CHECK=flag)
+            for flag, stripe in (('', '0'), ('0', '1'), ('1', '0'), ('1', '1')):
+                env = dict(os.environ, TABMP_PROBE_SHORT_CHECK=flag, TABMP_PROBE_CHECK_BALANCE=stripe)
                 subprocess.run(['dotnet', 'run', '--configuration', 'Release'], cwd=test,
                                env=env, check=True, timeout=90)
 
@@ -259,6 +259,27 @@ static class Driver {
         };
         Compare(list, false);
         Classify(list); Compare(list, true);
+        // Concentrate nearly all candidates at the end and warm the
+        // plain cache. This makes the first movement overlap its source.
+        bool balance = Checksum.ShortCheck.Enabled &&
+            Environment.GetEnvironmentVariable("TABMP_PROBE_CHECK_BALANCE") == "1";
+        foreach (int size in new[] { 16384, 16385, 62513 }) {
+            list = Enumerable.Range(0, size).Select(i => i < 300 || (i >= 2700 && i < size - 5000)
+                ? new DXEntity() : new Unit { ID = 200000u + (uint)i }).ToList();
+            Classify(list); Compare(list, true);
+            long packed = Checksum.ShortCheck.Packed;
+            Classify(list); Compare(list, true);
+            Check(Checksum.ShortCheck.Packed == packed + (balance ? 1 : 0));
+            if (balance) {
+                Check(Checksum.ShortCheck.Stripe > 0 && Checksum.ShortCheck.Stripe <= 4096);
+                Check(Checksum.ShortCheck.Used == 7400);
+                Check(Checksum.ShortCheck.Indices.Take(7400).SequenceEqual(
+                    Enumerable.Range(300, 2400).Concat(Enumerable.Range(size - 5000, 5000))));
+            }
+            Classify(list);
+            if (Checksum.ShortCheck.Enabled) TilePhase.After = () => list[8000] = new Unit { ID = 50000 };
+            Compare(list, false);
+        }
         Checksum.ShortCheck.Reset();
         Check(Checksum.ShortCheck.Total == 0 && Checksum.ShortCheck.Hits == 0);
         list = Enumerable.Range(0, 8193).Select(i => new DXEntity()).ToList();

@@ -68,6 +68,11 @@ public static partial class Paths
     {
         if (!batch) return;
         Log.Info($"NATIVE ROUTES audit={audit} searched={offered} accepted={used} stale={rejected} errors={errors}");
+        if (RouteHeap.StepsEnabled)
+        {
+            Log.Info($"NATIVE ROUTE STEPS hits={RouteHeap.StepHits}");
+            if (audit && RouteHeap.StepHits == 0) throw new InvalidOperationException("No step table samples");
+        }
         if (dedupRoutes) Log.Info($"NATIVE ROUTE DEDUP duplicates={duplicates} saved={saved}");
         if (assistRoutes) Log.Info($"NATIVE ROUTE ASSIST batches={assistedBatches}");
         if (peakRoutes) Log.Info($"NATIVE ROUTE PEAK batches={peakBatches} reordered={peakReordered}");
@@ -357,7 +362,12 @@ public static partial class Paths
         limit = pf.SearchLimit;
         int searches = dedupRoutes ? SelectRoutes() : count;
         if (peakRoutes) OrderSearches(searches);
-        RunSearches(searches);
+        bool prepare = RouteHeap.StepsEnabled && burstRoutes && !zero && diagonals && !punish && searches >= 4;
+        for (int i = 1; prepare && i < count; ++i)
+            if (jobs[i].Mask != jobs[0].Mask) prepare = false;
+        if (prepare) RouteHeap.PrepareSteps(copy, jobs[0].Mask);
+        try { RunSearches(searches); }
+        finally { if (prepare) RouteHeap.EndSteps(); }
         offered += searches;
         duplicates += count - searches;
         // Copy before returning the first result. A live consumer can mutate
