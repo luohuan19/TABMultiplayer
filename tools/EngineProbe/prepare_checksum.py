@@ -164,7 +164,8 @@ def apply(lab):
 					int candidates = ShortCheck.Count(list, tick);
 					if (candidates >= 0)
 					{
-						TilePhase.ParallelFor(num, _shortFillChunk, TilePhase.Threads);
+						TilePhase.ParallelFor(num, _shortFillChunk, TilePhase.Threads,
+							ShortCheck.Stripe > 0 ? TilePhase.WaitPhase.Checksum : TilePhase.WaitPhase.Default);
 						reused = ShortCheck.Matches(list, tick);
 					}
 					if (reused)

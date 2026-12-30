@@ -4,6 +4,8 @@ import asyncio
 import base64
 from contextlib import suppress
 import hashlib
+import io
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -14,6 +16,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 import zipfile
 
 import public_room as room
@@ -125,6 +128,92 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
         self.path.write_bytes(b'X' * self.size)
         self.assertEqual(await self.request(), room.REPLY.pack(room.CLOSED, 0, 0))
         self.assertEqual(self.desk.reserved, before)
+
+    async def test_midgame_vacancy_keeps_first_claim_and_rotates_only_after_release(self):
+        first, last, replacement = uuid4(), uuid4(), uuid4()
+        host = (self.desk.seats / 'seat-1.zip').read_bytes()
+        for slot, ticket in ((2, first), (3, last)):
+            room._rotate_guest(self.desk.directory / f'seat-{slot}.zip', slot, ticket)
+        with self.assertRaises(ValueError):
+            room._rotate_guest(self.desk.seats / 'seat-1.zip', 1, uuid4())
+        readfd, writefd = os.pipe()
+        with os.fdopen(readfd, 'rb', buffering=0) as feed, os.fdopen(writefd, 'wb', buffering=0) as updates:
+            async def wait(predicate):
+                for _ in range(100):
+                    if predicate():
+                        return
+                    await asyncio.sleep(.01)
+                self.fail('missing guest snapshot')
+
+            task = asyncio.create_task(self.desk.follow(feed))
+            try:
+                updates.write(b'L' + bytes(32))
+                await wait(lambda: len(self.desk.packaged) == 2)
+                original = await self.request(room.CLAIM)
+                self.assertIn(2, self.desk.reserved)
+                self.desk.deadline = 0
+                self.assertEqual(await self.request(room.CLAIM, owner=2), room.REPLY.pack(room.CLOSED, 0, 0))
+                updates.write(b'R' + first.bytes + bytes(16))
+                await wait(lambda: self.desk.live)
+                self.assertEqual(await self.request(room.CLAIM), original)
+                self.assertEqual(await self.request(room.CLAIM, owner=2), room.REPLY.pack(room.FULL, 0, 0))
+                updates.write(b'R' + bytes(32))
+                await wait(lambda: self.desk.taken == {2, 3})
+                self.assertEqual(await self.request(room.RELEASE), room.REPLY.pack(room.CLOSED, 0, 0))
+                self.assertEqual(await self.request(room.CLAIM, owner=2), room.REPLY.pack(room.FULL, 0, 0))
+                self.log.write_bytes(b'TAKEN  2\nTAKEN  3\n')
+                updates.write(b'R' + replacement.bytes + bytes(16))
+                await wait(lambda: self.desk.available.get(2) == replacement)
+                self.assertEqual(await self.request(room.RESUME), room.REPLY.pack(room.CLOSED, 0, 0))
+                fresh = await self.request(room.CLAIM, owner=2)
+                self.assertEqual(room.REPLY.unpack(fresh[:6]), (room.OK, 2, len(fresh) - 6))
+                with zipfile.ZipFile(io.BytesIO(fresh[6:])) as archive:
+                    self.assertIsNone(archive.testzip())
+                    self.assertEqual(archive.read('seat.txt').splitlines()[-1], str(replacement).encode())
+                    self.assertEqual(archive.read('data'), bytes(range(251)) * 1200)
+                self.assertEqual((self.desk.seats / 'seat-1.zip').read_bytes(), host)
+                self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(await self.request(room.RESUME, size=len(fresh)-6, owner=2),
+                                 fresh[:6] + hashlib.sha256(fresh[6:]).digest() + fresh[6+17:])
+                updates.write(b'F' + bytes(32))
+                await wait(lambda: self.desk.stopped)
+                self.assertEqual(await self.request(room.CHECK), room.REPLY.pack(room.CLOSED, 0, 0))
+                updates.write(b'R' + replacement.bytes + bytes(16))
+                await wait(lambda: not self.desk.stopped)
+                updates.close()
+                await asyncio.wait_for(task, 2)
+                self.assertEqual(await self.request(room.CHECK), room.REPLY.pack(room.CLOSED, 0, 0))
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_guest_rotation_cannot_splice_or_renew_a_retired_download(self):
+        first, second = uuid4(), uuid4()
+        self.desk.packaged = {2: first, 3: uuid4()}
+        self.desk.snapshot(b'R' + first.bytes + bytes(16))
+        async def changed():
+            self.desk.snapshot(b'R' + second.bytes + bytes(16))
+        await self.request(room.CLAIM, drain=changed)
+        self.assertNotIn(2, self.desk.reserved)
+        self.assertNotIn(2, self.desk.downloads)
+        self.assertEqual(await self.request(room.RESUME), room.REPLY.pack(room.CLOSED, 0, 0))
+        with self.assertRaises(ValueError):
+            self.desk.snapshot(b'R' + second.bytes + second.bytes)
+        with self.assertRaises(ValueError):
+            self.desk.snapshot(b'L' + bytes(32))
+
+    async def test_live_downloads_share_a_fraction_of_the_configured_uplink(self):
+        with patch.dict(os.environ, {'TABMP_EDGE_UPLINK_KBPS': '15000'}):
+            desk = room.Invitations(self.desk.seats, 3, PASSWORD, 0)
+        desktop = SimpleNamespace(write=Mock(), drain=AsyncMock())
+        with patch.object(room.asyncio, 'sleep', new=AsyncMock()) as delay:
+            self.assertTrue(await desk.download(io.BytesIO(bytes(16384)), desktop, 16384))
+            self.assertFalse(delay.called)
+            desk.live = True
+            desk.sending = {2, 3}
+            self.assertTrue(await desk.download(io.BytesIO(bytes(16384)), desktop, 16384))
+            self.assertEqual(delay.await_count, 2)
+            self.assertAlmostEqual(delay.await_args.args[0], 8192 * 2 / 375000)
 
     async def test_zip_truncated_during_checksum_never_confirms_or_renews(self):
         await self.request(room.CLAIM)
@@ -330,19 +419,30 @@ class InvitationTests(unittest.TestCase):
             room.identity(PUBLIC, directory=self.seats)
         key.chmod(0o600)
         asyncio.run(asyncio.wait_for(self.exercise(cert), 15))
+        (self.seats / 'seat-1.zip').unlink()
+        self.log.write_bytes(b'SEAT  1 x\n')
+        asyncio.run(asyncio.wait_for(self.exercise(cert, dropin=True), 15))
 
-    async def exercise(self, cert):
+    async def exercise(self, cert, dropin=False):
         connections = asyncio.Queue()
         backend = await asyncio.start_server(
             lambda r, w: connections.put_nowait((r, w)), room.LOOPBACK, 0)
         target = backend.sockets[0].getsockname()[1]
         packages(self.seats, target, count=6)
+        feed = updates = None
+        if dropin:
+            for index in range(2, 7):
+                room._rotate_guest(self.seats / f'seat-{index}.zip', index, uuid4())
+            readfd, writefd = os.pipe()
+            feed = os.fdopen(readfd, 'rb', buffering=0)
+            updates = os.fdopen(writefd, 'wb', buffering=0)
+            updates.write(b'L' + bytes(80))
         with zipfile.ZipFile(self.seats / 'seat-2.zip', 'a') as archive:
             archive.writestr('large', bytes(200000))  # More than one chunk.
         ready = asyncio.get_running_loop().create_future()
         server = asyncio.create_task(room.serve(
             room.LOOPBACK, PUBLIC, 0, target, self.seats, ready.set_result,
-            managed=True, unlimited=True, invite_identity=self.seats, password=PASSWORD))
+            managed=True, unlimited=True, invite_identity=self.seats, password=PASSWORD, guest_feed=feed))
         guests = self.seats / 'invited'
         try:
             done, _ = await asyncio.wait([ready, server], return_when=asyncio.FIRST_COMPLETED)
@@ -400,8 +500,22 @@ class InvitationTests(unittest.TestCase):
             self.assertEqual(await request(waiting), (0, 2))
             self.log.write_bytes(b'TAKEN  2\n')
             self.assertEqual(await request(waiting), (3, 0))
-            self.log.write_bytes(b'COMPLETE  6/6 players\n')
-            self.assertEqual(await request(first), (3, 0))
+            if dropin:
+                # Nobody can claim an offline slot. A fresh ticket can
+                # replace just that guest without changing room or TLS.
+                updates.write(b'R' + bytes(80))
+                self.assertEqual(await request(first), (2, 0))
+                token = uuid4()
+                updates.write(b'R' + token.bytes + bytes(64))
+                self.assertEqual(await request(first), (0, 2))
+                with zipfile.ZipFile(guests / 'seat-2.zip') as archive:
+                    self.assertEqual(archive.read('seat.txt').splitlines()[-1], str(token).encode())
+                    self.assertEqual(archive.read('public.txt').decode('ascii').splitlines(), spec)
+                updates.write(b'F' + bytes(80))
+                self.assertEqual(await request(first), (3, 0))
+            else:
+                self.log.write_bytes(b'COMPLETE  6/6 players\n')
+                self.assertEqual(await request(first), (3, 0))
             self.assertTrue(connections.empty())
             # Closing guest admission must leave ordinary game reconnects running.
             reader, writer = await connect()
@@ -416,6 +530,9 @@ class InvitationTests(unittest.TestCase):
             server.cancel()
             with suppress(asyncio.CancelledError):
                 await server
+            if feed is not None:
+                feed.close()
+                updates.close()
             backend.close()
             await backend.wait_closed()
         self.assertFalse(guests.exists())

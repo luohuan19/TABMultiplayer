@@ -50,9 +50,13 @@ internal sealed class NativeSocial
         w.Write(bytes);
     }
 
-    static string ReadName(BinaryReader r)
+    // An empty name is valid for a player. Only an authority roster can
+    // mark an unassigned guest with a length outside the name alphabet.
+    const byte VacantName = 255;
+    static string ReadName(BinaryReader r, bool allowVacant = false)
     {
         int length = r.ReadByte();
+        if (allowVacant && length == VacantName) return null;
         if (length > NameLength * 3) throw new InvalidDataException("Display name too long");
         var bytes = r.ReadBytes(length);
         if (bytes.Length != length) throw new EndOfStreamException();
@@ -279,7 +283,11 @@ internal sealed class NativeSocial
     {
         internal int Online;
         internal readonly string[] Names;
-        internal Roster(int players) { Names = new string[players]; }
+        internal Roster(int players)
+        {
+            Names = new string[players];
+            for (int i = 0; i < players; i++) Names[i] = "";
+        }
     }
 
     // The socket reader coalesces updates. Only the UI thread invokes the
@@ -309,7 +317,15 @@ internal sealed class NativeSocial
                 if ((flags & RosterFlag) == 0 || active >= (1 << players) || (active & (1 << (slot - 1))) == 0)
                     throw new InvalidDataException("Invalid active seats");
                 var roster = new Roster(players) { Online = active };
-                for (int i = 0; i < players; i++) roster.Names[i] = ReadName(r);
+                for (int i = 0; i < players; i++)
+                {
+                    roster.Names[i] = ReadName(r, allowVacant: i != 0 && (active & (1 << i)) == 0);
+                    if ((active & (1 << i)) == 0)
+                    {
+                        Interlocked.Exchange(ref points[i], null);
+                        Interlocked.Exchange(ref cursors[i], null);
+                    }
+                }
                 online = active;
                 Interlocked.Exchange(ref pending, roster);
             }
@@ -379,7 +395,9 @@ internal sealed class NativeSocial
         w.Write(Header);
         w.Write((byte)(names ? RosterFlag | roster.Online : 0));
         if (names)
-            foreach (var name in roster.Names) WriteName(w, name ?? "");
+            foreach (var name in roster.Names)
+                if (name == null) w.Write(VacantName);
+                else WriteName(w, name);
         w.Write((byte)pings);
         w.Write((byte)ghosts);
         for (int i = 0; i < peers.Length; i++)
@@ -391,7 +409,7 @@ internal sealed class NativeSocial
     }
 
     // Called by the authority between frames and during intentional pauses.
-    // Preserve names across a return, but never carry a previous process's
+    // Preserve names during disconnections, but never carry a previous process's
     // unconsumed cursor into a new generation. An idle pump allocates nothing.
     internal void Pump()
     {
@@ -402,12 +420,21 @@ internal sealed class NativeSocial
         {
             var peer = peers[i];
             var source = peer.Social;
+            if (peer.Vacant)
+            {
+                // A new owner must not inherit another player's nickname,
+                // even when that guest supplies no display name.
+                if (roster.Names[i] != null) { roster.Names[i] = null; changed = true; }
+                previous[i] = null;
+                continue;
+            }
             if (source == null || peer.Failure != null || peer.VerifiedTick < 0 || peer.Ending || peer.Reconnecting)
                 continue;
             int bit = 1 << i;
             active |= bit;
             if (previous[i] != source)
             {
+                roster.Names[i] = "";
                 previous[i] = source;
                 pendingPings[i] = 0;
                 for (int sender = 0; sender < peers.Length; sender++) pendingPings[sender] &= ~bit;

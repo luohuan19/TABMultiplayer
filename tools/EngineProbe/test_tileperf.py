@@ -115,11 +115,11 @@ class TileHooks(TestCase):
         subprocess.run(['dotnet', 'build', '--configuration', 'Release'], cwd=self.lab, check=True, timeout=90)
         binary = self.lab / 'bin/Release/net8.0/Test.dll'
 
-        def run(threads=4, elastic=1, barriers=0, schedule=None, three=0, balance=0):
+        def run(threads=4, elastic=1, barriers=0, schedule=None, three=0, balance=0, costs=0):
             env = {k: v for k, v in os.environ.items() if not k.startswith('TABMP_PROBE_')}
             env.update(TILE_TEST_THREADS=str(threads), TABMP_PROBE_ELASTIC=str(elastic),
                        TABMP_PROBE_BARRIER=str(barriers), TABMP_PROBE_THREE_CELLS=str(three),
-                       TABMP_PROBE_TILE_BALANCE=str(balance))
+                       TABMP_PROBE_TILE_BALANCE=str(balance), TABMP_PROBE_UNIT_COSTS=str(costs))
             if schedule is not None:
                 env['TABMP_PROBE_TILE_SCHEDULE'] = str(schedule)
             return subprocess.run(['dotnet', binary], cwd=self.lab, check=True, timeout=90,
@@ -138,6 +138,7 @@ class TileHooks(TestCase):
         self.assertIn('cells=False traces=ok', run(threads=2, three=1))
         for elastic in (0, 1):
             self.assertIn('cells=True traces=ok', run(threads=3, three=1, elastic=elastic, balance=1))
+            self.assertIn('cells=True traces=ok', run(threads=3, three=1, elastic=elastic, balance=1, costs=1))
         self.assertIn('cells=False traces=ok', run(threads=3, balance=1))
         self.assertIn('cells=True traces=ok', run(threads=4, balance=1))
 
@@ -279,6 +280,38 @@ TEST = r'''
             Round(new[] {1,7}, "0,1,6,7");
             Round(new[] {9}, "8,9");
             Round(Array.Empty<int>(), "");
+            TilePhase.IsColonist = null;
+        }
+        static void JobCosts() {
+            if (!Balance || Environment.GetEnvironmentVariable("TABMP_PROBE_UNIT_COSTS") != "1") return;
+            var costs = typeof(TilePhase).GetNestedType("UnitCosts", System.Reflection.BindingFlags.NonPublic);
+            var history = (long[])costs.GetField("history", System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Static).GetValue(null);
+            var tiles = new TilePhase.Tile[6];
+            var units = new DXEntity[6];
+            var flags = new bool[4096];
+            for (int i = 0; i < 6; ++i) {
+                tiles[i] = new TilePhase.Tile { Key = i + 100, Start = i, Count = 1 };
+                units[i] = new DXEntity { Index = i };
+                history[100+i] = 10+i;
+            }
+            flags[101] = flags[104] = true;
+            history[4096+101] = 12;
+            var order = new[] {0,1,2,3,4,5};
+            TilePhase.IsColonist = e => flags[100+e.Index];
+            SimContext.NextId = 0;
+            var visits = new List<int>();
+            var commits = new List<int>();
+            TilePhase.RunColour(tiles, 6, order, units, e => {
+                int j = e.Index;
+                if (flags[100+j]) visits.Add(j);
+                if (!TilePhase.TryNextSimId(out long id) || id != j+1) throw new Exception("unit ID");
+                TilePhase.Capture(() => commits.Add(j));
+            }, ThreadsWanted, residents: flags);
+            // The resident job moves from first to third, before equal-weight
+            // rank 2. Its two tiles must still run in increasing rank order.
+            if (string.Join(",",order[..5]) != "5,3,1,2,0" || string.Join(",",visits) != "1,4" ||
+                string.Join(",",commits) != "0,1,2,3,4,5") throw new Exception("unit scheduling");
             TilePhase.IsColonist = null;
         }
         static void ResidentCells() {
@@ -484,6 +517,7 @@ TEST = r'''
             if (Environment.GetEnvironmentVariable("TABMP_PROBE_BARRIER") == "1") { Diagnostics(); return; }
             QueueChecks();
             ColonistOrder();
+            JobCosts();
             ResidentCells();
             Compare(true);
             foreach (int n in new[] {1, 4095, 4096, 4097, 4609, 6217}) {

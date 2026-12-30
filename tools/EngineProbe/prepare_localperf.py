@@ -29,6 +29,68 @@ def apply(lab):
 	private static readonly bool ReuseLocalBuffers =
 		Environment.GetEnvironmentVariable("TABMP_PROBE_LOCAL_MERGE") == "1";
 	private static IEnumerable<DXEntity>[] _sharedRuns;
+	// CLR 4 copies ICollection<T> through a temporary T[] on every AddRange.
+	// The coordinator has sole ownership of _shared after classification.
+	// Append into its existing capacity, leaving growth to List<T> itself.
+	private static class SharedMerge
+	{
+		private static readonly Action<List<DXEntity>, DXEntity[], int> Append = Bind();
+
+		internal static bool TryAppend(DXEntity[] source, int count)
+		{
+			if (Append == null || count > _shared.Capacity - _shared.Count) return false;
+			Append(_shared, source, count);
+			return true;
+		}
+
+		private static Action<List<DXEntity>, DXEntity[], int> Bind()
+		{
+			var type = typeof(List<DXEntity>);
+			if (Environment.Version.Major != 4 || type.Assembly.GetName().Name != "mscorlib") return null;
+			const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance |
+				System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
+			try
+			{
+				var items = type.GetField("_items", flags);
+				var size = type.GetField("_size", flags);
+				var version = type.GetField("_version", flags);
+				if (items?.FieldType != typeof(DXEntity[]) || size?.FieldType != typeof(int) ||
+					version?.FieldType != typeof(int) || size.IsInitOnly || version.IsInitOnly) return null;
+				var list = System.Linq.Expressions.Expression.Parameter(type);
+				var source = System.Linq.Expressions.Expression.Parameter(typeof(DXEntity[]));
+				var count = System.Linq.Expressions.Expression.Parameter(typeof(int));
+				var buffer = System.Linq.Expressions.Expression.Field(list, items);
+				var used = System.Linq.Expressions.Expression.Field(list, size);
+				var stamp = System.Linq.Expressions.Expression.Field(list, version);
+				var copy = System.Linq.Expressions.Expression.Call(typeof(Array), "Copy", null,
+					source, System.Linq.Expressions.Expression.Constant(0), buffer, used, count);
+				var body = System.Linq.Expressions.Expression.Block(copy,
+					System.Linq.Expressions.Expression.AddAssign(used, count),
+					System.Linq.Expressions.Expression.PostIncrementAssign(stamp),
+					System.Linq.Expressions.Expression.Empty());
+				var append = System.Linq.Expressions.Expression.Lambda<Action<List<DXEntity>, DXEntity[], int>>(
+					body, list, source, count).Compile();
+
+				// Check the runtime layout against its actual AddRange on a private
+				// list before allowing the compiled copy to touch the staging list.
+				var probe = new List<DXEntity>(4) { null };
+				var sibling = new List<DXEntity>(4) { null };
+				var pair = new DXEntity[2];
+				probe.AddRange(pair);
+				append(sibling, pair, pair.Length);
+				if (sibling.Count != probe.Count || (int)version.GetValue(sibling) != (int)version.GetValue(probe) ||
+					((DXEntity[])items.GetValue(sibling)).Length != sibling.Capacity) return null;
+				return append;
+			}
+			catch (Exception e) when (e is ArgumentException || e is InvalidOperationException ||
+				e is MemberAccessException || e is NotSupportedException || e is System.Security.SecurityException)
+			{
+				Console.Error.WriteLine("Shared merge binding unavailable: " + e.GetType().Name);
+				return null;
+			}
+		}
+	}
+
 	private static bool CacheScenery => ReplayClock.Optimize || ReplayClock.SmoothSeat;
 	internal static Type[] PlainTypes => CacheScenery ? _plainTypes : null;
 	internal static long PlainHits, PlainMisses, DeferredLocals;''')
@@ -52,11 +114,14 @@ def apply(lab):
     edit(driver, 'int num2 = _chunkSharedN[i];', '''int num2 = _chunkSharedN[i];
 			if (reuseLocalBuffers && num2 >= 32)
 			{
-				var run = _sharedRuns[i];
-				if (!(run is ArraySegment<DXEntity> segment) ||
-					!ReferenceEquals(segment.Array, array) || segment.Count != num2)
-					_sharedRuns[i] = run = new ArraySegment<DXEntity>(array, 0, num2);
-				_shared.AddRange(run);
+				if (!SharedMerge.TryAppend(array, num2))
+				{
+					var run = _sharedRuns[i];
+					if (!(run is ArraySegment<DXEntity> segment) ||
+						!ReferenceEquals(segment.Array, array) || segment.Count != num2)
+						_sharedRuns[i] = run = new ArraySegment<DXEntity>(array, 0, num2);
+					_shared.AddRange(run);
+				}
 				Array.Clear(array, 0, num2);
 				continue;
 			}''')

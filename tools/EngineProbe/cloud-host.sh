@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installed as tools/cloud-host-v4411w.sh on the host. SSH stdout is either a
+# Installed as tools/cloud-host-v4411j.sh on the host. SSH stdout is either a
 # single archive or status markers, never Docker or room logs.
 set -euo pipefail
 umask 077
@@ -17,7 +17,7 @@ action=${1:-}
 id=${2:-}
 [[ $id =~ ^[0-9a-f]{32}$ ]] || fail '无效的存档 ID。'
 case $action in
-    upload|new|save|fetch|collect|recover|status|pause|resume|finish|cancel) [[ $# == 2 ]] || fail '无效的请求。' ;;
+    upload|new|save|fetch|collect|recover|status|pause|resume|finish|cancel|begin) [[ $# == 2 ]] || fail '无效的请求。' ;;
     match)
         (( $# <= 33 )) || fail '开房记录过多，请分批查询。'
         for candidate in "${@:2}"; do
@@ -148,7 +148,7 @@ with open(sys.argv[1], "xb") as stream:
         setsid --wait bash -c '
             cleanup() { rm -f -- "cloud/$TABMP_CLOUD_ID/password"; }
             trap cleanup EXIT
-            bash tools/try-room-v4411w.sh "$@"
+            bash tools/try-room-v4411j.sh "$@"
         ' cloud-room "$3" "$4" --public </dev/null >"$output" 2>&1 &
     worker=$!
     trap 'rm -f -- "$output"' EXIT
@@ -606,7 +606,8 @@ for _ in range(512):
     if name == "cloud/save.failed":
         require(item.size == 32 and re.fullmatch(rb"[a-f0-9]{32}\x00{480}", source.read(512)))
         continue
-    if name in ("cloud/started", "cloud/abandoned", "cloud/finish.request", "cloud/pause.request", "cloud/finish.failed"):
+    if name in ("cloud/started", "cloud/start.accepted", "cloud/abandoned", "cloud/finish.request",
+                "cloud/pause.request", "cloud/finish.failed"):
         require(item.size == 1 and source.read(512) == b"1" + bytes(511))
         continue
     require((name == "cloud/runner.alive" and not item.size)
@@ -687,6 +688,48 @@ if [[ $action == status ]]; then
              END {if (host) print host}' "$room/room.log"
     fi
     if [[ $state == *_FAILED ]]; then echo TABMP_FINISH_FAILED; fi
+    exit 0
+fi
+
+if [[ $action == begin ]]; then
+    # SSH has already selected and locked this exact room. Only an
+    # invitation room has a way to grant the vacant seats after launch.
+    metadata "$room/code" '^[1-9][0-9]{7}$' >/dev/null &&
+        metadata "$base/options" '^[2-6] (0|[1-9][0-9]{2,5})$' >/dev/null ||
+        fail '仅支持房间号邀请的房间提前开始。'
+    # The engine checks seat 1 on the admission thread. A TAKEN line
+    # alone is stale as soon as a lobby socket disconnects. Do not leave
+    # a pending start for a later host if the operation times out.
+    inside 10 '
+        umask 077
+        set -C
+        mark() {
+            [[ -f $1 && ! -L $1 && -O $1 && $(stat -c "%s %h" "$1") == "1 1" && $(<"$1") == 1 ]]
+        }
+        waiting() {
+            for f in started finished abandoned cancelled cancel.request finish.request voting; do
+                [[ ! -e $f && ! -L $f ]] || return 1
+            done
+        }
+        waiting || exit 2
+        if mark start.accepted; then exit 0; fi
+        for f in start.accepted start.request start.request.tmp; do
+            [[ ! -e $f && ! -L $f ]] || exit 1
+        done
+        clear_request() {
+            if mark start.request; then unlink start.request; fi
+        }
+        trap clear_request EXIT
+        printf 1 >start.request.tmp
+        mv -T start.request.tmp start.request
+        while (( SECONDS < 5 )); do
+            if mark start.accepted || mark started; then exit 0; fi
+            waiting && mark start.request || exit 2
+            sleep .1
+        done
+        exit 2
+    ' >/dev/null || fail '未能提前开始。请先让房主入场，再确认房间仍在等候。'
+    echo TABMP_STARTING
     exit 0
 fi
 

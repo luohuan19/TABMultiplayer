@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq.Expressions;
 using DXVision;
 using TABMP.Game;
 using TABMP.Net;
@@ -134,6 +135,70 @@ public sealed partial class Session
         if (testOrders) SubmitMayorVote(round, Mayors.RoomChoice(ticket.Slot % 2), "test");
     }
 
+    bool leaveKey;
+    double confirmLeaveUntil = -1, leaveDeadline;
+
+    // Require two distinct presses in the focused game. Closing the window,
+    // losing the network or killing the process must never surrender a seat.
+    bool CheckNativeLeave(DXGame game)
+    {
+        if (seat.Leaving)
+        {
+            if (seat.Released) LeaveNative(true);
+            else if (seat.Draining) return false; // The room ended first. Send the usual final ACK.
+            else if (Driver.WallMs >= leaveDeadline)
+                throw new IOException("暂未收到离席确认，请在启动器检查房间状态。");
+            return true;
+        }
+        if (!game.Focused || System.Threading.Volatile.Read(ref nativeFocusLost) != 0 ||
+            seat.Reconnecting || seat.Draining)
+        {
+            confirmLeaveUntil = -1;
+            return false;
+        }
+        bool down = Replay.IsRealKeyDown(DXKeys.ControlKey) && Replay.IsRealKeyDown(DXKeys.ShiftKey) &&
+            Replay.IsRealKeyDown(DXKeys.L);
+        bool press = down && !leaveKey;
+        leaveKey = down;
+        if (!press) return false;
+        double now = Driver.WallMs;
+        if (now > confirmLeaveUntil)
+        {
+            confirmLeaveUntil = now + 5000;
+            ShowNotice(seat.Releasable
+                ? "5 秒内再按 Ctrl+Shift+L 退出并让出席位。重新加入需有空位。"
+                : "5 秒内再按 Ctrl+Shift+L 退出游戏并保留席位。云端房间不会关闭。", 5000);
+            return false;
+        }
+        confirmLeaveUntil = -1;
+        if (!seat.Releasable)
+        {
+            LeaveNative(false);
+            return true;
+        }
+        if (!seat.Leave())
+        {
+            ShowNotice("当前无法让出席位，请稍后重试。", 3000);
+            return false;
+        }
+        leaveDeadline = now + 25000;
+        ShowNotice("正在等待云端确认离席…", 25000);
+        return true;
+    }
+
+    void LeaveNative(bool released)
+    {
+        CloseSeat();
+        if (released) NativeRecall.Complete(_recDir);
+        Log.Info($"NATIVE LEFT slot={ticket.Slot} tick={checkedTick} released={released}");
+        // This is a local departure, never a verified room completion.
+        File.WriteAllText(Path.Combine(_recDir, "left.txt"), released ? "released" : "kept");
+        NativeWonder.Clear();
+        End("native seat left");
+        Diag.Shutdown("native seat left");
+        Environment.Exit(0);
+    }
+
     internal void NativeFrame(DXGame game)
     {
         try
@@ -145,6 +210,8 @@ public sealed partial class Session
                 return;
             }
             if (seat == null) JoinSeat();
+            if (!ReplayClock.TestSeat && checkedTick >= 0 && (seat.Released || seat.Failure == null) &&
+                CheckNativeLeave(game)) return;
             if (seat.Failure != null) throw new IOException(seat.Failure);
             if (Driver.TicksRun != 0 || Driver.InTick || SimContext.InSim || PhysicsStep.Pending ||
                 !(Lock is Lockstep queue) || Lock.NextTick != checkedTick + 1 || Lock.CanRun(Lock.NextTick))
@@ -183,7 +250,7 @@ public sealed partial class Session
                 if (!nativeWorld.DecodeReady(wait, catchUp: i > 0)) break;
                 if (!seat.TryReceive(out long tick, out ulong hash, out var orders, out byte[] data, wait)) break;
                 bool returning = tick == seat.RejoinTick;
-                if (returning ? checkedTick != -1 || !NativeRecall.IsReturn || orders.Count != 0 :
+                if (returning ? checkedTick != -1 || (!NativeRecall.IsReturn && !seat.LateJoin) || orders.Count != 0 :
                     tick != checkedTick + 1 || tick != Lock.NextTick)
                     throw new InvalidDataException("Unexpected native sequence");
                 int worldBytes;
@@ -211,7 +278,12 @@ public sealed partial class Session
                 if (!seat.Ack(tick, hash)) throw new IOException(seat.Failure ?? "Native receipt failed");
                 checkedTick = tick;
                 if (returning || tick == 0) StartNativeParticipants();
-                if (returning)
+                if (returning && seat.LateJoin)
+                {
+                    Log.Info($"NATIVE LATE JOIN slot={ticket.Slot} tick={tick} localTicks={Driver.TicksRun}");
+                    ShowNotice("已加入进行中的房间，当前进度已同步。", 4500);
+                }
+                else if (returning)
                 {
                     bool stored = NativeRecall.Confirm(_recDir);
                     Log.Info($"NATIVE RETURN slot={ticket.Slot} tick={tick} localTicks={Driver.TicksRun} retained={stored}");
@@ -242,7 +314,10 @@ public sealed partial class Session
             {
                 // Apply only the last complete frame, including during catch-up.
                 if (!ReplayClock.TestSeat && checkedTick >= 0)
+                {
                     PresentMusic();
+                    if (!paused) NativeNotices.Update();
+                }
                 NativeWonder.Update(game);
                 if (checkedTick >= 0) NativeParticipantsFrame();
                 OrderMarkers.Frame();
@@ -290,5 +365,46 @@ public sealed partial class Session
         End("native display complete");
         Diag.Shutdown("native display complete");
         Environment.Exit(0);
+    }
+}
+
+// Class54 nudges the top-left message queue when a notice arrives, but
+// normally EventOnUpdate keeps moving the rows apart between arrivals.
+// Mirrors skip that simulation event. Pump just the HUD queue once per
+// display frame. Its own game clock still gates admission and animation.
+internal static class NativeNotices
+{
+    static Action update;
+    static int failures;
+
+    static Action Bind()
+    {
+        // Resolve the live HUD and queue each frame without holding either
+        // across a scene change or doing reflection on the display path.
+        var field = G.F("Class54::omessageQueue_0");
+        var hud = Expression.Variable(field.DeclaringType);
+        var queue = Expression.Variable(field.FieldType);
+        var current = Expression.Call(G.M("Class54::smethod_1"));
+        var advance = Expression.Call(queue, G.M("ZX.GUI.OMessageQueue::method_1"));
+        return Expression.Lambda<Action>(Expression.Block(new[] { hud, queue },
+            Expression.IfThen(Expression.AndAlso(
+                Expression.ReferenceNotEqual(Expression.Assign(hud, current), Expression.Constant(null)),
+                Expression.ReferenceNotEqual(Expression.Assign(queue, Expression.Field(hud, field)), Expression.Constant(null))),
+                advance))).Compile();
+    }
+
+    internal static void Update()
+    {
+        if (failures >= 3) return;
+        try
+        {
+            (update ??= Bind())();
+            failures = 0;
+        }
+        catch (Exception error)
+        {
+            // A visual callback must never disconnect a player.
+            if (++failures == 1) Log.Warn("NATIVE NOTICE layout skipped: " + error.GetType().Name);
+        }
     }
 }

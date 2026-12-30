@@ -85,9 +85,11 @@ class Session {
     static class Log {
         public static readonly List<string> Timings = new();
         public static readonly List<string> Phases = new();
+        public static readonly List<string> Physics = new();
         public static readonly List<string> Pace = new();
         public static void Info(string line) {
             if (line.StartsWith("AUTH TIMING ")) Timings.Add(line);
+            if (line.StartsWith("AUTH PHYSICS ")) Physics.Add(line);
             if (line.StartsWith("AUTH PACE ")) Pace.Add(line);
             if (line.StartsWith("AUTH PHASES ") || line.StartsWith("AUTH SLOW ")) Phases.Add(line);
         }
@@ -298,15 +300,19 @@ class Session {
         sample.Flush();
         Check(Log.Timings.Count == 0 && Log.Phases.Count == 0);
         Stopwatch.Time += 10;
+        sample.StepTimes(1, 2, 1);
+        sample.StepTimes(2, 1, 1);
         sample.Frame(0, 8, 7);
         sample.Finish(1, 0);
         // Tick two failed before publication. Its partial values must
         // never leak into the summary during cleanup.
         Stopwatch.Time += 500;
+        sample.StepTimes(200, 100, 100);
         sample.Frame(10, 500, 480);
         sample.Flush();
         sample.Flush();
         Check(Log.Timings.Single() == "AUTH TIMING ticks=1 logicUs=7000 physicsOrdersUs=1000 deferredUs=2000 publishUs=0 otherUs=0 totalUs=10000 maxUs=10000");
+        Check(Log.Physics.Single() == "AUTH PHYSICS ticks=1 steps=2 preUs=1500 solveUs=1500 postUs=1000");
         Check(Log.Phases.Count == 2);
         Check(Log.Pace.Last() == "AUTH PACE ticks=1 end20=0 us20=0 low20=0 count20=0 " +
               "end100=0 us100=0 low100=0 count100=0 end300=0 us300=0 low300=0 count300=0");

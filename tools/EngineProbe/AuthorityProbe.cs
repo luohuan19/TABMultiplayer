@@ -41,6 +41,7 @@ public sealed partial class Session
         if (PlayerRoom && ReplayClock.Native) NativeColony.PublishOpening(_recDir);
         byte[] initial = StartingWorld(loaded);
         if (ReplayClock.Native) nativeWorld = new NativeWorld(game, loaded, true);
+        if (slot == 0 && PlayerRoom) CollectAfterNativeLoad();
         if (slot == 0 && ReplayClock.Native && limit != 0) FireClock.Begin(null, _runDir);
         Log.Info($"AUTH READY slot={slot} players={players} start={loaded.Hash:X16}");
         Log.Info($"AUTH ENGINE slot={slot} optimized={ReplayClock.Optimize} workers={AuthorityBenchmark.Workers}");
@@ -140,9 +141,8 @@ public sealed partial class Session
 
     void VerifyRoomStart(AuthorityWire.Peer[] peers, ulong hash)
     {
-        // The lobby still requires every requested seat. A desktop can
-        // disappear after admission while applying the first world packet.
-        // Only the native protocol can recover it from a later checkpoint.
+        // Unassigned native guest slots and disconnected desktops both
+        // have no tick-zero ACK. They can start from a later checkpoint.
         if (nativeReturns == null)
         {
             WaitFor(() => peers.Any(p => p.Failure != null) || peers.All(p => p.VerifiedTick == 0), AuthorityWire.StartAckMs);
@@ -191,24 +191,51 @@ public sealed partial class Session
                 File.Delete(path);
                 if (string.IsNullOrEmpty(password)) throw new InvalidDataException("Missing room password");
             }
-            for (int i = 0; i < peers.Length; i++)
+            Guid Issue(int slot, bool replacing = false)
             {
-                tickets[i] = Guid.NewGuid();
-                string ticket = TicketPath(room, i + 1);
-                File.WriteAllLines(ticket + ".tmp", new[] { port.ToString(), tickets[i].ToString() });
-                if (password != null) tickets[i] = RoomPassword.Bind(tickets[i], password);
-                File.Move(ticket + ".tmp", ticket);
+                Guid raw = Guid.NewGuid();
+                Guid bound = password == null ? raw : RoomPassword.Bind(raw, password);
+                string ticket = TicketPath(room, slot);
+                string temp = ticket + ".tmp";
+                File.WriteAllLines(temp, new[] { port.ToString(), raw.ToString() });
+                if (replacing && File.Exists(ticket)) File.Replace(temp, ticket, null);
+                else File.Move(temp, ticket);
+                return bound;
             }
+            for (int i = 0; i < peers.Length; i++) tickets[i] = Issue(i + 1);
             bool managed = PlayerRoom && !string.IsNullOrEmpty(CloudDirectory);
+            bool dropIn = managed && ReplayClock.Native && password != null &&
+                          Environment.GetEnvironmentVariable("TABMP_CLOUD_DROPIN") == "1";
             string vacant = Path.Combine(room, "host.vacant");
             var clock = Stopwatch.StartNew();
             long nextCheck = 0;
+            bool startRequested = false;
+            string begin = dropIn ? Path.Combine(CloudDirectory, "start.request") : null;
+            bool StartEarly(bool hasHost)
+            {
+                if (!startRequested) return false;
+                startRequested = false;
+                if (!hasHost)
+                {
+                    File.Delete(begin);
+                    return false;
+                }
+                Mark(Path.Combine(CloudDirectory, "start.accepted"), "1");
+                Log.Info("AUTH LOBBY host requested early start");
+                return true;
+            }
             void CheckLobby()
             {
                 // Cancellation and committing the last seat run on one thread.
                 // A request racing with the start can never stop a live game.
                 if (clock.ElapsedMilliseconds < nextCheck) return;
                 nextCheck = clock.ElapsedMilliseconds + 100;
+                if (dropIn && nativeReturns == null && File.Exists(begin))
+                {
+                    try { startRequested = new FileInfo(begin).Length == 1 &&
+                                           File.ReadAllText(begin, MarkerEncoding) == "1"; }
+                    catch (FileNotFoundException) { startRequested = false; }
+                }
                 string request = Path.Combine(CloudDirectory, "cancel.request");
                 if (!File.Exists(request)) return;
                 try
@@ -241,17 +268,50 @@ public sealed partial class Session
                 if (managed && slot == 1) File.Delete(vacant);
                 Log.Info($"AUTH ADMITTED slot={slot} joined={joined}/{peers.Length}");
             }
+            void GuestAdmitted(int slot)
+            {
+                // Only the listener thread retires late tickets. Errors here
+                // cannot make a consumed ticket valid again, nor should a
+                // failed marker write stop other players from reconnecting.
+                try { File.Delete(TicketPath(room, slot)); }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+                {
+                    Log.Warn($"AUTH GUEST cannot retire ticket slot={slot}: {e.GetType().Name}");
+                }
+                Log.Info($"AUTH GUEST admitted slot={slot}");
+            }
+            Guid Reissue(int slot)
+            {
+                // File sharing or a temporary storage error can delay one
+                // replacement. The departed writer owns this work, never
+                // the game thread or the room's admission listener.
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        Guid ticket = Issue(slot, replacing: true);
+                        Log.Info($"AUTH GUEST vacant slot={slot}");
+                        return ticket;
+                    }
+                    catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+                    {
+                        Log.Warn($"AUTH GUEST reissue slot={slot} attempt={attempt}: {e.GetType().Name}");
+                        if (attempt >= 3) throw;
+                        Thread.Sleep(500);
+                    }
+                }
+            }
             if (PlayerRoom)
                 AuthorityWire.AdmitRoom(listener, tickets, peers, SimContext.SessionSeed, initial, limit, Admitted,
                     recover: true, checkLobby: managed ? CheckLobby : null, hostLeft: managed || ReplayClock.Native ? HostLeft : null,
-                    native: ReplayClock.Native, guestLeft: GuestLeft);
+                    native: ReplayClock.Native, guestLeft: GuestLeft, startEarly: dropIn ? StartEarly : null);
             else
                 AdmitLoopback(listener, tickets, peers, initial, limit, Admitted);
             foreach (var peer in peers) peer.Start();
             if (!PlayerRoom) return null;
             if (ReplayClock.Native)
             {
-                nativeReturns = new NativeReturns();
+                nativeReturns = dropIn ? new NativeReturns(GuestAdmitted, Reissue) : new NativeReturns();
                 awaitFirstNativeReceipt = () => WaitForFirstNativeReceipt(peers, () => clock.ElapsedMilliseconds,
                     managed ? CheckLobby : null, managed ? room : null,
                     Mayors.RoomRound > 0 ? Mayors.RoomChoice(0) : null);
@@ -328,7 +388,7 @@ public sealed partial class Session
     internal AuthorityTiming roomTiming;
 
     internal enum RoomPhase { Physics, Colony, Orders, Begin, Local, Tiles, Shared, Sprites, Systems, Paths,
-                              Interp, Checksum, Deferred, Publish, Count }
+                              Interp, Checksum, Deferred, Publish, StepCount, Pre, Solve, Post, Count }
 
     internal sealed class AuthorityTiming
     {
@@ -378,6 +438,16 @@ public sealed partial class Session
 
         // The synchronous room driver records boundaries around whole passes,
         // never inside an entity or on a worker. No sampling or extra barrier.
+        // Nested in Physics. Use the same frame buffer so a failed tick
+        // never leaks partial step timings into the final room report.
+        internal void StepTimes(long pre, long solve, long post)
+        {
+            frame[(int)RoomPhase.StepCount]++;
+            frame[(int)RoomPhase.Pre] += pre;
+            frame[(int)RoomPhase.Solve] += solve;
+            frame[(int)RoomPhase.Post] += post;
+        }
+
         internal void BeginPhase() => phaseStart = Now;
         internal void Split(RoomPhase phase)
         {
@@ -450,6 +520,13 @@ public sealed partial class Session
             Log.Info($"AUTH TIMING ticks={ticks} logicUs={logicUs} physicsOrdersUs={frameUs - logicUs} " +
                 $"deferredUs={deferredUs} publishUs={publishUs} otherUs={otherUs} totalUs={totalUs} maxUs={maxUs}");
             Log.Info($"AUTH PHASES ticks={ticks} " + Breakdown(sums, samples));
+            long steps = sums[(int)RoomPhase.StepCount];
+            if (steps > 0)
+            {
+                long PerStep(RoomPhase part) => (long)(sums[(int)part] * 1000000.0 / Stopwatch.Frequency / steps);
+                Log.Info($"AUTH PHYSICS ticks={ticks} steps={steps} preUs={PerStep(RoomPhase.Pre)} " +
+                    $"solveUs={PerStep(RoomPhase.Solve)} postUs={PerStep(RoomPhase.Post)}");
+            }
             long PeakUs(RoomPhase part) => (long)(slow[(int)part] * 1000000.0 / Stopwatch.Frequency);
             Log.Info($"AUTH SLOW ticks={ticks} tick={peakTick} totalUs={maxUs} logicUs={(long)(peakLogic * 1000)} " +
                 $"deferredUs={PeakUs(RoomPhase.Deferred)} publishUs={PeakUs(RoomPhase.Publish)} " + Breakdown(slow, 1));

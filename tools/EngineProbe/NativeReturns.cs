@@ -74,7 +74,10 @@ internal sealed class NativeReturns
     }
 
     readonly object gate = new object();
+    readonly object ticketWriter = new object();
     readonly Guid[] credentials = new Guid[MaxPlayers];
+    readonly Action<int> admitted;
+    readonly Func<int, Guid> reissue;
     readonly Return[] waiting = new Return[MaxPlayers];
     readonly TcpClient[] confirming = new TcpClient[MaxPlayers];
     Peer[] peers;
@@ -83,6 +86,14 @@ internal sealed class NativeReturns
     bool closed, stopping, savingEmpty, lobbyExpired;
     internal bool Pending => Volatile.Read(ref count) > 0;
     internal string LastFailure { get; private set; }
+    internal bool DropIn => reissue != null;
+
+    internal NativeReturns(Action<int> admitted = null, Func<int, Guid> reissue = null)
+    {
+        if ((admitted == null) != (reissue == null)) throw new ArgumentException("Incomplete guest ticket service");
+        this.admitted = admitted;
+        this.reissue = reissue;
+    }
 
     internal void Open(Peer[] slots, long ticks)
     {
@@ -93,28 +104,72 @@ internal sealed class NativeReturns
         for (int i = 0; i < peers.Length; i++)
         {
             if (!peers[i].Native) throw new InvalidOperationException("Native room required");
-            credentials[i] = peers[i].LobbyCredential != Guid.Empty ? peers[i].LobbyCredential :
+            if (DropIn && i > 0) peers[i].ReleaseGuest = ReleaseGuest;
+            if (peers[i].Vacant && (!DropIn || i == 0))
+                throw new InvalidOperationException("Vacant guests require a ticket service");
+            credentials[i] = peers[i].Vacant ? peers[i].UnassignedTicket :
+                peers[i].LobbyCredential != Guid.Empty ? peers[i].LobbyCredential :
                 Credential(peers[i].RecoveryKey, i + 1);
         }
     }
 
-    // CheckMagic always uses the persistent return credential. JoinMagic
-    // uses the process-only key while live and the return key once offline.
-    // Remember the exact generation until the proof has been checked.
-    internal Guid Select(int index, bool joining, out Peer generation, out bool returning)
+    // Runs only on the leaving guest's writer, after sending the terminal
+    // acknowledgement. Never hold the gate or the engine thread across the
+    // new ticket's password binding and atomic publication. If publication
+    // fails the old ticket and the old return credential both stay retired.
+    void ReleaseGuest(int index, Peer generation)
     {
-        generation = Volatile.Read(ref peers[index]);
-        returning = !joining || generation.Failure != null;
-        return returning ? credentials[index] : generation.RecoveryKey;
+        lock (gate)
+        {
+            if (!ReferenceEquals(peers[index], generation)) return;
+            credentials[index] = Guid.Empty;
+            // Distinguish an explicit departure from a failed connection
+            // immediately. The gateway cannot assign the slot until its
+            // new private ticket is published.
+            generation.Vacant = true;
+            generation.GuestDeparted();
+            if (closed || stopping || generation.Ending) return;
+        }
+        Guid ticket;
+        // If several guests depart together, use at most one core for
+        // password binding. No admission, save or simulation takes this lock.
+        lock (ticketWriter)
+        {
+            lock (gate)
+                if (closed || stopping) return;
+            ticket = reissue(index + 1);
+        }
+        lock (gate)
+        {
+            if (closed || stopping || !ReferenceEquals(peers[index], generation)) return;
+            credentials[index] = ticket;
+        }
     }
 
-    internal bool Available(int index, Peer generation, bool returning)
+    internal Guid Select(int index, bool joining, out Peer generation, out bool returning) =>
+        Select(index, joining, out generation, out returning, out _);
+
+    // A live stream, an offline player and a vacant seat have three distinct
+    // credentials. Remember the exact generation until proof confirmation.
+    internal Guid Select(int index, bool joining, out Peer generation, out bool returning, out bool lateJoin)
+    {
+        lock (gate)
+        {
+            generation = peers[index];
+            returning = !joining || generation.Failure != null;
+            lateJoin = returning && generation.Vacant;
+            return returning ? credentials[index] : generation.RecoveryKey;
+        }
+    }
+
+    internal bool Available(int index, Peer generation, bool returning, Guid proof = default)
     {
         lock (gate)
             return !closed && !savingEmpty && ReferenceEquals(peers[index], generation) && waiting[index] == null &&
                    // End markers can be in flight across a broken socket.
                    // Only its original process may recover that same stream.
-                   (returning ? !stopping && (!lobbyExpired || confirming[index] != null) &&
+                   (returning ? credentials[index] != Guid.Empty && (proof == Guid.Empty || credentials[index] == proof) &&
+                                !stopping && (!lobbyExpired || confirming[index] != null) &&
                                 !generation.Ending && generation.Failure != null :
                     generation.Failure == null && !generation.FinishReceived &&
                     generation.VerifiedTick < Bound(limit) - 1);
@@ -130,11 +185,11 @@ internal sealed class NativeReturns
     // A return proves ownership before the server writes its Ready status.
     // Reserve this small gap too: closing the empty room after acknowledging
     // the proof but before Enqueue would strand an already admitted seat.
-    internal bool BeginConfirmation(int index, Peer generation, TcpClient socket)
+    internal bool BeginConfirmation(int index, Peer generation, TcpClient socket, Guid proof = default)
     {
         lock (gate)
         {
-            if (confirming[index] != null || !Available(index, generation, true)) return false;
+            if (confirming[index] != null || !Available(index, generation, true, proof)) return false;
             confirming[index] = socket;
             return true;
         }
@@ -148,16 +203,27 @@ internal sealed class NativeReturns
 
     internal bool Enqueue(int index, Peer generation, Guid streamKey, TcpClient socket)
     {
+        bool guest;
         lock (gate)
         {
             if (confirming[index] != null && confirming[index] != socket) return false;
             bool available = Available(index, generation, true);
             confirming[index] = null;
             if (!available) return false;
+            guest = generation.Vacant;
+            if (guest)
+            {
+                // The client stores this on signed admission, before loading
+                // the first checkpoint. Even if that load fails only its new
+                // recall credential may retry the same slot.
+                credentials[index] = Credential(streamKey, index + 1);
+                generation.Vacant = false;
+            }
             waiting[index] = new Return { Old = generation, StreamKey = streamKey, Socket = socket };
             count++;
-            return true;
         }
+        if (guest) admitted(index + 1);
+        return true;
     }
 
     // Called on the authority thread after publishing K and before taking
@@ -203,10 +269,11 @@ internal sealed class NativeReturns
                                        paused, (votedMask & (1 << i)) != 0);
                 replacement = new Peer(entry.Socket, (byte)(i + 1), limit, room: true, players: peers.Length,
                                        recoveryKey: entry.StreamKey, native: true);
-                replacement.StartAt(tick, hash, request, prefix, packet);
+                if (DropIn && i > 0) replacement.ReleaseGuest = ReleaseGuest;
                 lock (gate)
                 {
                     if (closed || stopping || !ReferenceEquals(peers[i], entry.Old) || entry.Old.Ending) continue;
+                    replacement.StartAt(tick, hash, request, prefix, packet);
                     Volatile.Write(ref peers[i], replacement);
                     installed = true;
                     joined++;

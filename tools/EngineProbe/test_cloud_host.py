@@ -78,6 +78,79 @@ class CloudHostTest(TestCase):
             self.assertEqual(len({a.split('=')[0] for a in args}), len(args))
         self.assertEqual(script.count('probe env "${runtime_env[@]}"'), 2)
 
+    def test_unit_and_physics_trials_are_independent_and_four_core_auto_only(self):
+        script = (HERE / 'try-room.sh').read_text()
+        options = script[script.index('cpu_limit='):script.index('route_args=()')]
+        (self.tools / 'room-identity-v39').mkdir(mode=0o700, exist_ok=True)
+        names = ('UNIT_COSTS', 'BODY_WRITEBACK', 'BODY_READAHEAD', 'EVENT_SLOTS',
+                 'SPRITE_LOOP', 'COLLECT_LOAD', 'GC_GEN0')
+        for cpus, threads in [(4, 0), (4, 3), (4, 4), (3.5, 0)]:
+            for active in [(), *((name,) for name in names), names]:
+                env = dict(n='5', public_mode='1', cloud_id=ID, TABMP_CLOUD_PRIVATE='1',
+                           TABMP_CLOUD_INVITE='0', TABMP_CLOUD_CPUS=str(cpus), TABMP_CLOUD_THREADS=str(threads))
+                env.update({'TABMP_CLOUD_' + name: '1' for name in active})
+                args = subprocess.check_output(
+                    ['bash', '-eu', '-c', options + 'printf "%s\\n" "${runtime_env[@]}"'],
+                    cwd=self.root, text=True, env=env).splitlines()
+                for name in names:
+                    value = 'COMPlus_GCgen0size=2000000' if name == 'GC_GEN0' else f'TABMP_PROBE_{name}=1'
+                    self.assertEqual(args.count(value),
+                                     int((cpus, threads) == (4, 0) and name in active))
+
+    def test_wave_options_are_explicit_and_direct_compression_excludes_paired_rooms(self):
+        script = (HERE / 'try-room.sh').read_text()
+        options = script[script.index('cpu_limit='):script.index('route_args=()')]
+        (self.tools / 'room-identity-v39').mkdir(mode=0o700, exist_ok=True)
+
+        def flags(n=5, public=1, invite=0, workers=0, enabled=1):
+            args = subprocess.check_output(
+                ['bash', '-eu', '-c', options + 'printf "%s\\n" "${runtime_env[@]}"'],
+                cwd=self.root, text=True, env=dict(n=str(n), public_mode=str(public), cloud_id=ID,
+                    TABMP_CLOUD_PRIVATE='1', TABMP_CLOUD_INVITE=str(invite), TABMP_CLOUD_CPUS='4',
+                    TABMP_CLOUD_THREADS=str(workers), TABMP_CLOUD_ASSIST=str(enabled),
+                    TABMP_CLOUD_COMPACT=str(enabled))).splitlines()
+            budget = '1000' if workers == 0 and enabled else '500'
+            self.assertEqual([a for a in args if a.startswith('TABMP_PROBE_COORD_US=')],
+                             ['TABMP_PROBE_COORD_US=' + budget] if workers == 0 else [])
+            return {a for a in args if a in (compact, check, capture)}
+
+        compact = 'TABMP_PROBE_COMPACT_DELTAS=1'
+        check, capture = 'TABMP_PROBE_CHECK_ASSIST=1', 'TABMP_PROBE_CAPTURE_ASSIST=1'
+        self.assertEqual(flags(enabled=0), set())
+        self.assertEqual(flags(workers=3), {compact})
+        self.assertEqual(flags(n=3), {check, capture})
+        self.assertEqual(flags(public=0), {check, capture})
+        self.assertEqual(flags(invite=1), {check, capture, compact})
+        (self.tools / 'room-edge-v4').mkdir(exist_ok=True)
+        self.assertEqual(flags(invite=1), {check, capture})
+        self.assertEqual(flags(n=4), {check, capture, compact})
+
+    def test_horde_trial_matches_replay_without_enabling_other_experiments(self):
+        script = (HERE / 'try-room.sh').read_text()
+        options = script[script.index('cpu_limit='):script.index('route_args=()')]
+        def flags(cpus='4', workers='0', **extra):
+            env = dict(TABMP_CLOUD_CPUS=cpus, TABMP_CLOUD_THREADS=workers, **extra)
+            return set(subprocess.check_output(
+                ['bash', '-eu', '-c', options + 'printf "%s\\n" "${runtime_env[@]}"'],
+                cwd=self.root, env=env, text=True).splitlines())
+        expected = {'TABMP_PROBE_EVENT_SLOTS=1', 'TABMP_PROBE_SPRITE_LOOP=1',
+                    'TABMP_PROBE_COLLECT_LOAD=1', 'COMPlus_GCgen0size=2000000',
+                    'TABMP_PROBE_BODY_READAHEAD=1', 'TABMP_PROBE_BODY_WRITEBACK=1'}
+        self.assertEqual(flags(TABMP_CLOUD_WAVE='1') - flags(), expected)
+        self.assertEqual(flags(TABMP_CLOUD_WAVE='1', TABMP_CLOUD_GC_GEN0='0') - flags(),
+                         expected - {'COMPlus_GCgen0size=2000000'})
+        self.assertEqual(flags(TABMP_CLOUD_WAVE='true'), flags())
+        self.assertEqual(flags(TABMP_CLOUD_STATS_LISTS='1'), flags() | {'TABMP_PROBE_STATS_LISTS=1'})
+        self.assertEqual(flags(TABMP_CLOUD_STATS_LISTS='true'), flags())
+        server_gc = 'TABMP_PROBE_SERVER_GC=1'
+        self.assertNotIn(server_gc, flags())
+        self.assertEqual(flags(TABMP_CLOUD_SERVER_GC='1'), flags() | {server_gc})
+        self.assertEqual(flags(TABMP_CLOUD_SERVER_GC='true'), flags())
+        for cpus, workers in (('4', '3'), ('4', '4'), ('3.5', '0')):
+            self.assertEqual(flags(cpus, workers, TABMP_CLOUD_SERVER_GC='1'), flags(cpus, workers))
+            self.assertEqual(flags(cpus, workers, TABMP_CLOUD_STATS_LISTS='1'), flags(cpus, workers))
+            self.assertEqual(flags(cpus, workers, TABMP_CLOUD_WAVE='1'), flags(cpus, workers))
+
     def test_room_timing_retains_only_recent_numeric_samples(self):
         script = (HERE / 'try-room.sh').read_text()
         fn = script[script.index('room_timing() {'):script.index('cleanup() {')]
@@ -102,6 +175,9 @@ class CloudHostTest(TestCase):
                 "(of it: waiting for the frame's scene update 0.0 ms, checksum 2.03 ms)")
         scratch.write_text(f'{stamp}AUTH READY slot=0\n{speed}, private\r\n{cost}; private\r\n')
         self.assertEqual(read(), f'{speed}\n{cost}\n')
+        gc = cost + '; frames waiting for the other player +4; GCs gen0 +11, gen1 +3, gen2 +1; cores 4'
+        scratch.write_text(f'{gc}; private\r\n{gc.replace("gen1 +3", "gen1 +private")}\n')
+        self.assertEqual(read(), f'{gc}\n{cost}\n')
         moved = self.root / 'world-0/logs' / scratch.name
         moved.parent.mkdir(parents=True)
         moved.write_text(f'{speed}\n' + f'{cost}\n' * 240)
@@ -111,6 +187,19 @@ class CloudHostTest(TestCase):
         moved.write_bytes((f'{flag} private\n{binding}X\n{flag}\r\n{binding}\n{flag}\n' +
                            f'{cost}\n' * 245).encode('ascii'))
         self.assertEqual(read(), f'{flag}\n{binding}\n' + f'{cost}\n' * 240)
+        markers = [stamp + name for name in (
+            'BODY READAHEAD distance=6', 'BODY WRITEBACK enabled', 'UNIT COSTS enabled',
+            'EVENT SLOTS width=5', 'SPRITE LOOP enabled')]
+        exact = '\r\n'.join(markers) + '\r\n'
+        moved.write_text(f'{markers[0]}0\n{markers[1]} private\n{markers[2]}X\n' +
+                         exact * 2 + f'{cost}\n' * 245)
+        self.assertEqual(read(), '\n'.join(markers) + '\n' + f'{cost}\n' * 240)
+        collected = stamp + 'LOAD GC beforeMiB=1485 afterMiB=502 elapsedMs=252'
+        moved.write_text(f'{collected} private\n{collected}\r\n{collected}\n')
+        self.assertEqual(read(), collected + '\n')
+        mode = stamp + 'LOAD GC server=True'
+        moved.write_text(f'{mode} private\n{mode}\r\n{mode}\n')
+        self.assertEqual(read(), mode + '\n')
 
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -124,7 +213,7 @@ class CloudHostTest(TestCase):
         self.cloud.mkdir(parents=True)
         self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.tools) + ':' + os.environ['PATH'])
         shutil.copyfile(HERE / 'cloud_archive.py', self.tools / 'cloud_archive.py')
-        (self.tools / 'try-room-v4411w.sh').write_text('''
+        (self.tools / 'try-room-v4411j.sh').write_text('''
             if [[ -f cloud/$TABMP_CLOUD_ID/password ]]; then
                 stat -c "%a %s" "cloud/$TABMP_CLOUD_ID/password" > password-info
                 [[ $TABMP_CLOUD_PRIVATE == 1 && $# == 3 && ! -e cloud/$TABMP_CLOUD_ID/input/password ]] || exit 2
@@ -425,7 +514,7 @@ class CloudHostTest(TestCase):
             self.call('start', '2', bad, success=False)
         # A stand-in room must stay alive and retain its launch lock while
         # the original SSH session and all its foreground processes exit.
-        (self.tools / 'try-room-v4411w.sh').write_text('''
+        (self.tools / 'try-room-v4411j.sh').write_text('''
             [[ $1 == 2 && $2 == 0 && $3 == --public ]] || exit 1
             echo TABMP_READY
             for i in {1..100}; do
@@ -701,6 +790,72 @@ class CloudHostTest(TestCase):
         log.unlink()
         log.symlink_to(self.base / 'options')
         self.assertEqual(self.call('status'), lobby)
+
+    def test_early_begin_needs_an_invite_and_an_engine_ack(self):
+        self.active()
+        (self.cloud / 'started').unlink()
+        self.call('begin', success=False)
+        (self.root / ROOM / 'code').write_bytes(b'12345678')
+        request = self.cloud / 'start.request'
+        accepted = self.cloud / 'start.accepted'
+        request.symlink_to(self.root / ROOM / 'code')
+        self.call('begin', success=False)
+        self.assertTrue(request.is_symlink())
+        request.unlink()
+        self.call('begin', 'extra', success=False)
+        for approve in (False, True):
+            with subprocess.Popen(self.command('begin'), env=self.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as command:
+                deadline = time.monotonic() + 3
+                while not request.exists() and command.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(request.read_bytes(), b'1')
+                if approve:
+                    accepted.write_bytes(b'1')
+                else:
+                    request.unlink()
+                stdout, stderr = command.communicate(timeout=4)
+                if approve:
+                    self.assertEqual((stdout, stderr, command.returncode), (b'TABMP_STARTING\n', b'', 0))
+                else:
+                    self.assertNotEqual(command.returncode, 0)
+                    self.assertEqual(stdout, b'')
+                    self.assertNotIn(b'private-ticket-value', stderr)
+            self.assertFalse(request.exists())
+        self.assertEqual(self.call('begin'), b'TABMP_STARTING\n')
+        (self.cloud / 'started').write_bytes(b'1')
+        self.call('begin', success=False)
+        self.assertFalse(request.exists())
+        self.assertEqual(self.call('status'), b'TABMP_RUNNING\nTABMP_OPTIONS 2 0\nTABMP_CODE 12345678\n')
+
+    def test_guest_pipe_is_separate_from_logs_password_and_room_lock(self):
+        script = (HERE / 'try-room.sh').read_text()
+        self.assertIn('if (( invite )); then room_env+=(TABMP_CLOUD_DROPIN=1); fi', script)
+        part = script[script.index('    (\n        if (( invite )); then'):script.index('    gateway=$!')]
+        (self.root / 'test').mkdir()
+        (self.root / 'test' / 'public_room.py').write_text('''
+import sys, os
+assert "--guest-feed" in sys.argv
+assert sys.stdin.buffer.read() == b"password"
+assert os.read(3, 1000) == b"guest-data"
+print("ready")
+''')
+        (self.root / 'password').write_bytes(b'password')
+        start = '''
+            set -euo pipefail
+            exec 9>room.lock
+            probe() {
+                if [[ -e /proc/self/fd/9 ]]; then exit 2; fi
+                printf guest-data
+            }
+            d=test; room=/home/probe/active/room-test; port=1234; n=3; invite=1
+            public_ip=192.0.2.1; bind_ip=127.0.0.1; public_port=25565
+            route_args=(); invite_args=(); invite_input=password
+        '''
+        completed = subprocess.run(['bash', '-c', start + part + 'wait "$!"'], capture_output=True,
+                                   cwd=self.root, timeout=5)
+        self.assertEqual((completed.returncode, completed.stderr, completed.stdout), (0, b'', b''))
+        self.assertEqual((self.root / 'test' / 'public.log').read_bytes(), b'ready\n')
 
     def wait_cancel(self, command):
         request = self.cloud / 'cancel.request'
@@ -993,7 +1148,7 @@ class CloudHostTest(TestCase):
                 ['bash', '-eu', '-c', options + 'printf %s "${remove_on_exit[@]}"'],
                 env=dict(self.env, cloud_id=cloud_id), cwd=self.root)
             self.assertEqual(flags, expected)
-        (self.tools / 'try-room-v4411w.sh').write_text('''
+        (self.tools / 'try-room-v4411j.sh').write_text('''
             echo "TABMP_PREP_WORLD $(cat cloud/$TABMP_CLOUD_ID/password)"
             echo 'TABMP_PREP_RUNTIME /private/path'
             echo 'TABMP_PREP_SHELL'
@@ -1033,7 +1188,7 @@ class CloudHostTest(TestCase):
         script = (HERE / 'try-room.sh').read_text()
         cleanup = script[script.index('cleanup() {'):script.index("trap 'exit 130' HUP INT TERM")]
         result = script[script.index('rc=0; wait "$pid"'):script.index('if [[ $rc == 0 && -n $cloud_id ]]')]
-        shutil.copyfile(HERE / 'cloud-host.sh', self.tools / 'cloud-host-v4411w.sh')
+        shutil.copyfile(HERE / 'cloud-host.sh', self.tools / 'cloud-host-v4411j.sh')
         start = '''
             set -euo pipefail
             d=$1; cloud_id=$2; c=$3; base=cloud/$2
@@ -1270,6 +1425,11 @@ class CloudHostTest(TestCase):
 
     def test_recover_verified_empty_victory_after_inspect_outage(self):
         self.empty_outcome('WON')
+        accepted = self.cloud / 'start.accepted'
+        accepted.write_bytes(b'0')
+        self.call('recover', success=False)
+        self.assertFalse((self.root / 'lifecycle').exists())
+        accepted.write_bytes(b'1')
         self.call('fetch', success=False)  # no checkpoint to download
         self.assertEqual(self.call('status'), b'TABMP_WON\n')
         self.assertEqual((self.root / 'lifecycle').read_text().splitlines(), ['rm'])
@@ -2009,7 +2169,7 @@ class CloudHostTest(TestCase):
     def test_managed_start_refusals_never_publish_a_new_room(self):
         import fcntl
         self.call('new', data=GAME)
-        shutil.copyfile(HERE / 'try-room.sh', self.tools / 'try-room-v4411w.sh')
+        shutil.copyfile(HERE / 'try-room.sh', self.tools / 'try-room-v4411j.sh')
         self.env.update(TABMP_PUBLIC_IP='192.0.2.7', REAL_AWK=shutil.which('awk'))
         # Run both actual scripts, stopping before any Docker or network work.
         for tool, body in {

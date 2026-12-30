@@ -7,9 +7,9 @@ export DOCKER_HOST=unix:///var/run/docker.sock
 n=${1:-1}
 ticks=${2:-1800}
 usage() {
-    echo '用法 bash tools/try-room-v4411w.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
+    echo '用法 bash tools/try-room-v4411j.sh [人数1-6] [帧数240-100000] [--public | --netbird 玩家IP [玩家IP ...]]' >&2
     echo '不限时开房请用云端房主窗口。' >&2
-    echo "查看状态 bash tools/try-room-v4411w.sh --status" >&2
+    echo "查看状态 bash tools/try-room-v4411j.sh --status" >&2
     exit 2
 }
 public_port=25565
@@ -164,16 +164,54 @@ runtime_env=(TABMP_CLOUD_NO_NGEN=1 COMPlus_gcConcurrent=0 TABMP_PROBE_COVERAGE=1
 if [[ $cpu_limit == 4 && ( $workers == 4 || $auto_four == 1 ) ]]; then
     # Only on a dedicated four-core allocation. Avoid oversubscribing a
     # smaller quota or changing a host's explicit worker choice.
-    # Most sprite/pose passes finish within 500 us. Let them complete
-    # before parking the coordinator, just like other short passes.
+    # Give the optional three-worker profile up to 1 ms on the denser
+    # late-wave passes. The shared phase has its own budget below.
+    coord_us=500
+    if (( auto_four )) && [[ ${TABMP_CLOUD_ASSIST:-0} == 1 ]]; then
+        coord_us=1000
+        runtime_env+=(TABMP_PROBE_CHECK_ASSIST=1 TABMP_PROBE_CAPTURE_ASSIST=1)
+    fi
     runtime_env+=(TABMP_PROBE_ELASTIC=1 TABMP_PROBE_SPIN_US=2000
                  TABMP_PROBE_BATCH_ROUTES=1 TABMP_PROBE_ROUTE_HEAP=1
                  TABMP_PROBE_HANDLER_KEYS=1 TABMP_PROBE_LOCAL_MERGE=1 TABMP_PROBE_GEOMETRY=1
-                 TABMP_PROBE_COORD_US=500
+                 "TABMP_PROBE_COORD_US=$coord_us"
                  TABMP_PROBE_RESEED=1 TABMP_PROBE_SHORT_CHECK=1 TABMP_PROBE_CLASSIFY=1)
     # Only with a core available to the coordinator. The poll ends on
     # completion, and a long shared phase still uses the normal sleep path.
     if (( auto_four )); then
+        # Evaluate engine changes independently. These options preserve
+        # the regular worker count, the physics frequency and the wire format.
+        if [[ ${TABMP_CLOUD_UNIT_COSTS:-0} == 1 ]]; then
+            runtime_env+=(TABMP_PROBE_UNIT_COSTS=1)
+        fi
+        if [[ ${TABMP_CLOUD_SERVER_GC:-0} == 1 ]]; then
+            runtime_env+=(TABMP_PROBE_SERVER_GC=1)
+        fi
+        # Reproduce the five-seat horde trial. Each explicit setting wins.
+        wave=${TABMP_CLOUD_WAVE:-0}
+        if [[ ${TABMP_CLOUD_STATS_LISTS:-0} == 1 ]]; then
+            runtime_env+=(TABMP_PROBE_STATS_LISTS=1)
+        fi
+        if [[ ${TABMP_CLOUD_EVENT_SLOTS:-$wave} == 1 ]]; then
+            runtime_env+=(TABMP_PROBE_EVENT_SLOTS=1)
+        fi
+        if [[ ${TABMP_CLOUD_SPRITE_LOOP:-$wave} == 1 ]]; then
+            runtime_env+=(TABMP_PROBE_SPRITE_LOOP=1)
+        fi
+        if [[ ${TABMP_CLOUD_COLLECT_LOAD:-$wave} == 1 ]]; then
+            runtime_env+=(TABMP_PROBE_COLLECT_LOAD=1)
+        fi
+        # Fixed CLR experiment for these game processes only. Keep the
+        # container limit and the host runtime settings untouched.
+        if [[ ${TABMP_CLOUD_GC_GEN0:-$wave} == 1 ]]; then
+            runtime_env+=(COMPlus_GCgen0size=2000000)
+        fi
+        if [[ ${TABMP_CLOUD_BODY_READAHEAD:-$wave} == 1 ]]; then
+            runtime_env+=(TABMP_PROBE_BODY_READAHEAD=1)
+        fi
+        if [[ ${TABMP_CLOUD_BODY_WRITEBACK:-$wave} == 1 ]]; then
+            runtime_env+=(TABMP_PROBE_BODY_WRITEBACK=1)
+        fi
         runtime_env+=(TABMP_PROBE_SHARED_COORD_US=5000 TABMP_PROBE_PLAIN_READ=1
                      TABMP_PROBE_CAPTURE_OVERLAP=1 TABMP_PROBE_ROUTE_DEDUP=1
                      TABMP_PROBE_MIXED_ROUTES=1 TABMP_PROBE_REMOTE_HITS=1
@@ -184,6 +222,12 @@ if [[ $cpu_limit == 4 && ( $workers == 4 || $auto_four == 1 ) ]]; then
                      TABMP_PROBE_ROUTE_COMPARE=1 TABMP_PROBE_ROUTE_VISITED=1
                      TABMP_PROBE_ROUTE_STEPS=1)
     fi
+fi
+# Paired distribution already encodes one shared stream. Only opt direct
+# public rooms into per-frame compression on a constrained uplink.
+if [[ ${TABMP_CLOUD_COMPACT:-0} == 1 && $public_mode == 1 && $n -ge 4 &&
+      ( $invite == 0 || ! -d tools/room-edge-v4 ) ]]; then
+    runtime_env+=(TABMP_PROBE_COMPACT_DELTAS=1)
 fi
 route_args=()
 container_cmd=(sleep 12500)
@@ -216,7 +260,7 @@ while monotonic() < deadline:
 fi
 expected=${TABMP_ROOM_SHA256:-}
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || { echo '尚未配置房间包校验值。'; exit 2; }
-pkg=tools/TABMP-catchup.7-room-v4411w.zip
+pkg=tools/TABMP-catchup.7-room-v4411j.zip
 test "$(sha256sum "$pkg" | cut -d ' ' -f1)" = "$expected" || { echo '房间程序校验失败，未创建房间。'; exit 1; }
 image=$(cat tools/runtime-10/image.id)
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -231,16 +275,20 @@ probe() {
         -e WINEPREFIX=/home/probe/prefix -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mshtml= "$c" "$@"
 }
 room_timing() {
-    # Keep two fixed startup messages separately from the rolling numeric
+    # Keep fixed feature markers separately from the rolling numeric
     # tail. Prefer the moved log, never its replay copy.
     probe sh -s -- "$1" <<'TIMING'
 prefix='^[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} \[INF\] \[T[0-9]+\] '
 logic='stats: logic [0-9.]+ ticks/s, [0-9.]+ fps, game time x[0-9.]+ of wall, tick [0-9]+, entities [0-9]+, tick [0-9.]+ ms avg, paused=(True|False)'
 cost='stats\+: tick [0-9.]+ ms avg / [0-9]+ ms max over [0-9]+ ticks \(of it: waiting for the frame.s scene update [0-9.]+ ms, checksum [0-9.]+ ms\)'
+collections='; frames waiting for the other player \+[0-9]+; GCs gen0 \+[0-9]+, gen1 \+[0-9]+, gen2 \+[0-9]+; cores [0-9]+'
 for log in "$1"/world-0/logs/TABMP_replay_woven_*.log "$1"/tmp*/0/bin/logs/TABMP_replay_woven_*.log; do
     [ -s "$log" ] || continue
     LC_ALL=C grep -m 2 -E "${prefix}COVERAGE (geometry enabled|typed getters bound=(True|False))$(printf '\r')?$" "$log" || [ "$?" = 1 ]
-    LC_ALL=C grep -oE "$prefix($logic|$cost)" "$log" | tail -240
+    LC_ALL=C grep -m 5 -E "${prefix}(BODY READAHEAD distance=6|BODY WRITEBACK enabled|UNIT COSTS enabled|EVENT SLOTS width=5|SPRITE LOOP enabled)$(printf '\r')?$" "$log" || [ "$?" = 1 ]
+    LC_ALL=C grep -m 1 -E "${prefix}LOAD GC server=(True|False)$(printf '\r')?$" "$log" || [ "$?" = 1 ]
+    LC_ALL=C grep -m 1 -E "${prefix}LOAD GC beforeMiB=[0-9]+ afterMiB=[0-9]+ elapsedMs=[0-9]+$(printf '\r')?$" "$log" || [ "$?" = 1 ]
+    LC_ALL=C grep -oE "$prefix($logic|$cost($collections)?)" "$log" | tail -240
     break
 done
 TIMING
@@ -262,6 +310,7 @@ state="$state( captureOwnerFrames=[0-9]+ captureOwnerMs=[0-9]+([.,][0-9]+)?)?"
 final='AUTH FINAL slot=[1-6] ack=[0-9]+ duplicates=[0-9]+ failure=none'
 timing='AUTH TIMING ticks=[0-9]+ logicUs=[0-9]+ physicsOrdersUs=[0-9]+ deferredUs=[0-9]+ publishUs=[0-9]+ otherUs=[0-9]+ totalUs=[0-9]+ maxUs=[0-9]+'
 phases='physicsUs=[0-9]+ colonyUs=[0-9]+ ordersUs=[0-9]+ beginUs=[0-9]+ localUs=[0-9]+ tilesUs=[0-9]+ sharedUs=[0-9]+ spritesUs=[0-9]+ systemsUs=[0-9]+ pathsUs=[0-9]+ interpUs=[0-9]+ checksumUs=[0-9]+'
+timing="$timing|AUTH PHYSICS ticks=[0-9]+ steps=[1-9][0-9]* preUs=[0-9]+ solveUs=[0-9]+ postUs=[0-9]+"
 timing="$timing|AUTH PHASES ticks=[0-9]+ $phases|AUTH SLOW ticks=[0-9]+ tick=[0-9]+ totalUs=[0-9]+ logicUs=[0-9]+ deferredUs=[0-9]+ publishUs=[0-9]+ $phases"
 pace='AUTH PACE ticks=[0-9]+'
 for width in 20 100 300; do
@@ -333,7 +382,7 @@ cleanup() {
         if [[ $room =~ ^/home/probe/active/room-[a-z0-9_-]+$ ]]; then
             room_timing "$room" >"$d/engine-stats.log"
             room_receipts "$room" >"$d/native-authority.log"
-            probe sh -c 'grep -hE "AUTH (ADMIT|FINAL|REJECT|START|PROBE|ORDER|READY|MAYOR|OPTIONS|RECONNECT|COMPLETE)|NATIVE (BEGIN|END|EMPTY|SOURCE|CHECKPOINT)|CLOUD (SAVE|PAUSE|RESUME)|CLOCK PROBE stopped|SEAT stopped|Room expired|Loading failed|Applying the recorded start state failed" "$1"/world-0/logs/TABMP_replay*.log "$1"/tmp*/0/bin/logs/TABMP_replay*.log "$1"/world-0/replay-*/probe-replay.log 2>/dev/null | tail -80' sh "$room" </dev/null >"$d/authority.log"
+            probe sh -c 'grep -hE "AUTH (ADMIT|GUEST|FINAL|REJECT|START|PROBE|ORDER|READY|MAYOR|OPTIONS|RECONNECT|COMPLETE)|NATIVE (BEGIN|END|EMPTY|SOURCE|CHECKPOINT)|CLOUD (SAVE|PAUSE|RESUME)|CLOCK PROBE stopped|SEAT stopped|Room expired|Loading failed|Applying the recorded start state failed" "$1"/world-0/logs/TABMP_replay*.log "$1"/tmp*/0/bin/logs/TABMP_replay*.log "$1"/world-0/replay-*/probe-replay.log 2>/dev/null | tail -80' sh "$room" </dev/null >"$d/authority.log"
             if grep -q 'Room expired' "$d/authority.log"; then echo '十分钟内席位未到齐，房间已过期。请重新开房。'; fi
         fi
         keep=0
@@ -385,7 +434,7 @@ cleanup() {
                     collected=
                     break
                 fi
-                if collected=$(bash tools/cloud-host-v4411w.sh collect "$cloud_id" </dev/null) &&
+                if collected=$(bash tools/cloud-host-v4411j.sh collect "$cloud_id" </dev/null) &&
                     [[ $collected == finished || -n $outcome || $status != 0 ]]; then
                     if [[ $expected == final ]] && ! {
                         cp -- "$base/latest" "$base/.finished" &&
@@ -499,6 +548,7 @@ if [[ -n $cloud_id ]]; then
     fi
     room_env=('TABMP_CLOUD_STORAGE=Z:\home\probe\cloud' 'TABMP_CLOUD_WATCH=1'
               "TABMP_CLOUD_PRIVATE=$private" "TABMP_CLOUD_DELAY=$delay")
+    if (( invite )); then room_env+=(TABMP_CLOUD_DROPIN=1); fi
 else
     probe tar -xzf - --no-same-owner tries/trial03 < logs/headless-03/recordings.tar.gz
 fi
@@ -554,9 +604,22 @@ if (( public_mode )); then
         done
     fi
     # Per-installation uplink, in decimal kbit/s. Zero keeps automatic TCP
-    # pacing. Only the paired link uses this budget, never direct rooms.
+    # pacing. Live guest downloads also share a fraction on direct routes.
     export TABMP_EDGE_UPLINK_KBPS=${TABMP_EDGE_UPLINK_KBPS:-0}
-    python3 -B "$d/public_room.py" --bind "$bind_ip" --public "$public_ip" --port "$public_port" --target "$port" --seats "$d" "${route_args[@]}" "${invite_args[@]}" <"$invite_input" >"$d/public.log" 2>&1 &
+    (
+        if (( invite )); then
+            # Only the gateway holds this private descriptor. No tickets
+            # through room.log, process arguments, bind mounts or SSH.
+            exec 3< <(exec 9>&- 7<&-; probe python3 -B -c '
+import sys
+sys.path.insert(0, "bin")
+from room import guest_feed
+guest_feed(*sys.argv[1:])
+' "$room" "$n" "$port" </dev/null 2>/dev/null)
+            invite_args+=(--guest-feed)
+        fi
+        exec python3 -B "$d/public_room.py" --bind "$bind_ip" --public "$public_ip" --port "$public_port" --target "$port" --seats "$d" "${route_args[@]}" "${invite_args[@]}" <"$invite_input"
+    ) >"$d/public.log" 2>&1 &
     gateway=$!
     for _ in {1..120}; do
         grep -qxF "PUBLIC $public_port" "$d/public.log" && break
@@ -574,7 +637,8 @@ fi
 ln -sT "$d" current
 if (( invite )); then echo "TABMP_CODE $code"; fi
 if [[ -n $cloud_id ]]; then echo TABMP_READY; fi
-echo "房间已就绪，用时 ${SECONDS} 秒。预计约 $(date -d "+10 minutes" "+%H:%M:%S %Z") 截止入场。请保持此窗口打开并预留载入时间。"
+echo "房间已就绪，用时 ${SECONDS} 秒。请在十分钟内开始对局，并保持此窗口打开。"
+if (( invite )); then echo '房主入场后可提前开始，队友可凭房间号和密码中途加入空位。'; fi
 echo '可在启动器设置画面帧率上限。开局后按 Ctrl+Shift+I 切换帧率和主机延迟显示。'
 if (( public_mode )); then
     echo "本次公网入口 $public_ip:$public_port 已在主机监听，仍需云防火墙允许 TCP $public_port。"

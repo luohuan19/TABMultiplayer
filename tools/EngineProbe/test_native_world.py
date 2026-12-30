@@ -1192,6 +1192,56 @@ static class Program
         Reject(() => NativePacket.Append(standard, 7, 127, new byte[1], 2, null), "excess scratch length");
     }
 
+    static void CompactDeltas()
+    {
+        const string setting = "TABMP_PROBE_COMPACT_DELTAS";
+        string prior = Environment.GetEnvironmentVariable(setting);
+        var saved = NativeGrid.Extra;
+        try
+        {
+            // The fake Checksum keeps only two snapshots for the process.
+            // Finish the reference first so both publishers see tick - 1.
+            void SetGrid(int tick)
+            {
+                NativeGrid.Extra = new byte[tick == 2 ? 100 : 23000];
+                if (tick == 3) new Random(984).NextBytes(NativeGrid.Extra);
+            }
+            Environment.SetEnvironmentVariable(setting, null);
+            var reference = new Scene(true);
+            var baseline = new byte[5][];
+            for (int tick = 0; tick < baseline.Length; tick++)
+            {
+                SetGrid(tick);
+                baseline[tick] = reference.Write();
+            }
+            var checkpoint = reference.Checkpoint();
+            Environment.SetEnvironmentVariable(setting, "1");
+            var source = new Scene(true);
+            Environment.SetEnvironmentVariable(setting, null);
+            var live = new Scene();
+            for (int tick = 0; tick < baseline.Length; tick++)
+            {
+                SetGrid(tick);
+                var plain = baseline[tick];
+                var wire = source.Write(wire:true);
+                var delta = Unpack(wire, false);
+                if (tick == 0 || tick == 2)
+                    Check(plain.SequenceEqual(delta), "start or small frame changed");
+                else if (tick != 3)
+                    Check(BitConverter.ToInt32(delta, 0) == -plain.Length, $"expected compressed delta at {tick}, header={BitConverter.ToInt32(delta, 0)} plain={plain.Length}");
+                Check(delta.Length <= plain.Length, "optional compression grew payload");
+                live.Read(tick, delta);
+                live.Match(source);
+            }
+            Check(source.Checkpoint().SequenceEqual(checkpoint), "checkpoint encoding changed");
+        }
+        finally
+        {
+            NativeGrid.Extra = saved;
+            Environment.SetEnvironmentVariable(setting, prior);
+        }
+    }
+
     static void CompressedFrames()
     {
         var source = new Scene(true);
@@ -1776,6 +1826,7 @@ static class Program
         SparseCapture();
         DistributedLookups();
         SharedWireFrames();
+        CompactDeltas();
         CompressedFrames();
         CompressedBurst();
         AllocationBudget();

@@ -10,13 +10,24 @@ from unittest import TestCase, skipUnless
 class NativePacingTests(TestCase):
     @staticmethod
     def desktop_hooks():
-        # Compile the actual focus handlers and the marker filter. The
+        # Compile the actual focus handlers, HUD pump and marker filter. The
         # recorder below counts entry into the expensive deserialization.
         native = Path(__file__).with_name("NativeSeat.cs").read_text(encoding="utf-8")
         desktop = Path(__file__).with_name("DesktopSeat.cs").read_text(encoding="utf-8")
         watch = desktop[desktop.index("void WatchNativeFocus()"):desktop.index("void MeasureDisplay(")]
+        leave = native[native.index("bool leaveKey;"):native.index("void LeaveNative(")]
         feedback = native[native.index("static IEnumerable<DXEntity> NativeOwners("):native.index("int markerFailures;")]
-        return HOOKS.replace("/* watch */", watch).replace("/* feedback */", feedback)
+        notices = native[native.index("internal static class NativeNotices"):]
+        hud = native.index("SeatFrameStats.Part.NativeHud")
+        present = native[native.index("if (!ReplayClock.TestSeat", hud):native.index("NativeWonder.Update", hud)]
+        return (HOOKS.replace("/* watch */", watch).replace("/* leave */", leave).replace("/* feedback */", feedback)
+                .replace("/* notices */", notices).replace("/* present */", present))
+
+    def test_notices_run_once_outside_the_packet_loop(self):
+        native = Path(__file__).with_name("NativeSeat.cs").read_text(encoding="utf-8")
+        self.assertEqual(native.count("NativeNotices.Update();"), 1)
+        self.assertLess(native.index("nativeWorld.EndDecodeBatch();"), native.index("NativeNotices.Update();"))
+        self.assertLess(native.index("NativeNotices.Update();"), native.index("OrderMarkers.Frame();"))
 
     @skipUnless(shutil.which("dotnet"), "Requires a .NET SDK")
     def test_display_cadence(self):
@@ -748,6 +759,9 @@ class Test
 HOOKS = r'''
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq.Expressions;
+using System.Reflection;
 using TABMP.MP;
 
 class DesktopHooks
@@ -774,6 +788,8 @@ class DesktopHooks
         public Status Elapsed => this;
         public double TotalMilliseconds;
         public bool ShowMoveMarkers, ShowBuildMarkers, OrderMarkers;
+        public bool Releasable, Leaving, Released, Draining;
+        public bool Leave() => Leaving = true;
         public int Slot;
     }
     Form seatWindow = new Form(), nativeFocusWindow;
@@ -783,6 +799,95 @@ class DesktopHooks
     readonly SeatFrameStats SeatStats = new SeatFrameStats();
 
     /* watch */
+
+    enum DXKeys { L, ControlKey, ShiftKey }
+    static class Driver { public static double WallMs; }
+    static class Replay
+    {
+        public static bool Down;
+        public static bool IsRealKeyDown(DXKeys key) => Down;
+    }
+    bool? released;
+    void LeaveNative(bool giveUpSeat) => released = giveUpSeat;
+    void ShowNotice(string text, int duration) { }
+    /* leave */
+    void DepartureKeys()
+    {
+        var game = new DXGame();
+        bool Key(bool down)
+        {
+            Driver.WallMs += 20;
+            Replay.Down = down;
+            return CheckNativeLeave(game);
+        }
+        // Holding the chord, a timeout or a focus change cannot release a seat.
+        Check(!Key(true) && !Key(true) && !Key(false));
+        Driver.WallMs += 5000;
+        Check(!Key(true) && !Key(false));
+        game.Focused = false;
+        Check(!Key(false));
+        game.Focused = true;
+        Check(!Key(true) && !Key(false) && released == null);
+        Check(Key(true) && released == false && !seat.Leaving);
+        released = null;
+        seat.Releasable = true;
+        Check(!Key(false) && !Key(true) && !Key(false));
+        Check(Key(true) && seat.Leaving && released == null);
+        Check(Key(false) && released == null);
+        seat.Released = true;
+        Check(Key(false) && released == true);
+    }
+
+    class MessageQueue
+    {
+        public int Advances;
+        public bool Fail;
+        public void Advance() { if (Fail) throw new Exception(); Advances++; }
+    }
+    class Screen
+    {
+        public MessageQueue Notices;
+        public static Screen Live;
+        public static Screen Current() => Live;
+    }
+    static class G
+    {
+        public static FieldInfo F(string key) => key == "Class54::omessageQueue_0" ?
+            typeof(Screen).GetField("Notices") : throw new Exception(key);
+        public static MethodInfo M(string key) => key switch {
+            "Class54::smethod_1" => typeof(Screen).GetMethod("Current"),
+            "ZX.GUI.OMessageQueue::method_1" => typeof(MessageQueue).GetMethod("Advance"),
+            _ => throw new Exception(key)
+        };
+    }
+    /* notices */
+    void NoticeFrames()
+    {
+        void PresentMusic() { }
+        void Frame(bool paused = false) { /* present */ }
+        Frame();
+        Screen.Live = new Screen();
+        Frame();
+        var first = Screen.Live.Notices = new MessageQueue();
+        checkedTick = -1;
+        Frame();
+        checkedTick = 0;
+        ReplayClock.TestSeat = true;
+        Frame();
+        ReplayClock.TestSeat = false;
+        Frame(paused: true);
+        Check(first.Advances == 0);
+        // Frames without fresh packets still have to separate stacked rows.
+        Frame(); Frame(); Frame();
+        Check(first.Advances == 3);
+        first.Fail = true;
+        Frame();
+        var second = Screen.Live.Notices = new MessageQueue();
+        Frame();
+        Screen.Live = new Screen { Notices = new MessageQueue() };
+        Frame();
+        Check(second.Advances == 1 && Screen.Live.Notices.Advances == 1);
+    }
 
     enum CmdKind { Other, HudExecute, HudRightClick }
     class NetCommand { public int Player; public CmdKind Kind; public HudSnapshot Data = new(); }
@@ -801,6 +906,7 @@ class DesktopHooks
     class DXGame
     {
         public static Status Current = new Status();
+        public bool Focused = true;
         public readonly Dictionary<ulong, DXEntity> Scene = new();
         public readonly List<ulong> Lookups = new();
         public DXEntity GetEntityByID(ulong id)
@@ -890,6 +996,7 @@ class DesktopHooks
             }
         }
         OwnerLookup();
+        NoticeFrames();
         WatchNativeFocus();
         ReplayClock.NativeSeat = ReplayClock.TestSeat = true;
         WatchNativeFocus();
@@ -937,6 +1044,7 @@ class DesktopHooks
         StopNativeFocus();
         StopNativeFocus();
         Check(seatWindow.Subscribers == 0);
+        DepartureKeys();
     }
 }
 '''

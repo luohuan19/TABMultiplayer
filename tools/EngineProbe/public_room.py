@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+import uuid
 import zipfile
 
 
@@ -142,6 +143,28 @@ def _revision(stream):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
+def _rotate_guest(path, slot, ticket):
+    """Replace the private handoff, never a live stream or the host's package."""
+    if slot < 2 or slot > 6 or ticket.int == 0:
+        raise ValueError('Invalid guest slot')
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        tmp = Path(staging) / 'seat.zip'
+        with zipfile.ZipFile(path) as source, tmp.open('xb') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            fields = source.read('seat.txt').splitlines()
+            if len(fields) != 6 or fields[0] != b'TABMP-SEAT-1' or int(fields[1]) != slot:
+                raise ValueError('Invalid guest ticket')
+            fields[5] = str(ticket).encode('ascii')
+            with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as dest:
+                for info in source.infolist():
+                    if info.filename == 'seat.txt':
+                        dest.writestr('seat.txt', b'\n'.join(fields) + b'\n')
+                    else:
+                        with source.open(info) as src, dest.open(info.filename, 'w') as dst:
+                            shutil.copyfileobj(src, dst, 256 * 1024)
+        os.replace(tmp, path)
+
+
 class _Download:
     """One claimed ZIP. Reconnecting does not restart the transfer clock."""
 
@@ -195,6 +218,15 @@ class Invitations:
         self.downloads = {}  # slot -> source of the current claim, never a new allocation
         self.taken = set()
         self.sending = set()
+        self.live = False
+        self.stopped = False
+        self.packaged = {}   # current ZIP credential, never a return key
+        self.available = {}  # authority-confirmed guest credentials
+        line = os.getenv('TABMP_EDGE_UPLINK_KBPS', '').strip()
+        kbps = int(line) if len(line) <= 7 and line.isascii() and line.isdigit() else 0
+        # Match the paired delivery service's live download share for
+        # direct connections too. The lobby still uses the entire line.
+        self.live_bytes = kbps * 25 if 1000 <= kbps <= 1_000_000 else 0
 
     def publish(self):
         # A lobby uses either manual guest ZIPs or automatic assignments.
@@ -219,6 +251,66 @@ class Invitations:
         (self.seats / 'code').unlink(missing_ok=True)
         shutil.rmtree(self.directory, ignore_errors=True)
 
+    def snapshot(self, frame):
+        if len(frame) != 1 + len(self.slots) * 16:
+            raise ValueError('Invalid guest feed')
+        phase = frame[:1]
+        if phase == b'F':
+            self.stopped = True
+            return
+        if phase == b'L' and not self.live:
+            return
+        if phase != b'R':
+            raise ValueError('Invalid guest phase')
+        offers = [uuid.UUID(bytes=frame[i:i + 16]) for i in range(1, len(frame), 16)]
+        tickets = [ticket for ticket in offers if ticket.int]
+        if len(set(tickets)) != len(tickets):
+            raise ValueError('Repeated guest credential')
+        for slot, ticket in zip(self.slots, offers):
+            if not ticket.int:
+                self.taken.add(slot)
+                self.available.pop(slot, None)
+                continue
+            # Never recycle the captured ZIP that authenticated a departed
+            # player. Only a freshly generated authority ticket can reopen it.
+            if slot in self.taken and self.packaged[slot] == ticket:
+                continue
+            if ticket != self.available.get(slot, self.packaged[slot]) or slot in self.taken:
+                self.reserved.pop(slot, None)
+                self.downloads.pop(slot, None)
+            self.taken.discard(slot)
+            self.available[slot] = ticket
+        # An authenticated room is now in play. Keep the lobby's original
+        # admission limit intact until the first verified game tick.
+        self.live = True
+        self.stopped = False
+        self.deadline = float('inf')
+
+    async def follow(self, feed, ready=None):
+        """Read only the dedicated container pipe. EOF closes new admissions,
+        leaving all existing game streams and recovery paths alone."""
+        reader = asyncio.StreamReader()
+        transport = None
+        try:
+            for slot in self.slots:
+                with zipfile.ZipFile(self.directory / f'seat-{slot}.zip') as archive:
+                    self.packaged[slot] = uuid.UUID(archive.read('seat.txt').splitlines()[5].decode('ascii'))
+            loop = asyncio.get_running_loop()
+            transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), feed)
+            while True:
+                data = await _bounded(reader.readexactly(1 + len(self.slots) * 16), 20)
+                self.snapshot(data)
+                if ready is not None and not ready.done():
+                    ready.set_result(True)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile, asyncio.IncompleteReadError, asyncio.TimeoutError):
+            print('Guest admission pipe closed', file=sys.stderr, flush=True)
+        finally:
+            self.stopped = True
+            if ready is not None and not ready.done():
+                ready.set_result(False)
+            if transport is not None:
+                transport.close()
+
     def allocate(self, address, operation, code, owner, password, now):
         # All admission decisions, including starting a download, run without
         # yielding. Limit the size and lifetime of the failed-attempt list.
@@ -231,25 +323,26 @@ class Invitations:
             return DENIED, 0
         if operation not in (CHECK, CLAIM, RELEASE, RESUME) or not any(owner):
             return DENIED, 0
-        if now >= self.deadline:
+        if self.stopped or now >= self.deadline:
             return CLOSED, 0
-        # room.py flushes TAKEN after each engine admission. Never recycle a
-        # confirmed seat, even if the downloader later exits or its lease lapses.
-        try:
-            with (self.seats / 'room.log').open('rb') as log:
-                data = log.read(65537)
-        except OSError:
-            return RETRY, 0
-        if len(data) > 65536 or not data.endswith(b'\n'):
-            return RETRY, 0
-        for line in data.splitlines():
-            if line.startswith(b'COMPLETE'):
-                return CLOSED, 0
-            if line.startswith(b'TAKEN'):
-                fields = line.split()
-                if len(fields) != 2 or fields[1] not in (b'1', b'2', b'3', b'4', b'5', b'6'):
-                    return RETRY, 0
-                self.taken.add(int(fields[1]))
+        if not self.live:
+            # The original lobby has no ticket recycling. TAKEN describes
+            # its first admissions only, never a replacement generation.
+            try:
+                with (self.seats / 'room.log').open('rb') as log:
+                    data = log.read(65537)
+            except OSError:
+                return RETRY, 0
+            if len(data) > 65536 or not data.endswith(b'\n'):
+                return RETRY, 0
+            for line in data.splitlines():
+                if line.startswith(b'COMPLETE'):
+                    return CLOSED, 0
+                if line.startswith(b'TAKEN'):
+                    fields = line.split()
+                    if len(fields) != 2 or fields[1] not in (b'1', b'2', b'3', b'4', b'5', b'6'):
+                        return RETRY, 0
+                    self.taken.add(int(fields[1]))
         existing = None
         for slot, (client, expires) in list(self.reserved.items()):
             if slot in self.taken:
@@ -269,7 +362,8 @@ class Invitations:
                 del self.reserved[existing]
                 self.downloads.pop(existing, None)
             return OK, existing or 0
-        slot = existing or next((s for s in self.slots if s not in self.reserved and s not in self.taken), 0)
+        slot = existing or next((s for s in self.slots if s not in self.reserved
+                                 and s not in self.taken and s not in self.sending), 0)
         if not slot:
             return FULL, 0
         if operation == CLAIM:
@@ -300,8 +394,26 @@ class Invitations:
                     or total != source.size or offset >= total):
                 outgoing.write(REPLY.pack(CLOSED, 0, 0))
                 return
+        path = self.directory / f'seat-{slot}.zip'
+        if self.live and self.packaged[slot] != self.available[slot]:
+            ticket = self.available[slot]
+            self.sending.add(slot)
+            try:
+                # Only a new generation needs a repack. Keep the TLS and
+                # room traffic responsive, then re-check the reservation.
+                await asyncio.to_thread(_rotate_guest, path, slot, ticket)
+                self.packaged[slot] = ticket
+            except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+                self.reserved.pop(slot, None)
+                outgoing.write(REPLY.pack(RETRY, 0, 0))
+                return
+            finally:
+                self.sending.discard(slot)
+            if self.stopped or self.available.get(slot) != ticket or slot not in self.reserved:
+                outgoing.write(REPLY.pack(CLOSED, 0, 0))
+                return
         try:
-            stream = (self.directory / f'seat-{slot}.zip').open('rb')
+            stream = path.open('rb')
         except OSError:
             if operation == CLAIM:
                 self.reserved.pop(slot)
@@ -337,15 +449,23 @@ class Invitations:
                 self.sending.discard(slot)
                 # The same client can retry a partial transfer; a crashed
                 # launcher cannot hold a slot for the rest of the lobby.
-                if ready:
+                if ready and self.downloads.get(slot) is source:
                     self.reserved[slot] = (owner, loop.time() + RESERVE_SECONDS)
 
-    @staticmethod
-    async def download(stream, outgoing, remaining):
+    async def download(self, stream, outgoing, remaining):
+        # Keep large saves within the existing seven-minute transfer
+        # deadline, even if the nominal share would be too small.
+        minimum = remaining / (DOWNLOAD_SECONDS * .8)
         while remaining:
-            chunk = await asyncio.to_thread(stream.read, min(65536, remaining))
+            paced = self.live and self.live_bytes
+            chunk = await asyncio.to_thread(stream.read, min(8192 if paced else 65536, remaining))
             if not chunk:
                 return False
+            if paced:
+                # No accumulated burst after a stall. The rate tracks the
+                # number of concurrent claims, including resumed downloads.
+                rate = max(minimum, self.live_bytes / max(1, len(self.sending)))
+                await asyncio.sleep(len(chunk) / rate)
             remaining -= len(chunk)
             outgoing.write(chunk)
             await _bounded(outgoing.drain(), DOWNLOAD_IDLE)
@@ -427,14 +547,14 @@ async def session(client, context, token, target, invites=None, *, origin=None):
 
 
 async def serve(bind, public, port, target, seats, ready, *, managed=False, unlimited=False,
-                invite_identity=None, password=None, edge_identity=None):
+                invite_identity=None, password=None, edge_identity=None, guest_feed=None):
     """Bind a specific IPv4 address. A port of zero is for local tests only."""
     if unlimited and not managed:
         raise ValueError('--unlimited requires a managed room')
     if invite_identity is not None and (not managed or not password):
         raise ValueError('Invitations require a password and managed room')
-    if edge_identity is not None and invite_identity is None:
-        raise ValueError('Distribution requires a managed invitation room')
+    if (edge_identity is not None or guest_feed is not None) and invite_identity is None:
+        raise ValueError('Distribution and guest admission require a managed invitation room')
     check_address(bind)
     if not 1 <= target <= 65535 or not 0 <= port <= 65535 or (not port and bind != LOOPBACK):
         raise ValueError('Invalid port')
@@ -443,7 +563,7 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
     loop = asyncio.get_running_loop()
     active = set()
     slots = asyncio.Semaphore(MAX_CONNECTIONS)
-    invites = edge = None
+    invites = edge = follower = None
 
     async def entry(client, address):
         # One TLS session directly between the launcher and this host. The
@@ -492,6 +612,13 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
                 desk = Invitations(seats, count, password, loop.time())
                 desk.publish()
                 invites = desk
+                if guest_feed is not None:
+                    # A broken pipe at launch must not advertise a room
+                    # that cannot hand out guest seats.
+                    initialized = loop.create_future()
+                    follower = asyncio.create_task(invites.follow(guest_feed, initialized))
+                    if not await _bounded(initialized, 10):
+                        raise ValueError('Guest admission feed unavailable')
             listener.listen(MAX_CONNECTIONS)
             listener.setblocking(False)
             started = loop.time()
@@ -511,6 +638,9 @@ async def serve(bind, public, port, target, seats, ready, *, managed=False, unli
         for task in remaining:
             task.cancel()
         await asyncio.gather(*remaining, return_exceptions=True)
+        if follower is not None:
+            follower.cancel()
+            await asyncio.gather(follower, return_exceptions=True)
         if invites is not None:
             invites.close()
         if edge is not None:
@@ -538,10 +668,12 @@ def main():
     parser.add_argument('--unlimited', action='store_true', help='Run until the managed room shuts down')
     parser.add_argument('--invite-identity', type=Path, help='Enable managed guest invitations with a pinned certificate')
     parser.add_argument('--edge-identity', type=Path, help='Optional paired distribution node')
+    parser.add_argument('--guest-feed', action='store_true', help='Follow the private authority pipe on fd 3')
     args = parser.parse_args()
     try:
         if args.invite_identity is not None:
             args.password = sys.stdin.buffer.read(257)
+        args.guest_feed = os.fdopen(3, 'rb', buffering=0) if args.guest_feed else None
         asyncio.run(run(args))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile):
         parser.exit(1, 'Unable to start the public room. Check addresses, ports and private packages.\n')

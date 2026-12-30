@@ -110,6 +110,19 @@ class RoomTimingTests(unittest.TestCase):
         self.assertIn('单帧峰值 98.00 ms，第 0 帧', report)
         self.assertIn('最大分项为发布，耗时 84.00 ms', report)
 
+    def test_physics_is_nested_and_uses_the_worst_work_window(self):
+        first = row(300, 25000, 70000)
+        physics = 'AUTH PHYSICS ticks=300 steps=120 preUs=5100 solveUs=17000 postUs=3900'
+        report = room_timing.summary([first, physics, row(600, 12000, 40000)])
+        self.assertIn('120 次同步物理步，每步平均准备 5.10 ms、求解 17.00 ms、位置回写 3.90 ms', report)
+        self.assertIn('最慢窗口 0～299，平均 33.10 ms', report)
+        for bad in (physics.replace('steps=120', 'steps=0'), physics.replace(' postUs=3900', ''),
+                    physics.replace('ticks=300', 'ticks=299'), physics + ' preUs=5100'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                room_timing.read_windows([first, bad])
+        with self.assertRaises(ValueError):
+            room_timing.read_windows([first, physics, physics])
+
     def test_partial_only(self):
         text = room_timing.summary([row(7, 523, 12000)])
         self.assertIn('窗口 0～6', text)

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -215,6 +216,55 @@ def report_admissions(room, pending, was_recall=False):
             pending.remove(slot)
             print(f'TAKEN  {slot}', flush=True)
     return recall
+
+
+def guest_snapshot(room, cloud, players, port):
+    """One phase byte and exactly 16 bytes per *guest*, on the private pipe only."""
+    empty = bytes(16 * (players - 1))
+    if any(os.path.lexists(cloud / name) for name in ('finish.request', 'finished', 'abandoned', 'cancelled')):
+        return b'F' + empty
+    start = cloud / 'started'
+    if not os.path.lexists(start):
+        return b'L' + empty
+    if (start.is_symlink() or not start.is_file() or start.stat().st_size != 1 or
+            start.read_bytes() != b'1'):
+        return b'F' + empty
+    data = bytearray(b'R')
+    for slot in range(2, players + 1):
+        # Authority deletes this file on admission. An offline player's
+        # return credential is never available here. Only an explicit exit
+        # publishes a new ticket, by rename, at this same path.
+        path = room / f'seat-{slot}.txt'
+        token = bytes(16)
+        try:
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                actual, text = read_ticket(path)
+                if port == actual:
+                    token = uuid.UUID(text).bytes
+        except (OSError, ValueError):
+            pass
+        data.extend(token)
+    return bytes(data)
+
+
+def guest_feed(room, players, port):
+    """Dedicated Docker exec, separate from the room.py log and SSH replies."""
+    players, port = int(players), int(port)
+    if not 2 <= players <= 6 or not 0 < port < 65536:
+        raise ValueError('Invalid invitation room')
+    if not re.fullmatch(r'/home/probe/active/room-[a-z0-9_-]+', room) or sys.stdout.isatty():
+        raise ValueError('Invalid guest feed')
+    room, cloud = Path(room), Path('/home/probe/cloud')
+    previous, heartbeat = None, 0
+    while (room / 'seats').is_dir():
+        data = guest_snapshot(room, cloud, players, port)
+        now = time.monotonic()
+        if previous != data or now >= heartbeat:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            heartbeat, previous = now + 5, data
+        time.sleep(.4)
 
 
 def lobby_cancelled(cloud):

@@ -38,7 +38,7 @@ class CloudUITest(TestCase):
         self.assertIn('await Retrieve(false);', launch)
         self.assertIn('Remote(host, live ? "save" : "fetch", id, zip)', HOST)
         self.assertIn('find.Click += FindRoom;', HOST)
-        lookup = HOST[HOST.index('async void FindRoom('):HOST.index('static int Choice(')]
+        lookup = HOST[HOST.index('async void FindRoom('):HOST.index('int Choice(')]
         self.assertIn('room.SelectedItem = id;', lookup)
         self.assertNotIn('StartRoom(', lookup)
         self.assertIn('pause.Enabled = Active && !Empty && available;', HOST)
@@ -62,6 +62,24 @@ class CloudUITest(TestCase):
         self.assertLess(run.index('CloudHost.VerifyHostSeat('), run.index('RoomProbe.Check('))
         self.assertIn('alias.ReadOnly = true;', JOIN)
         self.assertIn('slot.Maximum = 1;', JOIN)
+
+    def test_cloud_page_reuses_one_manager_and_one_game_launch(self):
+        page = (HERE / 'CloudRoomPage.cs').read_text(encoding='utf-8')
+        launcher = (HERE.parents[1] / 'mod/TABMP.LS2.Launcher/TABMP.Launcher/MainForm.cs').read_text()
+        self.assertIn('("cloud", Txt.CloudRoom)', launcher)
+        self.assertIn('if (_cloudPage != null) return;', launcher)
+        self.assertIn('if (preferences == null || guest.Busy || host?.InUse == true) return;', page)
+        self.assertIn('owner.FormClosing += host.OnClosing;', page)
+        self.assertIn('guest.BlockGuest(host?.InUse == true);', page)
+        self.assertNotIn('window.ShowDialog(', JOIN)
+        self.assertNotIn('Application.ExecutablePath', HOST)
+        self.assertIn('new CloudHost(guest, Read)', page)
+        self.assertIn('typeof(RoomInvite).Assembly.Location', (HERE / 'RoomInvite.cs').read_text())
+        self.assertIn('typeof(JoinRoom).Assembly.Location', JOIN)
+        self.assertIn('if (!begin.Enabled || !OpenLobby || !hostTaken || !byNumber.Checked || controlling) return;', HOST)
+        self.assertIn('Remote(host, "begin", id, null)', HOST)
+        self.assertIn('case "TABMP_STARTING": BeginAccepted = true; return;', HOST)
+        self.assertIn('action == "released" && seat.Slot != 1', JOIN)
 
     def test_extra_routes_require_a_verified_seat(self):
         run = JOIN[JOIN.index('static int Run('):JOIN.index('static class DisplayChoices')]
@@ -96,18 +114,18 @@ class CloudUITest(TestCase):
     def test_attachment_clears_unrelated_invites_but_allows_same_room_return(self):
         launch = HOST[HOST.index('async void StartRoom('):HOST.index('async Task Retrieve(')]
         self.assertLess(launch.index('passwordScope.Bind(host, id);'), launch.index('Remote(host, "start"'))
-        self.assertIn('if (attached && phase == Phase.Lobby) passwordScope.Bind(alias.Text.Trim(), room.Text);', HOST)
+        self.assertIn('if (attached && (OpenLobby || Active || Voting)) passwordScope.Bind(alias.Text.Trim(), room.Text);', HOST)
         monitor = HOST[HOST.index('async Task<Phase> MonitorRoom('):HOST.index('async void StartRoom(')]
         self.assertLess(monitor.index('if (!passwordScope.Matches(host, id)) password.Clear();'),
                         monitor.index('ChangePhase(reply.State);'))
         self.assertIn('!reply.HostTaken && JoinRoom.CanRecover(id)', monitor)
         self.assertIn('if (returning && !JoinRoom.CanRecover(room.Text))', HOST)
-        self.assertIn('info.EnvironmentVariables.Remove("TABMP_CLOUD_PASSWORD");', HOST)
+        self.assertIn('Ssh = returning ? null : host, Password = returning ? null : secret', JOIN)
 
     def test_recall_only_lobby_disables_fresh_admissions_and_preserves_cancel(self):
         self.assertIn('recallOnly = reply.HostRecall;', HOST)
         self.assertIn('if (next != Phase.Lobby) recallOnly = false;', HOST)
-        self.assertIn('copyInvite.Enabled = numbered && OpenLobby', HOST)
+        self.assertIn('copyInvite.Enabled = numbered && (OpenLobby || Active || phase == Phase.Voting)', HOST)
         self.assertIn('export.Enabled = !numbered && OpenLobby', HOST)
         self.assertIn('OpenLobby && !hostTaken && !controlling', HOST)
         self.assertIn('cancel.Enabled = phase == Phase.Lobby && available;', HOST)
@@ -150,8 +168,8 @@ def program(root):
             cloud_archive.send(pair, out)
     tunnel = (HERE / 'RoomTunnel.cs').read_text(encoding='utf-8')
     alias = tunnel[tunnel.index('internal static string Alias('):tunnel.index('internal static string OpenSsh(')]
-    ids = HOST[HOST.index('static string Setting('):HOST.index('void RestoreId()')]
-    settings = HOST[HOST.index('static int Choice('):HOST.index('void SelectSave(')]
+    ids = HOST[HOST.index('string Setting('):HOST.index('void RestoreId()')]
+    settings = HOST[HOST.index('int Choice('):HOST.index('void SelectSave(')]
     methods = HOST[HOST.index('async Task Retrieve('):HOST.index('Reply Remote(')]
     status = (HOST[HOST.index('string downloaded;'):HOST.index('    int commandVersion;')] +
               HOST[HOST.index('bool Empty =>'):HOST.index('internal CloudHost(')] +
@@ -161,7 +179,7 @@ def program(root):
     local = 'Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)'
     docs = 'Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)'
     assert ids.count(local) == 1 and methods.count(docs) == 1
-    constants = HOST[HOST.index('const int MiB ='):HOST.index('readonly string game, player;')]
+    constants = HOST[HOST.index('const int MiB ='):HOST.index('readonly JoinRoom.Window guest;')]
     return (HARNESS.replace('/* alias */', alias)
             .replace('/* methods */', constants + status + ids.replace(local, 'Root') + settings + methods.replace(docs, 'Root'))
             .replace('/* hash */', hashlib.sha256(b'host seat').hexdigest())
@@ -202,6 +220,7 @@ namespace TABMP.MP {
 }
 class Program {
     const string Root = @"/* path */";
+    readonly Func<string, string> read = Environment.GetEnvironmentVariable;
     /* methods */
 
     // Keep the real Retrieve and SelectDownloaded paths, including the
@@ -440,9 +459,9 @@ class Program {
             string[] pair = field.Split('=');
             Environment.SetEnvironmentVariable("TABMP_CLOUD_" + pair[0].ToUpperInvariant(), pair[1]);
         }
-        File.WriteAllBytes(Path.Combine(Root, "settings.txt"), NewMap());
+        File.WriteAllBytes(Path.Combine(Root, "settings.txt"), monitor.NewMap());
         Environment.SetEnvironmentVariable("TABMP_CLOUD_SEED", "-2147483649");
-        Reject<ArgumentException>(() => NewMap());
+        Reject<ArgumentException>(() => monitor.NewMap());
 
         string source = Path.Combine(Root, "我的 基地.zxsav");
         File.WriteAllText(source, "original");

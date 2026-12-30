@@ -47,7 +47,7 @@ func bundle(out string) error {
 		_, err = w.Write(data)
 		return err
 	}
-	files := []string{"README.md", "../LICENSE", "tabmp-relay.service", "tabmp-relay.env.example", "start-sync.sh"}
+	files := []string{"README.md", "../LICENSE", "Go-LICENSE.txt", "tabmp-relay.service", "tabmp-relay.env.example", "start-sync.sh"}
 	textFiles := len(files)
 	for _, arch := range []string{"amd64", "arm64"} {
 		path := filepath.Join(tmp, "tabmp-relay-linux-"+arch)
@@ -69,6 +69,11 @@ func bundle(out string) error {
 			data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 		}
 		name := filepath.Base(path)
+		if name == "Go-LICENSE.txt" {
+			if err := os.WriteFile(filepath.Join(out, "relay", name), data, 0644); err != nil {
+				return err
+			}
+		}
 		if err := add(name, data, mode); err != nil {
 			return err
 		}

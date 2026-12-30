@@ -64,7 +64,7 @@ class DesktopThreads(TestCase):
 HARNESS = r'''
 using System;
 class Test {
-    class Request { public bool Headless, Compact, Performance; }
+    class Request { public Func<string, string> Read = Environment.GetEnvironmentVariable; public bool Headless, Compact, Performance; }
     /* desktop */
     bool interpolationKey, nativeSmooth;
     static class ReplayClock { public static bool NativeSeat; }

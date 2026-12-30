@@ -63,9 +63,23 @@ internal static class Theme
 	// Reuse both sets when the launcher changes language. Keep Chinese lines within the fixed-height rows.
 	private static readonly Font[] English = { new("Segoe UI", 9.75f), new("Segoe UI", 8.75f),
 		new("Segoe UI Semibold", 10f), new("Segoe UI Semibold", 17f), new("Segoe UI Semibold", 11.5f), new("Segoe UI Semibold", 12.5f) };
-	private static readonly Font[] Chinese = { new("Microsoft YaHei UI", 9f), new("Microsoft YaHei UI", 8.5f),
-		new("Microsoft YaHei UI", 9.5f, FontStyle.Bold), new("Microsoft YaHei UI", 16f, FontStyle.Bold),
-		new("Microsoft YaHei UI", 11f, FontStyle.Bold), new("Microsoft YaHei UI", 12f, FontStyle.Bold) };
+	private static string ChineseFamily()
+	{
+		foreach (var name in new[] { "Microsoft YaHei UI", "Microsoft YaHei", "DengXian", "WenQuanYi Micro Hei", "Noto Sans CJK SC", "SimSun" })
+		{
+			try
+			{
+				using var family = new FontFamily(name);
+				if (family.IsStyleAvailable(FontStyle.Regular)) return family.Name;
+			}
+			catch (ArgumentException) { }
+		}
+		return SystemFonts.MessageBoxFont.FontFamily.Name;
+	}
+	private static readonly string Cjk = ChineseFamily();
+	private static readonly Font[] Chinese = { new(Cjk, 9f), new(Cjk, 8.5f),
+		new(Cjk, 9.5f, FontStyle.Bold), new(Cjk, 16f, FontStyle.Bold),
+		new(Cjk, 11f, FontStyle.Bold), new(Cjk, 12f, FontStyle.Bold) };
 	private static Font[] Fonts => UiText.Chinese ? Chinese : English;
 	public static Font Body => Fonts[0];
 	public static Font Small => Fonts[1];
@@ -120,6 +134,80 @@ internal static class Theme
 		button.FlatAppearance.MouseOverBackColor = (primary ? Color.FromArgb(245, 180, 80) : Color.FromArgb(56, 60, 68));
 		button.FlatAppearance.MouseDownBackColor = (primary ? AccentDark : Color.FromArgb(66, 70, 80));
 		return button;
+	}
+
+	private sealed class CloudMenuRenderer : ToolStripSystemRenderer
+	{
+		protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) { }
+		protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+		{
+			using var brush = new SolidBrush(e.Item.Selected ? Field : Card);
+			e.Graphics.FillRectangle(brush, new Rectangle(Point.Empty, e.Item.Size));
+		}
+	}
+
+	// The optional cloud component owns its layout. Use the same palette,
+	// spacing and action hierarchy as the rest of the launcher.
+	internal static void CloudControls(Control root)
+	{
+		root.Font = Body;
+		root.BackColor = Bg;
+		root.ForeColor = Text;
+		void Apply(Control control)
+		{
+			if (control is Button b)
+			{
+				bool primary = b.Name == "primary";
+				b.FlatStyle = FlatStyle.Flat;
+				b.Cursor = Cursors.Hand;
+				b.BackColor = primary ? Accent : Field;
+				b.ForeColor = primary ? Bg : b.ForeColor == Color.DarkRed ? Bad : Text;
+				if (primary)
+				{
+					b.EnabledChanged += delegate { b.BackColor = b.Enabled ? Accent : Field; };
+					if (!b.Enabled) b.BackColor = Field;
+				}
+				b.Font = primary ? Bold : Body;
+				b.Padding = new Padding(6, 2, 6, 2);
+				b.UseVisualStyleBackColor = false;
+				b.FlatAppearance.BorderColor = primary ? Accent : Border;
+				b.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(245, 180, 80) : Border;
+			}
+			else if (control is TextBox t)
+			{
+				t.BackColor = t.ReadOnly ? Nav : Field;
+				t.ForeColor = Text;
+				t.BorderStyle = BorderStyle.FixedSingle;
+			}
+			else if (control is ComboBox combo)
+			{
+				combo.FlatStyle = FlatStyle.Flat;
+				combo.BackColor = Field;
+				combo.ForeColor = Text;
+			}
+			else if (control is NumericUpDown number)
+			{
+				number.BorderStyle = BorderStyle.FixedSingle;
+				number.BackColor = Field;
+				number.ForeColor = Text;
+				return;
+			}
+			else if (control is MenuStrip menu)
+			{
+				menu.BackColor = Card;
+				menu.ForeColor = Text;
+				menu.Font = Small;
+				menu.Renderer = new CloudMenuRenderer();
+			}
+			else if (control is Label label)
+			{
+				label.ForeColor = label.Name == "status" ? Accent : label.Name == "hint" ? Sub : Text;
+				if (label.Name == "title") label.Font = H1;
+			}
+			else if (control.Name == "card") control.BackColor = Card;
+			foreach (Control child in control.Controls) Apply(child);
+		}
+		Apply(root);
 	}
 
 	/// <summary>A dark text box.</summary>

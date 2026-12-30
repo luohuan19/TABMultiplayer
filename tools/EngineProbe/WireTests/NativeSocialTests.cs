@@ -89,6 +89,33 @@ static partial class Program
             BadBatch(129, 0, 0, 2, 0); // Offline peer sent a ping.
             BadBatch(129, 0, 0, 0, 2); // Offline peer sent a preview.
             BadBatch(129, 0, 0, 0, 1, 2); // Truncated cursor.
+            BadBatch(131, 0, 255, 0, 0); // An online player cannot be vacant.
+            BadBatch(129, 255, 0, 0, 0); // Nor can the host.
+            Reject(() => new NativeSocial.Inbox(2, 2).Read(
+                new BinaryReader(new MemoryStream(new byte[] { 130, 255, 0, 0, 0 }))));
+            Reject(() => new NativeSocial.Source().Read(
+                new BinaryReader(new MemoryStream(new byte[] { 1, 255 }))));
+            var roster = new NativeSocial.Inbox(1, 2);
+            var updates = new List<(string, bool)>();
+            void Roster(params byte[] b)
+            {
+                roster.Read(new BinaryReader(new MemoryStream(b)));
+                roster.Drain((slot, name, active) => { if (slot == 2) updates.Add((name, active)); },
+                    (_, _, _) => throw new Exception("Stale player ping"), null);
+            }
+            Roster(129, 0, 255, 0, 0); // Empty.
+            Roster(131, 0, 1, 65, 0, 0); // A joins.
+            Roster(129, 0, 1, 65, 0, 0); // Disconnected.
+            Roster(131, 0, 1, 65, 0, 0); // Returns.
+            // A recent ping must not belong to a new occupant if the UI
+            // sees the vacancy and replacement in one display frame.
+            roster.Read(new BinaryReader(new MemoryStream(new byte[] { 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0 })));
+            roster.Read(new BinaryReader(new MemoryStream(new byte[] { 129, 0, 255, 0, 0 })));
+            Roster(131, 0, 1, 66, 0, 0); // B joins.
+            Roster(129, 0, 255, 0, 0); // Voluntary exit.
+            Require(updates.SequenceEqual(new (string, bool)[] {
+                (null, false), ("A", true), ("A", false), ("A", true), ("B", true), (null, false)
+            }));
             var flood = new NativeSocial.Source();
             Reject(() => {
                 using var r = new BinaryReader(new MemoryStream(Enumerable.Repeat(new byte[] { 4, 0 }, 512)

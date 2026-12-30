@@ -90,6 +90,57 @@ Replay finished: MATCH: all 32 compared ticks (0..31)
             with self.subTest(mode=key), self.assertRaises(ValueError):
                 compare(self.src, self.runs)
 
+    def test_physics_matches_step_count_and_includes_warmup(self):
+        args = ['compare', '--physics', str(self.src), *map(str, self.runs)]
+        with self.assertRaises(FileNotFoundError):
+            compare(self.src, self.runs, physics=True)
+        for work, pre in zip(self.runs, [12, 7, 9, 10]):
+            line = f'  physics ms per synchronous step (12 steps): pre={pre}.000 native=15.000 post=4.000\n'
+            profile = work / 'replay-test/profile.txt'
+            profile.write_text('profile\n' + line, encoding='utf-8-sig')
+        with patch('sys.argv', args), redirect_stdout(StringIO()) as out:
+            main()
+        a, b = out.getvalue().splitlines()[-2:]
+        self.assertEqual(a, 'PHYSICS A ticks=64 steps=24 pre_ms_per_step=11.0000 '
+                         'native_ms_per_step=15.0000 post_ms_per_step=4.0000 sync_ms_per_tick=11.2500')
+        self.assertIn('PHYSICS B ticks=64 steps=24 pre_ms_per_step=8.0000', b)
+        self.assertIn('sync_ms_per_tick=10.1250', b)
+        for bad in ['', line * 2, line.replace('12 steps', '11 steps'), line.replace('15.000', '-1.000')]:
+            profile.write_text(bad)
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'A2'):
+                compare(self.src, self.runs, physics=True)
+
+    def test_four_core_automatic_profile_requires_three_workers_in_every_run(self):
+        args = ['compare', '--workers', '3', str(self.src), *map(str, self.runs)]
+        for work in self.runs:
+            log = work / 'replay-test/probe-replay.log'
+            with self.assertRaises(ValueError):
+                compare(self.src, self.runs, workers=3)
+            log.write_text(log.read_text().replace('workers=4', 'workers=3').replace('tileWorkers=4', 'tileWorkers=3'))
+        with patch('sys.argv', args), redirect_stdout(StringIO()) as out:
+            main()
+        self.assertIn('workers=3 seats=5', out.getvalue())
+        with self.assertRaises(ValueError):
+            compare(self.src, self.runs)
+
+    def test_fire_clock_is_compared_even_if_recording_predates_it(self):
+        for work in self.runs:
+            (work / 'replay-test/fire-clock.bin').write_bytes(b'clock')
+        compare(self.src, self.runs)
+        last = self.runs[-1] / 'replay-test/fire-clock.bin'
+        last.write_bytes(b'different')
+        with self.assertRaisesRegex(ValueError, 'A2 fire-clock'):
+            compare(self.src, self.runs)
+        (self.src / 'fire-clock.bin').write_bytes(b'clock')
+        with self.assertRaisesRegex(ValueError, 'A1 input fire-clock'):
+            compare(self.src, self.runs)
+        for work in self.runs:
+            (work / 'fire-clock.bin').write_bytes(b'clock')
+        with self.assertRaisesRegex(ValueError, 'A2 fire-clock'):
+            compare(self.src, self.runs)
+        last.write_bytes(b'clock')
+        compare(self.src, self.runs)
+
     def test_reused_directory_exits_without_partial_results(self):
         args = [str(self.src), *map(str, self.runs[:3]), str(self.runs[2] / '..' / 'benchmark-0')]
         with patch('sys.argv', ['compare', *args]), redirect_stderr(StringIO()), \

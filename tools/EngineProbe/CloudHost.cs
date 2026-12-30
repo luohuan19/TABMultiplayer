@@ -15,18 +15,19 @@ using System.Windows.Forms;
 
 // Only the host needs SSH access. The payload is either a save pair and its
 // slot name or a small list of map parameters. Local paths stay in this UI.
-internal sealed class CloudHost : Form
+internal sealed class CloudHost : UserControl
 {
     const int MiB = 1024 * 1024;
     const int MaxArchive = 258 * MiB;
     static readonly string[] Extensions = { ".zxsav", ".zxcheck" };
-    readonly string game, player;
+    readonly JoinRoom.Window guest;
+    readonly Func<string, string> read;
     readonly bool configured = RoomInvite.Configured;
-    readonly int quick = Choice("QUICK", 0, 1, 2);
-    readonly int delay = Choice("DELAY", 0, 3, 6, 9);
-    readonly int threads = Choice("THREADS", 0, 2, 3, 4, 6, 8);
-    readonly bool independent = Setting("MULTI") == "1";
-    readonly bool hasSettings = Setting("MODE") == "new" || Setting("MODE") == "load";
+    int quick, delay, threads;
+    bool independent, hasSettings;
+    internal Action Changed;
+    internal bool InUse => phase != Phase.Idle || saving || exporting || controlling;
+    internal void RefreshActions() => RefreshButtons();
     readonly FlowLayoutPanel modes = new FlowLayoutPanel { AutoSize = true };
     readonly Label sourceLabel = Caption("本地存档");
     readonly RadioButton fresh = new RadioButton { Text = "按启动器设置新建生存地图", AutoSize = true };
@@ -55,6 +56,7 @@ internal sealed class CloudHost : Form
     readonly Button latest = new Button { Text = "选用本次下载", AutoSize = true };
     readonly Button folder = new Button { Text = "打开下载目录", AutoSize = true };
     readonly Button start = new Button { Text = "上传并开房", AutoSize = true };
+    readonly Button begin = new Button { Text = "立即开始", AutoSize = true };
     readonly Button join = new Button { Text = "加入房间", AutoSize = true };
     readonly Button export = new Button { Text = "导出队友席位包", AutoSize = true };
     readonly Button save = new Button { Text = "保存并拉回本地，继续游戏", AutoSize = true };
@@ -101,20 +103,20 @@ internal sealed class CloudHost : Form
         TABMP.MP.NativeRecall.Enabled;
     bool CanAbandon => Voting && emptyVote != null && !saving && !controlling && !exporting;
 
-    internal CloudHost(string gameDirectory, string server, string roomPassword = null, string playerName = null)
+    internal CloudHost(JoinRoom.Window guest, Func<string, string> read)
     {
-        game = (gameDirectory ?? "").Trim().Trim('"');
-        player = playerName ?? Setting("PLAYER");
-        password.Text = roomPassword ?? (Setting("ROLE") == "host" ? Setting("PASSWORD") : "");
-        alias.Text = string.IsNullOrWhiteSpace(server) ? "mc" : server.Trim();
+        this.guest = guest;
+        this.read = read;
+        ReadSetup();
+        password.Text = Setting("ROLE") == "host" ? Setting("PASSWORD") : "";
+        alias.Text = guest.Alias;
         Text = "TABMP 云端开房 v4.4.11";
-        Font = JoinRoom.RoomFont;
-        StartPosition = FormStartPosition.CenterParent;
-        AutoScaleMode = AutoScaleMode.Font;
-        AutoScroll = true;
-        ClientSize = new Size(760, 730);
-        MinimumSize = new Size(620, 500);
-        Padding = new Padding(16);
+        Dock = DockStyle.Fill;
+        AutoScaleMode = AutoScaleMode.None;
+        Padding = new Padding(12, 6, 12, 10);
+        stateText.Name = "status";
+        summary.Name = runtime.Name = inviteHint.Name = "hint";
+        start.Name = join.Name = begin.Name = "primary";
         var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 15, AutoScroll = true };
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -130,10 +132,10 @@ internal sealed class CloudHost : Form
         var settings = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
         timed.CheckedChanged += delegate { RefreshButtons(); };
         ticks.ValueChanged += delegate { RefreshButtons(); };
-        settings.Controls.AddRange(new Control[] { Caption("SSH 别名"), alias, Caption("人数"), players,
+        settings.Controls.AddRange(new Control[] { Caption("SSH 别名"), alias, Caption("人数上限"), players,
             timed, ticks, duration });
         Wide(fields, 4, settings);
-        Wide(fields, 5, Caption("仅支持共享基地。暂不支持独立基地、自定 IP 和端口、UPnP 及局域网修复模式。"));
+        Wide(fields, 5, Caption("共享基地 · 房主入场后可提前开始，空位留给中途加入的队友。"));
         Wide(fields, 6, runtime);
         var invitation = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
         invitation.Controls.AddRange(new Control[] { byNumber, Caption("房间号"), code, copyInvite, inviteHint });
@@ -145,13 +147,13 @@ internal sealed class CloudHost : Form
         fields.Controls.Add(room, 1, 9);
         Wide(fields, 10, Caption("存档 ID 供房主接管或取档。开房中断后可查找当前 SSH 别名下的活动房间。请另存密码。"));
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-        actions.Controls.AddRange(new Control[] { start, join, export, copy, find, attach });
+        actions.Controls.AddRange(new Control[] { start, join, begin, export, copy, find, attach });
         Wide(fields, 11, actions);
         var controls = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
         controls.Controls.AddRange(new Control[] { pause, save, fetch, finish, cancel, abandon });
         Wide(fields, 12, controls);
         Wide(fields, 13, stateText);
-        log.MinimumSize = new Size(0, 90);
+        log.MinimumSize = new Size(0, 74);
         Wide(fields, 14, log);
         for (int i = 0; i < fields.RowCount - 1; ++i) fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         fields.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -187,7 +189,7 @@ internal sealed class CloudHost : Form
         byNumber.Click += delegate { preferNumber = byNumber.Checked; ConfigureInvitation(); };
         password.TextChanged += delegate {
             passwordScope = default;
-            if (attached && phase == Phase.Lobby) passwordScope.Bind(alias.Text.Trim(), room.Text);
+            if (attached && (OpenLobby || Active || Voting)) passwordScope.Bind(alias.Text.Trim(), room.Text);
             RefreshButtons();
         };
         showPassword.CheckedChanged += delegate { password.UseSystemPasswordChar = !showPassword.Checked; };
@@ -199,6 +201,7 @@ internal sealed class CloudHost : Form
         find.Click += FindRoom;
         attach.Click += StartRoom;
         join.Click += Join;
+        begin.Click += BeginGame;
         export.Click += ExportSeats;
         pause.Click += ControlRoom;
         finish.Click += ControlRoom;
@@ -209,14 +212,50 @@ internal sealed class CloudHost : Form
         room.TextChanged += DownloadContextChanged;
         alias.TextChanged += DownloadContextChanged;
         RestoreId();
-        FormClosing += OnClosing;
+        Disposed += delegate { closing.Cancel(); };
         RefreshButtons();
         if (count > 6) Report("主启动器选择了 " + count + " 人。云端支持 1 至 6 人，请调整人数后开房。");
         if (!hasSettings) Report("要新建地图，请先在主启动器设置生存地图，然后从“云端房间”进入。");
         Report("存档下载到“文档\\TABMP\\CloudSaves”的独立目录。下次可选择其中的 TABMP_Rec.zxsav 续玩。");
     }
 
-    static string Setting(string key) => Environment.GetEnvironmentVariable("TABMP_CLOUD_" + key) ?? "";
+    void ReadSetup()
+    {
+        quick = Choice("QUICK", 0, 1, 2);
+        delay = Choice("DELAY", 0, 3, 6, 9);
+        threads = Choice("THREADS", 0, 2, 3, 4, 6, 8);
+        independent = Setting("MULTI") == "1";
+        hasSettings = Setting("MODE") == "new" || Setting("MODE") == "load";
+    }
+
+    internal void RefreshProfile(Dictionary<string, string> previous)
+    {
+        if (InUse) return;
+        ReadSetup();
+        bool ChangedKey(string key) =>
+            (previous.TryGetValue("TABMP_CLOUD_" + key, out var value) ? value : "") != Setting(key);
+        if (ChangedKey("PLAYERS"))
+        {
+            int count = Choice("PLAYERS", 1, 2, 3, 4, 5, 6, 7, 8);
+            players.Maximum = Math.Max(6, count);
+            players.Value = count;
+        }
+        if (ChangedKey("SAVE") || ChangedKey("MODE"))
+        {
+            source.Text = Setting("SAVE");
+            fresh.Checked = Setting("MODE") == "new" && source.TextLength == 0;
+            load.Checked = !fresh.Checked;
+        }
+        if (ChangedKey("ROLE") || ChangedKey("PASSWORD"))
+        {
+            showPassword.Checked = false;
+            password.Text = Setting("ROLE") == "host" ? Setting("PASSWORD") : "";
+            ConfigureInvitation();
+        }
+        RefreshButtons();
+    }
+
+    string Setting(string key) => read("TABMP_CLOUD_" + key) ?? "";
 
     // Keep the old pointers for compatibility. They cannot be the only
     // record: a second launch can overwrite pending before the first is ready.
@@ -351,13 +390,13 @@ internal sealed class CloudHost : Form
         finally { controlling = false; RefreshButtons(); }
     }
 
-    static int Choice(string key, params int[] choices)
+    int Choice(string key, params int[] choices)
     {
         return int.TryParse(Setting(key), NumberStyles.None, CultureInfo.InvariantCulture, out int value) &&
             Array.IndexOf(choices, value) >= 0 ? value : choices[0];
     }
 
-    static byte[] NewMap()
+    byte[] NewMap()
     {
         string name = Setting("NAME").Trim();
         if (name.Length == 0) name = "TABMP co-op";
@@ -419,7 +458,7 @@ internal sealed class CloudHost : Form
 
     static void Wide(TableLayoutPanel fields, int row, Control control)
     {
-        control.Margin = new Padding(3, 5, 3, 5);
+        control.Margin = new Padding(3, 3, 3, 3);
         fields.Controls.Add(control, 0, row);
         fields.SetColumnSpan(control, fields.ColumnCount);
     }
@@ -464,30 +503,34 @@ internal sealed class CloudHost : Form
     void RefreshButtons()
     {
         if (closing.IsCancellationRequested) return;
-        bool idle = phase == Phase.Idle && !saving && !exporting && !controlling;
+        bool idle = !InUse && !guest.Busy;
         bool available = !saving && !controlling && !exporting;
         bool hasId = ValidId(room.Text);
         bool numbered = byNumber.Checked;
         bool hasPassword = password.TextLength != 0;
         byNumber.Enabled = idle && configured && players.Value > 1;
-        password.ReadOnly = !idle && !(attached && OpenLobby);
+        password.ReadOnly = !idle && !(attached && (OpenLobby || (numbered && (Active || Voting))));
         generate.Enabled = idle && numbered;
         copyPassword.Enabled = hasPassword && !recallOnly;
         code.Enabled = numbered && !recallOnly;
-        copyInvite.Enabled = numbered && OpenLobby && !controlling && code.TextLength == 8 && hasPassword;
+        copyInvite.Enabled = numbered && (OpenLobby || Active || phase == Phase.Voting) && !controlling && code.TextLength == 8 && hasPassword;
         inviteHint.Text = recallOnly ? "仅限原玩家凭回席记录重返。" :
             players.Value == 1 ? "单人房无需邀请，密码可选。" :
             !numbered ? (configured ? "使用席位 ZIP，密码可选。" : "未配置房间号服务，使用席位 ZIP。") :
             phase == Phase.Lobby ? (attached ? "请确认原密码，再复制邀请。" : "将邀请私发给队友即可。") :
-            phase != Phase.Idle ? "仅在等待入场时可邀请。" :
+            Active || phase == Phase.Voting ? (attached ? "填写原密码后可复制邀请。" : "有空位时队友可中途加入。") :
+            phase != Phase.Idle ? "当前不可邀请。" :
             hasPassword ? "开房后可复制房间号和密码。" : "请输入密码或随机生成。";
         alias.ReadOnly = !idle;
         room.Enabled = idle;
         fresh.Enabled = idle && hasSettings;
         load.Enabled = idle;
         source.Enabled = !fresh.Checked && !attached;
-        modes.Visible = sourceLabel.Visible = source.Visible = !attached;
-        local.Visible = cloud.Visible = browse.Visible = latest.Visible = !attached;
+        bool setup = phase == Phase.Idle && !attached;
+        modes.Visible = setup;
+        sourceLabel.Visible = source.Visible = setup && !fresh.Checked;
+        local.Visible = cloud.Visible = browse.Visible = latest.Visible = setup && !fresh.Checked;
+        summary.Visible = runtime.Visible = setup || attached;
         runtime.Text = attached ? "已接管现有房间。输入延迟和模拟线程沿用开房时的设置。" :
             "输入延迟 " + (delay == 0 ? "尽快执行" : delay + " 帧") +
             " · 云端模拟 " + (threads == 0 ? "自动，按服务器配额" : Math.Min(threads, 4) + " 线程") +
@@ -500,7 +543,7 @@ internal sealed class CloudHost : Form
             (Choice("SCALE", 4, 5, 6, 7, 8) / 4.0).ToString("0.##", CultureInfo.InvariantCulture) +
             " · " + (Setting("SEED").Length == 0 ? "随机种子" : "种子 " + Setting("SEED")) +
             quickText +
-            "\r\n全新云端容器通常只解锁了“幽深森林”。其他地图可能无法开房。";
+            "\r\n地图和开局规则可在左侧“开局设置”中调整。";
         local.Enabled = cloud.Enabled = browse.Enabled = players.Enabled = timed.Enabled = idle;
         ticks.Enabled = timed.Checked && idle;
         int seconds = Limit / 30;
@@ -509,6 +552,7 @@ internal sealed class CloudHost : Form
             Phase.Starting => preparing?.Label ?? "正在查询云端房间…",
             Phase.Lobby when recallOnly && CanReturn => "对局尚未开始。请点击“重返房间”使用本机回席记录，或取消开房。",
             Phase.Lobby when recallOnly => "本机没有匹配的回席记录。请在原电脑重返房间，或取消开房。",
+            Phase.Lobby when hostTaken && numbered => "房主已入场。可立即开始，预留的空位允许队友中途加入。",
             Phase.Lobby when hostTaken => "房主已入场，正在等待队友。如果游戏已关闭，请等 1 号席位释放后重新加入。",
             Phase.Lobby when CanReturn => "1 号席位已释放。点击“重返房间”可回到原席位，无需重新输入密码。",
             Phase.Lobby => "正在等待全员入场。房主可加入 1 号席位，也可取消开房。",
@@ -539,13 +583,19 @@ internal sealed class CloudHost : Form
         attach.Enabled = idle && hasId;
         bool returning = CanReturn;
         join.Text = returning || recallOnly ? "重返房间" : "加入房间";
-        join.Enabled = returning ? available && hasId :
-            OpenLobby && !hostTaken && !controlling && (!numbered || hasPassword);
-        export.Visible = !numbered;
+        join.Enabled = !guest.Busy && (returning ? available && hasId :
+            OpenLobby && !hostTaken && !controlling && (!numbered || hasPassword));
+        begin.Visible = numbered && OpenLobby;
+        begin.Enabled = numbered && OpenLobby && hostTaken && available;
+        start.Visible = find.Visible = attach.Visible = phase == Phase.Idle;
+        generate.Visible = phase == Phase.Idle && numbered;
+        join.Visible = phase != Phase.Idle;
+        export.Visible = !numbered && phase == Phase.Lobby;
         export.Enabled = !numbered && OpenLobby && available && players.Value > 1;
         abandon.Visible = Voting && emptyVote != null;
         abandon.Enabled = CanAbandon;
-        finish.Visible = phase != Phase.Lobby && !(Voting && emptyVote != null);
+        pause.Visible = save.Visible = Active || Voting;
+        finish.Visible = Active || (Voting && emptyVote == null);
         cancel.Visible = phase == Phase.Lobby;
         cancel.Enabled = phase == Phase.Lobby && available;
         pause.Text = Empty ? "等待回席" : phase == Phase.Paused ? "全员继续" : "全员暂停";
@@ -554,24 +604,25 @@ internal sealed class CloudHost : Form
         save.Text = Empty ? "保存并拉回本地，继续等待" :
             phase == Phase.Paused ? "保存并拉回本地，保持暂停" : "保存并拉回本地，继续游戏";
         fetch.Enabled = hasId && available && (idle || Active || Voting);
+        Changed?.Invoke();
     }
 
-    void OnClosing(object sender, FormClosingEventArgs e)
+    internal void OnClosing(object sender, FormClosingEventArgs e)
     {
+        if (e.Cancel) return;
         string warning = phase == Phase.Lobby
             ? "关闭管理窗口后，房间仍会等待玩家。要停止等待，请先点“取消开房”。仍要关闭此窗口吗？"
             : Voting ? "执政官投票尚未完成。关闭管理窗口不会代投或保存当前进度。建议先回到游戏完成投票。仍要关闭此窗口吗？"
             : Empty ? "关闭管理窗口会中断传输和自动下载。离线满 10 分钟后云端将尝试保存并关房。仍要关闭此窗口吗？"
             : phase == Phase.Starting ? "关闭窗口会中断本机操作。若服务器已经收到开房请求，稍后可查找本机活动房间并接管。仍要关闭此窗口吗？"
             : "关闭会中断传输和自动下载。要正常结束对局，请用“保存并结束房间”。仍要关闭此窗口吗？";
-        if ((phase != Phase.Idle || saving || exporting || controlling) && e.CloseReason == CloseReason.UserClosing &&
-            MessageBox.Show(this, warning, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+        if (InUse && e.CloseReason == CloseReason.UserClosing &&
+            MessageBox.Show(sender as Form ?? FindForm(), warning, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes)
         {
             e.Cancel = true;
             return;
         }
-        closing.Cancel();
     }
 
     void Pick(string folder)
@@ -591,7 +642,7 @@ internal sealed class CloudHost : Form
         }
     }
 
-    void Join(object sender, EventArgs e)
+    async void Join(object sender, EventArgs e)
     {
         if (!join.Enabled) return;
         try
@@ -610,31 +661,27 @@ internal sealed class CloudHost : Form
                     "本机没有可用的回席资料。你仍可管理房间、保存进度或结束对局。");
                 return;
             }
-            var info = new ProcessStartInfo { FileName = Application.ExecutablePath, UseShellExecute = false };
-            if (game.Length > 0)
-            {
-                string path = Path.GetFullPath(game);
-                if (path.Contains("\"")) throw new ArgumentException("游戏目录无效。");
-                // A trailing backslash must not escape the closing quote.
-                info.Arguments = "--game-dir \"" + path + (path.EndsWith("\\") ? "\\" : "") + "\"";
-            }
-            info.EnvironmentVariables["TABMP_CLOUD_HOST_ALIAS"] = RoomTunnel.Alias(alias.Text.Trim());
-            info.EnvironmentVariables["TABMP_CLOUD_ROLE"] = "host";
-            info.EnvironmentVariables["TABMP_CLOUD_PLAYER"] = player;
-            info.EnvironmentVariables["TABMP_CLOUD_ROOM_ID"] = room.Text;
-            if (returning)
-            {
-                info.EnvironmentVariables.Remove("TABMP_CLOUD_PASSWORD");
-                info.EnvironmentVariables["TABMP_CLOUD_REJOIN"] = "1";
-            }
-            else
-            {
-                info.EnvironmentVariables.Remove("TABMP_CLOUD_REJOIN");
-                info.EnvironmentVariables["TABMP_CLOUD_PASSWORD"] = password.Text;
-            }
-            using (Process.Start(info)) { }
+            await guest.EnterHost(RoomTunnel.Alias(alias.Text.Trim()), room.Text, password.Text, returning, Report);
         }
-        catch (Exception error) { Report("打开加入窗口失败。" + error.Message); }
+        catch (Exception error) { Report("未能加入房间。" + error.Message); }
+    }
+
+    async void BeginGame(object sender, EventArgs e)
+    {
+        if (!begin.Enabled || !OpenLobby || !hostTaken || !byNumber.Checked || controlling) return;
+        try
+        {
+            controlling = true;
+            commandVersion++;
+            RefreshButtons();
+            string host = RoomTunnel.Alias(alias.Text.Trim()), id = room.Text;
+            var reply = await Task.Run(() => Remote(host, "begin", id, null));
+            if (!reply.BeginAccepted) throw new IOException("未收到云端确认，请检查房间状态。");
+            // Only a new status poll can confirm the actual game boundary.
+            Report("已请求立即开始。未到场的队友可凭房间号和密码中途加入。");
+        }
+        catch (Exception error) { Report("未确认提前开局。" + error.Message); }
+        finally { controlling = false; RefreshButtons(); }
     }
 
     async void ExportSeats(object sender, EventArgs e)
@@ -720,6 +767,7 @@ internal sealed class CloudHost : Form
             "本次未开房。上一间房的席位尚未释放，请稍后重试。若一直如此，请联系服务器管理员。",
             "本次未开房。云端游戏端口已被占用，请联系服务器管理员。",
             "本次未开房。服务器磁盘空间不足，至少需要 5500 MiB 可用空间。",
+            "仅支持房间号邀请的房间提前开始。", "未能提前开始。请先让房主入场，再确认房间仍在等候。",
             "本次未开房。服务器可用内存不足，请释放到 4.1 GiB 以上再试。",
             "房间未能正常运行，请检查云端运行日志。", "云端未解锁该地图，请选择幽深森林或改用本地存档。",
             "云端暂不支持独立基地，请选择共享基地存档。", "云端生成地图或读取存档失败，请核对设置与存档。",
@@ -758,12 +806,13 @@ internal sealed class CloudHost : Form
         internal Phase State;
         internal int Count, Ticks;
         internal string Code, EmptyVote, MatchId, EdgeStatus;
-        internal bool FinishFailed, HostTaken, HostRecall, ArchiveUnconfirmed;
+        internal bool BeginAccepted, FinishFailed, HostTaken, HostRecall, ArchiveUnconfirmed;
 
         internal void Read(string line)
         {
             switch (line)
             {
+                case "TABMP_STARTING": BeginAccepted = true; return;
                 case "TABMP_LOBBY": State = Phase.Lobby; return;
                 case "TABMP_RUNNING": State = Phase.Playing; return;
                 case "TABMP_PAUSED": State = Phase.Paused; return;
@@ -1392,7 +1441,7 @@ internal sealed class CloudHost : Form
     static string Command(string action, string id)
     {
         if (!ValidId(id)) throw new ArgumentException("存档 ID 须为 32 位小写十六进制字符。");
-        return "bash tabmp-check/tools/cloud-host-v4411w.sh " + action + " " + id;
+        return "bash tabmp-check/tools/cloud-host-v4411j.sh " + action + " " + id;
     }
 
     // Never ask for a server's current ID. Match only known native requests,
@@ -1474,7 +1523,7 @@ internal sealed class CloudHost : Form
         {
             // Play time excludes pauses and ballots. Only bound preparation,
             // then rely on the SSH keepalive and explicit local cancellation.
-            timeout.CancelAfter(action == "start" ? 1200000 : (action == "status" || action == "verify" || action == "match") ? 30000 : 900000);
+            timeout.CancelAfter(action == "start" ? 1200000 : (action == "status" || action == "begin" || action == "verify" || action == "match") ? 30000 : 900000);
             var reply = new Reply();
             var errors = new StringBuilder();
             child.ErrorDataReceived += (sender, e) => {
@@ -1525,7 +1574,7 @@ internal sealed class CloudHost : Form
                 if (child.ExitCode == 76 && (action == "pause" || action == "resume"))
                     throw new EmptyHold();
                 if (child.ExitCode == 127)
-                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v4411w.sh。");
+                    throw new IOException("请确认服务器已安装开房脚本 tabmp-check/tools/cloud-host-v4411j.sh。");
                 if (child.ExitCode == 255) throw new IOException(RoomTunnel.Error(errors.ToString()));
                 if (child.ExitCode != 0)
                 {

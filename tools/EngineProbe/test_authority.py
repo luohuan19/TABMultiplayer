@@ -1,13 +1,42 @@
 """Regression tests for the checks applied to real loopback engine runs."""
 
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
-from authority import START, check_smoothing, prepare_seat, progress, seat_settings, verify_engine, verify_orders, verify_start
+from authority import (PROGRAM, START, check_smoothing, clone, prepare_seat, progress,
+                       seat_settings, verify_engine, verify_orders, verify_start)
 
 
 class AuthorityTest(TestCase):
+    def test_server_gc_only_in_opted_in_authority_clone(self):
+        with TemporaryDirectory() as where:
+            root = Path(where)
+            prefix = root / 'wine'
+            (prefix / 'dosdevices').mkdir(parents=True)
+            (prefix / 'drive_c').mkdir()
+            (prefix / 'dosdevices/c:').symlink_to('../drive_c')
+            for name in PROGRAM:
+                (root / name).touch()
+            config = PROGRAM[0] + '.config'
+            (root / config).write_bytes(b'original')
+            for slot, flag in [(0, None), (0, '0'), (0, 'true'), (0, '1'), (1, '1')]:
+                with patch.dict(os.environ):
+                    if flag is None:
+                        os.environ.pop('TABMP_PROBE_SERVER_GC', None)
+                    else:
+                        os.environ['TABMP_PROBE_SERVER_GC'] = flag
+                    env = clone(prefix, root, root / str(flag), slot)
+                target = Path(env['TABMP_PROBE_BIN']) / config
+                if slot == 0 and flag == '1':
+                    self.assertEqual(target.read_bytes(),
+                                     b'<configuration><runtime><gcServer enabled="true" /></runtime></configuration>')
+                else:
+                    self.assertFalse(target.exists())
+            self.assertEqual((root / config).read_bytes(), b'original')
+
     def test_require_correct_engine_for_each_slot(self):
         warm = 'ORDER PREP enabled=1 methods=31 elapsedUs=15900\n'
         cold = 'ORDER PREP enabled=0 methods=0 elapsedUs=0\n'

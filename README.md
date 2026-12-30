@@ -1,12 +1,14 @@
 # They Are Billions Unofficial Multiplayer Mod (TABMP)
 
-**[云端房间 v4.4.11 奇观修复版使用指南](docs/cloud-v4.zh-CN.md)** · 仅限 GOG 64 位 1.1.4 · 1～6 人共享基地 · 房间号和密码 · 本地存档续玩 · 断线重返
+**[下载云端房间 v4.4.11j 正式版](https://github.com/luohuan19/TABMultiplayer/releases/tag/cloud-v4.4.11j)** · [玩家指南](docs/cloud-v4.zh-CN.md) · [已有 Wine 节点升级](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)
 
-**当前测试基准为 v4.4.11 奇观修复版（`v4411w`）。** 云端房间窗口标题带「奇观修复版」。奇观卡恢复原版外框和关闭按钮，每名玩家可以单独收起。已有[单人试玩和五席开房验证](docs/cloud-v4-validation.zh-CN.md#v4411-奇观弹窗修复版)，[五台 Windows 电脑实战](docs/windows-five.zh-CN.md)待测。旧房请继续用原包重返。
+云端支持 GOG 64 位 1.1.4、1～6 人共享基地。玩家下载 Windows 包，解压到新目录。公开包不预设游戏服务器。要用房间号，先将管理员提供的 `RoomServer.txt` 放进 `CloudRoom` 文件夹，再打开根目录的启动器。开房仍需节点的 SSH 权限，队友只需房间号和密码。
+
+**新版「云端房间」已整合进主启动器。** 房主可在「房主管理」里开房、进入游戏和管理存档。开启房间号邀请后，人齐自动开始，也可以由已入场的房主提前开始。开局后，队友凭房间号和密码加入空位，其他玩家可以继续游戏。已开局的旧房间请用原包重返。
 
 In Cloud Room v4.4.11, one game server runs the simulation for a shared colony. Each desktop runs the game's interface and
 renders the incoming state. The host can start from a local save and download a new copy while play continues.
-With invitations enabled, teammates join with an eight-digit room number and password. Everyone needs the same build.
+With invitations enabled, the host can start early and teammates can join vacant seats during play. Use the same build on all PCs.
 See the [cloud build instructions](#云端房间整合包--cloud-room-build).
 
 v4.4.11 在四核自动档均分状态校验工作，并减少寻路队列重复读取分数的次数。保留每帧校验和原有寻路顺序。
@@ -194,20 +196,20 @@ sharing invitations, the lobby, the hidden helper and in-game status.
 
 构建机需另装 Python 3.9 或更高版本。Windows 玩家完整解压 `dist/TABMP-<version>-cloud.zip` 后，运行根目录的启动器，点击「云端房间」。玩家无需安装 Python。普通联机和 NetBird 中继继续使用根目录的 Mod，云端房间单独使用 `CloudRoom/` 中的程序。请保留这个子目录。
 
-**[v4.4.11 云端房间](docs/cloud-v4.zh-CN.md)支持 1～6 人共享基地。** 所有人都需安装 GOG 64 位 1.1.4。房主需启用 Windows OpenSSH 客户端，核对并信任服务器指纹，配置可免交互登录的 SSH 别名。房主选「房主开房与存档」，在服务器新建地图或载入本地存档。开房后点「加入房间」，在新窗口沿用预选的公网直连和 1 号席位，确认游戏目录后再点一次「加入房间」。多人房在开房前选择一种邀请方式。
+**[v4.4.11 云端房间](docs/cloud-v4.zh-CN.md)支持 1～6 人共享基地。** 所有人都需安装 GOG 64 位 1.1.4。房主需启用 Windows OpenSSH 客户端，核对并信任服务器指纹，配置可免交互登录的 SSH 别名。房主在「云端房间 → 房主管理」新建地图或载入存档，开房后点一次「加入房间」进入 1 号席位。游戏目录、玩家名和画面设置可在「加入房间」页修改。多人房在开房前选择一种邀请方式。
 
 | 房主 | 队友在「云端房间」的操作 |
 | --- | --- |
 | 配套整合包默认勾选「房间号邀请」。沿用启动器密码，未填时自动生成。房间就绪后点「复制邀请」私发给队友。 | 选「房间号加入（TLS 加密）」，点「粘贴邀请」或填 8 位房间号和密码，选好游戏目录后点「加入房间」。无需 SSH、手选席位或接收 ZIP。 |
 | 取消勾选，或使用未配置房间号的整合包。点「导出队友席位包」，逐人私发本局 ZIP。 | 选「公网直连（TLS 加密）」，选择自己的 ZIP，若设了密码则填写。 |
 
-「只检查连接」不占位。房间号模式检查密码和空位，正式加入时再检查游戏版本。所有人需在服务器开始等人后 **10 分钟内完成载入和入场**，所有首次加入方式在剩余不足 30 秒时停止预检，请预留下载时间。游戏默认不限时，保留执政官投票、暂停、保存续玩和保存结束。32 位存档 ID 供房主接管和取档。
+「只检查连接」不占位。房间号模式检查密码和空位，正式加入时再检查游戏版本。初始大厅须在 10 分钟内开局，剩余不足 30 秒时停止首次预检。房间号模式下，房主入场后可切回「房主管理」点「立即开始」。开局后，空位仍可凭房间号加入。席位包模式仍须等人到齐。
 
-等待入场时可以「取消开房」，房主误关游戏可等 1 号席位释放再进。开局后，队友在原电脑点「重返上局」，房主可在管理窗口点「重返房间」。游戏重启后从服务器取当前状态，无需全员重载。管理窗口误关可用原 SSH 别名和存档 ID 接管。房间号仅用于首次入场。详见[回席、暂停和保存](tools/EngineProbe/README.zh-CN.md#房主管理和续玩)。
+等待入场时可以「取消开房」。开局后，房间号房间的队友在游戏里 5 秒内按两次 Ctrl+Shift+L 可主动离开并让位。断线保留回席资格，队友在原电脑点「重返上局」，房主在「房主管理」点「重返房间」。房主退出游戏后仍可管理、保存或结束房间。误关启动器可用原 SSH 别名和 32 位存档 ID 接管。详见[回席、暂停和保存](tools/EngineProbe/README.zh-CN.md#房主管理和续玩)。
 
 云端运行一个 GOG 引擎，玩家本机加载原游戏画面和操作界面。按 `Ctrl+Shift+I` 查看画面 FPS、客户端收到并应用的 TPS 和往返延迟。建议五六人先用标准面积，原版速度目标为 30 TPS，地图规模和后期尸潮仍会影响模拟速度。独立基地继续使用原联机大厅。
 
-服务器需部署 `tabmp-check/tools/cloud-host-v4411w.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#中文启动器开房)。
+服务器需部署 `tabmp-check/tools/cloud-host-v4411j.sh` 和配套工具。升级前先结束旧房，保留旧版整套文件以便回退。要启用房间号，请按[已有 Wine 节点的升级步骤](tools/EngineProbe/README.zh-CN.md#已有-wine-节点的升级)在节点上运行 `init-room-identity.sh PUBLIC_IPV4 25565`，在下表构建命令前将 `TABMP_ROOM_SERVER_CONFIG` 设为可信的 `RoomServer.txt` 路径。省略该变量时使用 ZIP 邀请。只分发公开配置，**绝不打包服务器私钥**。详见[中文启动器开房与存档](tools/EngineProbe/README.zh-CN.md#中文启动器开房)。
 
 | Build | Windows PowerShell | Linux |
 | --- | --- | --- |

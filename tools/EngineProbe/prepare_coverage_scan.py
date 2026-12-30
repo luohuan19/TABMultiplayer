@@ -29,6 +29,50 @@ SCAN = '''private struct Bounds
 	}
 	[ThreadStatic] private static Bounds[] _bounds;
 
+	// In the checked GOG build the seven resource getters consume all
+	// eight results synchronously via SumFast. Keep different queries
+	// independent until the entire colony recomputation has returned.
+	// HUD getters and ordinary calls still receive fresh, owned lists.
+	private const int MaxStatsLists = 4096;
+	[ThreadStatic] private static IList[] _statsLists;
+	[ThreadStatic] private static int _statsUsed;
+	[ThreadStatic] private static bool _inStats;
+	private static readonly bool PoolStats =
+		Environment.GetEnvironmentVariable("TABMP_PROBE_STATS_LISTS") == "1";
+
+	internal static void RecomputeStats(MethodInfo compute, object state)
+	{
+		if (!PoolStats || !ReplayClock.Optimize || _inStats)
+		{
+			compute.Invoke(state, null);
+			return;
+		}
+
+		_inStats = true;
+		try { compute.Invoke(state, null); }
+		finally
+		{
+			_inStats = false;
+			while (_statsUsed > 0)
+			{
+				int i = --_statsUsed;
+				var list = _statsLists[i];
+				if (list.Count > 64) _statsLists[i] = null;
+				else list.Clear();
+			}
+		}
+	}
+
+	private static List<T> StatsList<T>()
+	{
+		if (!_inStats || _statsUsed >= MaxStatsLists) return new List<T>();
+		var slots = _statsLists ??= new IList[MaxStatsLists];
+		int i = _statsUsed;
+		if (!(slots[i] is List<T> result)) slots[i] = result = new List<T>();
+		_statsUsed = i + 1;
+		return result;
+	}
+
 	// The checked GOG getters read pairs of floats. Compare raw bits to avoid
 	// any tolerance or rounding. Never reuse non-finite geometry.
 	private static unsafe ulong Pair(PointF p) => *(ulong*)&p;
@@ -51,7 +95,7 @@ SCAN = '''private struct Bounds
 		return target =>
 		{
 			var state = level();
-			var result = new List<T>();
+			var result = StatsList<T>();
 			if (state == null || !(current(state) is List<T> items)) return result;
 			Rectangle rect = cell((DXEntity)target);
 			int left = rect.Left, right = rect.Right, top = rect.Top, bottom = rect.Bottom;

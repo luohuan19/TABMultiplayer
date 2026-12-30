@@ -15,7 +15,7 @@ HOST = (HERE / 'CloudHost.cs').read_text()
 
 class NativePreferencesTests(TestCase):
     def test_native_new_join_return_and_display_only_compatibility(self):
-        self.assertIn('if (NativeRecall.Enabled && string.IsNullOrEmpty(hostAlias))', JOIN)
+        self.assertIn('HostAllowed => NativeRecall.Enabled && string.IsNullOrEmpty(hostAlias)', JOIN)
         self.assertIn('bool invitations = NativeRecall.Enabled && string.IsNullOrEmpty(hostAlias) && RoomInvite.Configured;', JOIN)
         self.assertIn('JoinRoom.CheckHostComponents();', HOST)
         new_room = HOST[HOST.index('async void StartRoom('):]
@@ -44,7 +44,7 @@ class NativePreferencesTests(TestCase):
         self.assertIn('AssemblyVersion("4.4.11.0")', JOIN)
         self.assertIn('AssemblyFileVersion("4.4.11.0")', JOIN)
         self.assertIn('AssemblyInformationalVersion("4.4.11")', JOIN)
-        self.assertIn('Text = "TABMP 云端房间 v4.4.11 · 奇观修复版"', JOIN)
+        self.assertIn('Text = "TABMP 云端房间 v4.4.11 · 联机版"', JOIN)
         self.assertIn('Text = "TABMP 云端开房 v4.4.11"', HOST)
         self.assertIn('TABMP v4.4.11 云端房间', (HERE / 'PerformanceSummary.cs').read_text())
         self.assertIn('version.ProductName == "TABMP Cloud Room" && version.FileMajorPart >= 4', FORM)
@@ -56,22 +56,24 @@ class NativePreferencesTests(TestCase):
 
         start = (HERE / 'cloud-host.sh').read_text()
         room = (HERE / 'try-room.sh').read_text()
-        self.assertIn('bash tabmp-check/tools/cloud-host-v4411w.sh ', HOST)
-        self.assertIn('bash tools/try-room-v4411w.sh ', start)
-        self.assertIn('bash tools/cloud-host-v4411w.sh collect ', room)
-        self.assertIn('pkg=tools/TABMP-catchup.7-room-v4411w.zip', room)
+        self.assertIn('bash tabmp-check/tools/cloud-host-v4411j.sh ', HOST)
+        self.assertIn('bash tools/try-room-v4411j.sh ', start)
+        self.assertIn('bash tools/cloud-host-v4411j.sh collect ', room)
+        self.assertIn('pkg=tools/TABMP-catchup.7-room-v4411j.zip', room)
         for source in (HOST, start, room):
             self.assertNotIn('-v401.', source)
             self.assertNotIn('-v410.', source)
             self.assertNotIn('-v4411.', source)
+            self.assertNotIn('-v4411w.', source)
 
     def test_credential_roles_and_native_paths(self):
         self.assertIn('env["TABMP_CLOUD_ROLE"] = settings.Hosting ? "host" : "join";', FORM)
-        self.assertIn('string secret = Environment.GetEnvironmentVariable("TABMP_CLOUD_ROLE") == "host"', JOIN)
-        self.assertIn('Text = Environment.GetEnvironmentVariable("TABMP_CLOUD_ROLE") == "join"', JOIN)
-        self.assertNotIn('alias.Text.Trim(), password.Text)', JOIN)
-        self.assertIn('info.EnvironmentVariables["TABMP_CLOUD_ROLE"] = "host";', HOST)
-        self.assertIn('info.EnvironmentVariables["TABMP_CLOUD_PLAYER"] = player;', HOST)
+        self.assertIn('password.Text = Setting("ROLE") == "host" ? Setting("PASSWORD") : "";', HOST)
+        self.assertIn('guestPassword.Text = role == "join" ? secret : "";', JOIN)
+        self.assertIn('guest.EnterHost(RoomTunnel.Alias(alias.Text.Trim()), room.Text, password.Text, returning, Report)', HOST)
+        self.assertIn('Password = returning ? null : secret', JOIN)
+        self.assertNotIn('Environment.SetEnvironmentVariable(', JOIN + HOST)
+        self.assertNotIn('Application.ExecutablePath', HOST)
         self.assertIn('if (!checkOnly) RememberDisplay();', JOIN)
         self.assertIn('request.Player = player.Text;', JOIN)
         self.assertIn('if (DisplayChoices.Load(saved))', JOIN)
@@ -79,7 +81,7 @@ class NativePreferencesTests(TestCase):
         self.assertLess(JOIN.index('CopyDisplayOptions(info, request);'), JOIN.index('Process.Start(info)'))
         self.assertIn('runtime.Text = attached ?', HOST)
         self.assertIn('summary.Text = attached ?', HOST)
-        self.assertIn('modes.Visible = sourceLabel.Visible = source.Visible = !attached;', HOST)
+        self.assertIn('sourceLabel.Visible = source.Visible = setup && !fresh.Checked;', HOST)
 
     @skipUnless(shutil.which('dotnet'), 'Requires a .NET SDK')
     def test_real_launcher_preference_round_trip(self):
@@ -138,6 +140,7 @@ class Test {
     public static readonly string Root = Path.Combine(Path.GetTempPath(), "prefs-" + Guid.NewGuid().ToString("N"));
     /* rates */
     class Request {
+        public Func<string, string> Read = Environment.GetEnvironmentVariable;
         public int? Fps;
         public string Player;
         public bool Compact, Classic, Performance, Headless;

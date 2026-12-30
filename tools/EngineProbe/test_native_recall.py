@@ -20,16 +20,18 @@ class NativeRecallTests(TestCase):
         self.assertIn('options.ContainsKey("--rejoin-last")', launch)
         self.assertIn('Text = "重返上局"', launch)
         self.assertIn('rejoin.Visible = CanRecover(hostRoom);', launch)
-        self.assertIn('CanRecover(hostRoom, returning ? null : root)', launch)
+        self.assertIn('CanRecover(request.HostRoom, returning ? null : root)', launch)
         self.assertIn('房间仍在等待入场或对局仍在运行', launch)
         self.assertNotIn('如果本局已开局且仍在运行', launch)
         self.assertIn('NativeRecall.AvailableFor(module, hostId, attempt)', launch)
         self.assertIn('Activated += delegate { if (fields.Enabled) RefreshReturn(); };', launch)
         self.assertIn('join.Text = returning || recallOnly ? "重返房间" : "加入房间";', host)
         self.assertIn('bool OpenLobby => phase == Phase.Lobby && !recallOnly;', host)
-        self.assertIn('TABMP_CLOUD_REJOIN', host)
-        self.assertIn('TABMP_CLOUD_ROOM_ID', host)
-        self.assertIn('cloud-host-v4411w.sh', host)
+        self.assertIn('await guest.EnterHost(', host)
+        self.assertIn('HostRoom = id', launch)
+        self.assertIn('TABMP_CLOUD_REJOIN', launch)
+        self.assertIn('TABMP_CLOUD_ROOM_ID', launch)
+        self.assertIn('cloud-host-v4411j.sh', host)
         self.assertNotIn('cloud-host-v395.sh', host)
         self.assertIn('if (request.Rejoin) return Return(', launch)
         self.assertIn('if (previous != null) throw new InvalidDataException', launch)
@@ -145,6 +147,13 @@ class Program
         Check(!NativeRecall.AvailableFor(module, host));
         Reject(() => NativeRecall.LastGame(module, host));
         File.Delete(marker);
+        string departure = Path.Combine(start, "left.txt");
+        File.WriteAllText(departure, "kept");
+        Check(NativeRecall.AvailableFor(module, host));
+        File.WriteAllText(departure, "released");
+        Check(!NativeRecall.AvailableFor(module, host));
+        Reject(() => NativeRecall.LastGame(module, host));
+        File.Delete(departure);
         string needed = Path.Combine(start, names[2]);
         File.Delete(needed);
         Check(NativeRecall.Available && !NativeRecall.AvailableFor(module, host));

@@ -1,5 +1,6 @@
 """Differential tests against the existing prepared coverage getter."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -53,7 +54,9 @@ class ScanTests(TestCase):
             '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
             '<OutputType>Exe</OutputType><AllowUnsafeBlocks>true</AllowUnsafeBlocks><NuGetAudit>false</NuGetAudit>'
             '</PropertyGroup></Project>')
-        subprocess.run(['dotnet', 'run', '--configuration', 'Release'], cwd=self.lab, check=True, timeout=90)
+        for flag in ('1', '0'):
+            subprocess.run(['dotnet', 'run', '--configuration', 'Release'], cwd=self.lab,
+                           env=dict(os.environ, TABMP_PROBE_STATS_LISTS=flag), check=True, timeout=90)
 
 
 CHECK = r'''
@@ -87,6 +90,50 @@ CHECK = r'''
         if (b == second || !second.SequenceEqual(a)) throw new Exception("reused a result");
     }
 
+    static List<Building> first, nested;
+    static readonly MethodInfo run = typeof(Action).GetMethod("Invoke");
+    static void Recompute(Action a) => Enhancers.RecomputeStats(run, a);
+
+    static void CheckStatsPool()
+    {
+        bool pool = Environment.GetEnvironmentVariable("TABMP_PROBE_STATS_LISTS") == "1";
+        var owned = Query(after.Call);
+        if (owned.Count != 1) throw new Exception("test should have one building");
+        Recompute(() => {
+            first = Query(after.Call);
+            var saved = Hud.Current.Items[0];
+            Hud.Current.Items.Clear();
+            Recompute(() => nested = Query(after.Call));
+            if (first == nested || nested.Count != 0 || !first.SequenceEqual(owned))
+                throw new Exception("stale or aliased resource query");
+            Hud.Current.Items.Add(saved);
+            if (!Query(after.Call).SequenceEqual(owned)) throw new Exception("lost building");
+        });
+        if (first.Count != (pool ? 0 : 1) || owned.Count != 1)
+            throw new Exception("crossed the stats lifetime");
+        try {
+            Recompute(() => {
+                var again = Query(after.Call);
+                if ((again == first) != pool || !again.SequenceEqual(owned))
+                    throw new Exception("wrong reuse policy");
+                throw new FormatException();
+            });
+            throw new Exception("stats error swallowed");
+        }
+        catch (TargetInvocationException e) when (e.InnerException is FormatException) { }
+        if (first.Count != (pool ? 0 : 1) || Query(after.Call) == first)
+            throw new Exception("failed recompute left an active scope");
+        ReplayClock.Optimize = false;
+        Recompute(() => nested = Query(after.Call));
+        if (nested.Count != 1 || first == nested) throw new Exception("pool active on a seat");
+        ReplayClock.Optimize = true;
+        Recompute(() => {
+            for (int j = 0; j < 4097; ++j) nested = Query(after.Call);
+            if (nested == first || !nested.SequenceEqual(owned)) throw new Exception("pool wrap");
+        });
+        if (nested.Count != 1) throw new Exception("overflow result retained");
+    }
+
     static void Main()
     {
         Session.LockstepRunning = ReplayClock.Optimize = true;
@@ -116,6 +163,7 @@ CHECK = r'''
         Verify();
         if (!(cache.GetValue(null) is Array slots) || slots.Length != 128)
             throw new Exception("server scan not selected");
+        CheckStatsPool();
         one.Position = new PointF(float.NaN, 0);
         int reads = Building.Reads;
         Query(after.Call); Query(after.Call);

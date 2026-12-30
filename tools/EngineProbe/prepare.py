@@ -8,8 +8,11 @@ import prepare_input
 import prepare_shared
 import prepare_reseed
 import prepare_physops
+import prepare_body_lookahead
 import prepare_plainread
 import prepare_sharedloop
+import prepare_event_slots
+import prepare_sprite_loop
 import prepare_coverage_scan
 import prepare_queue
 import prepare_snapshot
@@ -499,10 +502,16 @@ def prepare(root):
     prepare_deferred.apply(lab / 'TABMP.Sim/Deferred.cs', patches)
     prepare_enhancers.apply(lab / 'TABMP.Sim/Enhancers.cs')
     prepare_coverage_scan.apply(lab)
+    patch_once(lab / 'TABMP.Sim/LevelStats.cs', '_m53.Invoke(obj, null);',
+               'Enhancers.RecomputeStats(_m53, obj);')
     prepare_phases.apply(driver)
     prepare_physops.apply(lab)
+    prepare_physops.install_writeback(lab / 'TABMP.Sim')
+    prepare_body_lookahead.apply(lab)
     prepare_plainread.apply(lab)
     prepare_sharedloop.apply(lab)
+    prepare_event_slots.apply(lab)
+    prepare_sprite_loop.apply(lab)
 
     # The generic object reader only creates value types. The engine's AI
     # snapshot is a class. Supply that specific destination during restore,

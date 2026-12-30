@@ -36,9 +36,16 @@ public sealed partial class Session
     internal string NativePlayerList()
     {
         if (seatNames == null) return "";
-        var text = new StringBuilder("玩家列表  ·  ").Append(seatNames.Length).Append(" 人");
+        int online = 0;
+        foreach (bool? active in seatOnline) if (active == true) online++;
+        var text = new StringBuilder("玩家列表  ·  在线 ").Append(online).Append(" / ").Append(seatNames.Length);
         for (int i = 0; i < seatNames.Length; i++)
         {
+            if (seatOnline[i] == false && seatNames[i] == null)
+            {
+                text.Append("\n\n席位 ").Append(i + 1).Append("  空位");
+                continue;
+            }
             text.Append("\n\n").Append(Pings.DisplayName(i));
             if (i == 0) text.Append("  房主");
             if (i == NativeIndex) text.Append("  你");
@@ -53,11 +60,15 @@ public sealed partial class Session
         int i = slot - 1;
         if ((uint)i >= (uint)seatNames.Length) return;
         bool? previous = seatOnline[i];
+        bool vacant = previous == false && seatNames[i] == null;
+        string departing = !online && previous.HasValue && name == null ? Pings.DisplayName(i) : null;
         seatOnline[i] = online;
         seatNames[i] = name;
-        if (ReplayClock.TestSeat || i == NativeIndex || !previous.HasValue || previous == online) return;
+        if (ReplayClock.TestSeat || i == NativeIndex || !previous.HasValue) return;
+        if (previous == online && departing == null) return;
         if (!online) Ghosts.OnMessage(i, false, "", RectangleF.Empty, false, 0, 0);
-        ShowNotice(Pings.DisplayName(i) + (online ? "已回到游戏。" : "已暂离游戏。"), 3500);
+        ShowNotice(departing != null ? departing + "已离开游戏，席位已空出。" :
+            Pings.DisplayName(i) + (!online ? "已暂离游戏。" : vacant ? "已加入游戏。" : "已回到游戏。"), 3500);
     }
 
     internal void NativePing(PointF point) => seat?.Ping(point.X, point.Y);

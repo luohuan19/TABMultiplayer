@@ -98,7 +98,7 @@ internal sealed class SeatConnection : IDisposable
     const long SocialMessage = -4;
     readonly NativeSocial.Outbox publish;
     readonly NativeSocial.Inbox social;
-    bool SocialReady => native && !Closed && verified >= 0 && received < AuthorityWire.Bound(ticket.Ticks) - 1 &&
+    bool SocialReady => native && !Closed && !Leaving && verified >= 0 && received < AuthorityWire.Bound(ticket.Ticks) - 1 &&
         EndedAt == 0;
 
     bool ScheduleSocial()
@@ -276,6 +276,14 @@ internal sealed class SeatConnection : IDisposable
     int decidedMayorRound;
     string failure;
     const long FinishMessage = -3;
+    const long LeaveMessage = -5;
+    enum Departure { None, Requested, Sending, Confirmed }
+    volatile Departure departure;
+    volatile bool lateJoin, releasable;
+    internal bool LateJoin => lateJoin;
+    internal bool Releasable => releasable;
+    internal bool Leaving => departure != Departure.None;
+    internal bool Released => departure == Departure.Confirmed;
     long endedAt;
     int finishQueued;
     volatile bool finalAckSent, draining;
@@ -287,7 +295,7 @@ internal sealed class SeatConnection : IDisposable
     int offeredMayorRound;
     internal bool HostPaused => IsPaused(hold);
     static bool IsPaused(Hold mode) => mode == Hold.Automatic || mode == Hold.Manual || mode == Hold.SavingPaused;
-    bool InputReady => !Closed && !Reconnecting && EndedAt == 0 && verified >= 0 &&
+    bool InputReady => !Closed && !Leaving && !Reconnecting && EndedAt == 0 && verified >= 0 &&
         received != AuthorityWire.Bound(ticket.Ticks) - 1 && request != uint.MaxValue;
     internal bool CanVote
     {
@@ -310,7 +318,7 @@ internal sealed class SeatConnection : IDisposable
     // Also covers a bounded room after reading its last packet. A temporary
     // empty socket or pause does not imply an end of stream.
     internal bool Draining => draining;
-    internal bool Reconnecting => (rejoin && Interlocked.Read(ref verified) < 0) ||
+    internal bool Reconnecting => ((rejoin || lateJoin) && Interlocked.Read(ref verified) < 0) ||
                                   (Volatile.Read(ref transport) as ResumeStream)?.Recovering == true;
     internal int Recoveries => (Volatile.Read(ref transport) as ResumeStream)?.Restored ?? 0;
 
@@ -324,6 +332,27 @@ internal sealed class SeatConnection : IDisposable
     internal double TakeReceiveGap() =>
         Interlocked.Exchange(ref maxReceiveGap, 0) * 1000.0 / Stopwatch.Frequency;
     bool Closed => Volatile.Read(ref closed) != 0;
+
+    // Game thread only. Never release a guest on EOF, focus loss, a failed
+    // join or an ordinary window close. Wait for an explicit server receipt.
+    internal bool Leave()
+    {
+        if (!releasable || !InputReady || Draining) return false;
+        departure = Departure.Requested;
+        try
+        {
+            if (outgoing.TryAdd((LeaveMessage, 0, 0, default, null, 0))) return true;
+        }
+        catch (InvalidOperationException) when (Closed) { }
+        departure = Departure.None;
+        return false;
+    }
+
+    void ConfirmLeave()
+    {
+        if (departure != Departure.Sending) throw new InvalidDataException("Unexpected seat release");
+        departure = Departure.Confirmed;
+    }
 
     internal string MayorProgress(int round)
     {
@@ -437,12 +466,17 @@ internal sealed class SeatConnection : IDisposable
         Interlocked.Exchange(ref transport, stream);
         if (Closed) { Interlocked.Exchange(ref transport, null)?.Dispose(); return; }
         bool waitingInLobby = false;
+        bool guest = native && recover && ticket.Slot > 1;
         Guid key = AuthorityWire.JoinSeat(stream, ticket.Token, seed, digest, ticket.Ticks, ticket.Slot, ticket.Players,
-            rejoin ? (Action)(() => waitingInLobby = true) : null);
+            rejoin ? (Action)(() => waitingInLobby = true) : null,
+            guest && !rejoin ? (Action)(() => lateJoin = true) : null,
+            guest ? (Action)(() => releasable = true) : null);
         // A replacement admitted before the game starts receives the same
         // ordinary tick zero as everyone else. Only a running world has a
         // checkpoint header. The authority signs which path it accepted.
-        bool resumeWorld = rejoin && !waitingInLobby;
+        // A newly admitted guest receives a signed checkpoint too, but
+        // keeps a fresh personal credential, not the previous guest's.
+        bool resumeWorld = lateJoin || (rejoin && !waitingInLobby);
         if (!rejoin && retain != null)
         {
             // Saving the optional credential must not invalidate admission.
@@ -523,6 +557,7 @@ internal sealed class SeatConnection : IDisposable
             }
             else Volatile.Write(ref Candidates, pair);
         };
+        Action leave = releasable ? (Action)ConfirmLeave : null;
         for (long tick = first; tick < AuthorityWire.Bound(ticket.Ticks) && !Closed; tick++)
         {
             bool checkpoint = resumeWorld && tick == first;
@@ -531,9 +566,11 @@ internal sealed class SeatConnection : IDisposable
             var orders = AuthorityWire.Receive(reader, tick, ticket.Players, ref sequence, out ulong hash, echo,
                                                room: true, voteWait: heartbeat, offer: offered, saving: saving,
                                                paused: paused, allowFinish: !checkpoint,
-                                               social: checkpoint ? null : social, native: native, manualPause: manual);
+                                               social: checkpoint ? null : social, native: native, manualPause: manual,
+                                               leave: leave);
             if (orders == null)
             {
+                if (Released) return;
                 draining = native;
                 Interlocked.Exchange(ref endedAt, tick);
                 TryFinish();
@@ -606,7 +643,12 @@ internal sealed class SeatConnection : IDisposable
             }
             if (Closed) return;
             packet.Position = 0;
-            if (message.Tick == FinishMessage)
+            if (message.Tick == LeaveMessage)
+            {
+                departure = Departure.Sending;
+                writer.Write(AuthorityWire.LeaveSeat);
+            }
+            else if (message.Tick == FinishMessage)
                 AuthorityWire.FinishReply(writer, (long)message.Hash);
             else if (message.Tick == SocialMessage) publish.Write(writer);
             else if (message.Tick == VoteReplyMessage)
@@ -692,7 +734,7 @@ internal sealed class SeatConnection : IDisposable
     internal bool Ack(long tick, ulong hash)
     {
         if (Closed) return false;
-        if (tick != (rejoin && verified < 0 ? Math.Max(0, RejoinTick) : verified + 1) || tick < 0 || tick != received || hash != expected)
+        if (tick != (verified < 0 ? Math.Max(0, RejoinTick) : verified + 1) || tick < 0 || tick != received || hash != expected)
         {
             Close($"Invalid seat verification at tick {tick}");
             return false;

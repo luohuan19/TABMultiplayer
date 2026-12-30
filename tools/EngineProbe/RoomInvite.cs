@@ -39,7 +39,7 @@ internal sealed class RoomInvite : IDisposable
     {
         try
         {
-            string folder = AppDomain.CurrentDomain.BaseDirectory;
+            string folder = Path.GetDirectoryName(typeof(RoomInvite).Assembly.Location);
             using var file = File.OpenRead(Path.Combine(folder, "RoomServer.txt"));
             if (file.Length > PublicRoom.MaxBytes) return;
             using var reader = new BinaryReader(file);
@@ -306,8 +306,8 @@ internal sealed class RoomInvite : IDisposable
                 switch (reply[0])
                 {
                     case 1: throw new InvalidDataException("房间号或密码错误，请向房主确认。");
-                    case 2: throw new InvalidDataException("房间已满，暂无可用席位。");
-                    case 3: throw new InvalidDataException("房间已停止入场，请联系房主。");
+                    case 2: throw new InvalidDataException("暂无空位。断线会保留席位，原玩家请用“重返上局”。");
+                    case 3: throw new InvalidDataException("此席位已使用或房间已停止入场。断线后请用“重返上局”。");
                     case 4: throw new InvalidDataException("请求过于频繁，请稍后重试。");
                     case 5: throw new InvalidDataException("房间暂时无法处理请求，请稍后重试。");
                     default: throw new InvalidDataException("无法识别房间响应，请检查客户端版本。");

@@ -85,7 +85,7 @@ internal static class LauncherText
 	public static string MissingCloudRoom => UiText.Chinese
 		? "缺少 CloudRoom\\JoinRoom.exe。请完整解压包含云端房间的 Mod 安装包。"
 		: "Missing CloudRoom\\JoinRoom.exe. Extract the complete mod package with cloud room support.";
-	public static string CloudRoomFailed => UiText.Chinese ? "无法打开云端房间。" : "Could not open the cloud room window.";
+	public static string CloudRoomFailed => UiText.Chinese ? "无法打开云端房间。" : "Could not load the cloud room page.";
 	public static string HostSettings => UiText.Chinese ? "房间设置" : "Host settings";
 	public static string Players => UiText.Chinese ? "玩家人数" : "Players";
 	public static string TwoPlayers => UiText.Chinese ? "2 人（推荐）" : "2 players (recommended)";
@@ -106,7 +106,7 @@ internal static class LauncherText
 		: "In the regular lobby the default adjusts for two players and stays at 3 ticks (about 100 ms) for 3–8 players.\nCloud rooms execute orders as soon as possible by default. Extra delay can absorb network jitter but postpones orders.";
 	public static string HostPassword => UiText.Chinese ? "房间密码（可留空）" : "Game password (optional)";
 	public static string PasswordHint => UiText.Chinese
-		? "普通大厅留空时，知道地址的 TABMP 玩家都可以加入。\n云端房间号邀请需要密码。留空时会自动生成，开房前可在房主窗口修改。"
+		? "普通大厅留空时，知道地址的 TABMP 玩家都可以加入。\n云端房间号邀请需要密码。留空时会自动生成，开房前可在云端房间页修改。"
 		: "Leave this blank in the regular lobby to let anyone with TABMP and your address join.\nCloud room codes require a password. Leave this blank to generate one. You can change it before opening the room.";
 	public static string Change => UiText.Chinese ? "更改…" : "Change...";
 	public static string ChangeGameHint => UiText.Chinese

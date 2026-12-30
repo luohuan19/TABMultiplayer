@@ -122,6 +122,206 @@ static partial class Program
             }
         }
 
+        static void EarlyStartAndGuestRotation()
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var peers = new Peer[5];
+            var world = new byte[32];
+            var tickets = Array.ConvertAll(peers, _ => Guid.NewGuid());
+            var guestTicket = LoopbackSeat(listener, tickets[1], 2, peers.Length);
+            var hostTicket = LoopbackSeat(listener, tickets[0], 1, peers.Length);
+            Guid next = Guid.NewGuid(), retained = default;
+            int retired = 0;
+            using var rotating = new ManualResetEventSlim();
+            using var publish = new ManualResetEventSlim();
+            var returns = new NativeReturns(slot => Interlocked.Increment(ref retired), slot =>
+            {
+                Require(slot == 2);
+                rotating.Set();
+                Require(publish.Wait(5000));
+                return next;
+            });
+            void Probe(Guid token) => RoomProbe.Check(guestTicket.Address, guestTicket.Port, token, 2, peers.Length,
+                0, typeof(AuthorityWire).Module.ModuleVersionId, 3000);
+            try
+            {
+                int admitted = 0;
+                using var host = new SeatConnection(hostTicket, 111, world, true, true);
+                AdmitRoom(listener, tickets, peers, 111, world, 0,
+                    slot => { Require(slot == 1); admitted++; }, timeoutMs: 5000, recover: true, native: true,
+                    startEarly: _ => true); // Cannot start until the host actually connects.
+                Require(admitted == 1 && peers[0].Failure == null);
+                using var live = KeepListening(listener, peers, 111, world, 0, returns);
+                byte[] data = { 4, 5 };
+                foreach (var peer in peers)
+                {
+                    peer.Start();
+                    peer.Publish(0, 42, Packet(0, data));
+                }
+                Consume(host, peers[0], 0, data);
+                Require(!host.Releasable && !host.Leave() && !returns.TryCloseEmpty());
+                for (int i = 1; i < peers.Length; ++i)
+                    Require(peers[i].Failure != null && peers[i].VerifiedTick == -1 && peers[i].UnassignedTicket == tickets[i]);
+
+                Probe(tickets[1]);
+                Require(retired == 0 && !returns.Pending);
+                using var guest = new SeatConnection(guestTicket, 111, world, true, true,
+                    retain: key => retained = key);
+                Wait(() => returns.Pending && Volatile.Read(ref retired) == 1);
+                Reject(() => Probe(tickets[1]));
+                Require(returns.Apply(100, 42, 8, () => data, paused: true) == 1);
+                Consume(guest, peers[1], 100, data);
+                Require(guest.LateJoin && guest.Releasable && guest.HostPaused && retained != Guid.Empty);
+                Require(!guest.Submit(CmdKind.RepairAll, Array.Empty<byte>()));
+                peers[1].Publish(101, 42, Packet(101, data));
+                Consume(guest, peers[1], 101, data);
+                Require(guest.Submit(CmdKind.RepairAll, Array.Empty<byte>()));
+                Wait(() => peers[1].LastRequest == 1);
+                // Permanent disconnect keeps the personal return, not the ZIP.
+                peers[1].ExpireFinish();
+                guest.Dispose();
+                Probe(retained);
+                Reject(() => Probe(tickets[1]));
+                Require(!rotating.IsSet);
+                using var back = new SeatConnection(LoopbackSeat(listener, retained, 2, peers.Length),
+                    111, world, true, true, rejoin: true);
+                Wait(() => returns.Pending);
+                Require(returns.Apply(102, 42, 8, () => data) == 1);
+                Consume(back, peers[1], 102, data);
+                Require(back.Releasable && !back.LateJoin && peers[1].LastRequest == 1);
+                Require(back.Leave() && !back.Leave());
+                Wait(() => back.Released && rotating.IsSet);
+                // A slow password derivation cannot block a tick or a probe
+                // for another seat. The old owner is already retired.
+                Require(returns.Select(1, false, out _, out _) == Guid.Empty);
+                peers[0].Publish(1, 42, Packet(1, data));
+                Consume(host, peers[0], 1, data);
+                publish.Set();
+                Wait(() => returns.Select(1, false, out _, out _) == next);
+                Reject(() => Probe(retained));
+                Reject(() => Probe(tickets[1]));
+                Probe(next);
+                using var replacement = new SeatConnection(LoopbackSeat(listener, next, 2, peers.Length),
+                    111, world, true, true);
+                Wait(() => returns.Pending && Volatile.Read(ref retired) == 2);
+                Require(returns.Apply(104, 42, 8, () => data, candidates: MayorPayload(3), votedMask: 2) == 1);
+                Consume(replacement, peers[1], 104, data);
+                Require(replacement.LateJoin && replacement.Releasable && peers[1].LastRequest == 0);
+                Require(replacement.PendingMayorRound == 3 && !replacement.Submit(CmdKind.ChooseMayor, MayorPayload(3)));
+                Reject(() => Probe(next));
+            }
+            finally
+            {
+                publish.Set();
+                foreach (var peer in peers) peer?.Dispose();
+            }
+        }
+
+        static void EarlyStartKeepsDisconnectedAssignments()
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var peers = new Peer[3];
+            var tickets = Array.ConvertAll(peers, _ => Guid.NewGuid());
+            var world = new byte[32];
+            var guest = LoopbackSeat(listener, tickets[1], 2, 3);
+            using var stop = new CancellationTokenSource();
+            int departed = 0;
+            Guid saved = default;
+            try
+            {
+                var lobby = System.Threading.Tasks.Task.Run(() => AdmitRoom(listener, tickets, peers, 111, world, 0,
+                    _ => { }, timeoutMs: 10000, recover: true, native: true,
+                    guestLeft: _ => Interlocked.Increment(ref departed),
+                    checkLobby: () => stop.Token.ThrowIfCancellationRequested(),
+                    startEarly: hasHost => hasHost && departed == 1));
+                using var retained = new ManualResetEventSlim();
+                using (var first = new SeatConnection(guest, 111, world, true, true,
+                    retain: k => { saved = k; retained.Set(); }))
+                {
+                    Require(retained.Wait(5000) && first.Releasable && !first.LateJoin && !first.Leave());
+                }
+                Wait(() => Volatile.Read(ref departed) == 1);
+                using var host = new SeatConnection(LoopbackSeat(listener, tickets[0], 1, 3), 111, world, true, true);
+                Require(lobby.Wait(5000) && !peers[1].Vacant && peers[2].Vacant);
+                var returns = new NativeReturns(_ => throw new Exception(), _ => throw new Exception());
+                using var live = KeepListening(listener, peers, 111, world, 0, returns);
+                Require(returns.Select(1, false, out _, out _) == saved);
+                Reject(() => RoomProbe.Check(guest.Address, guest.Port, tickets[1], 2, 3, 0,
+                    typeof(AuthorityWire).Module.ModuleVersionId, 3000));
+                using var back = new SeatConnection(LoopbackSeat(listener, saved, 2, 3), 111, world,
+                    true, true, rejoin: true);
+                Wait(() => returns.Pending);
+                byte[] data = { 7 };
+                Require(returns.Apply(202, 42, 99, () => data) == 1);
+                Consume(back, peers[1], 202, data);
+                Require(back.Releasable && !back.LateJoin);
+            }
+            finally
+            {
+                stop.Cancel();
+                foreach (var peer in peers) peer?.Dispose();
+            }
+        }
+
+        static void EarlyStartDrainsPendingGreeting()
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var world = new byte[32];
+            var peers = new Peer[5];
+            var tickets = Array.ConvertAll(peers, _ => Guid.NewGuid());
+            using var halfOpen = new ManualResetEventSlim();
+            using var committed = new ManualResetEventSlim();
+            using var finishProof = new ManualResetEventSlim();
+            using var stop = new CancellationTokenSource();
+            try
+            {
+                var lobby = System.Threading.Tasks.Task.Run(() => AdmitRoom(listener, tickets, peers, 111, world, 0,
+                    _ => { }, timeoutMs: 10000, recover: true, native: true,
+                    checkLobby: () => stop.Token.ThrowIfCancellationRequested(),
+                    startEarly: hasHost =>
+                    {
+                        if (!hasHost || !halfOpen.IsSet) return false;
+                        committed.Set();
+                        return true;
+                    }));
+                using var host = new SeatConnection(LoopbackSeat(listener, tickets[0], 1, 5), 111, world, true, true);
+                using var guest = new TcpClient();
+                guest.Connect((IPEndPoint)listener.LocalEndpoint);
+                bool releasable = false;
+                var proof = System.Threading.Tasks.Task.Run(() => RoomProbe.Authenticate(guest.GetStream(), tickets[1],
+                    2, 5, 0, typeof(AuthorityWire).Module.ModuleVersionId, 111, world, 10000, stage =>
+                    {
+                        if (stage != "发送席位验证") return;
+                        halfOpen.Set();
+                        Require(finishProof.Wait(5000));
+                    }, releasable: () => releasable = true));
+                Require(committed.Wait(5000));
+                // This guest starts connecting just after the host clicked.
+                // Its socket must be accepted by the live listener instead.
+                using var late = new SeatConnection(LoopbackSeat(listener, tickets[2], 3, 5), 111, world, true, true);
+                Require(!lobby.IsCompleted);
+                finishProof.Set();
+                Require(proof.Wait(5000) && releasable && lobby.Wait(5000));
+                Require(peers[1].RecoveryKey == proof.Result && !peers[1].Vacant && peers[2].Vacant);
+                var returns = new NativeReturns(slot => Require(slot == 3), _ => Guid.NewGuid());
+                using var live = KeepListening(listener, peers, 111, world, 0, returns);
+                Wait(() => returns.Pending);
+                byte[] data = { 9 };
+                Require(returns.Apply(44, 42, 9, () => data) == 1);
+                Consume(late, peers[2], 44, data);
+                Require(late.LateJoin && late.Releasable);
+            }
+            finally
+            {
+                stop.Cancel();
+                finishProof.Set();
+                foreach (var peer in peers) peer?.Dispose();
+            }
+        }
+
         static void SlowLiveDisplay()
         {
             using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -545,6 +745,9 @@ static partial class Program
             Reject(() => Packet(0, new byte[NativePacket.MaxCheckpointBytes + 1]));
             Reject(() => Packet(1, new byte[NativePacket.MaxPacketBytes]));
             LobbyReturn();
+            EarlyStartAndGuestRotation();
+            EarlyStartKeepsDisconnectedAssignments();
+            EarlyStartDrainsPendingGreeting();
             RestartDuringRecovery();
             DisplayHeartbeatRequiresBacklog();
             if (Environment.GetEnvironmentVariable("TABMP_TEST_LONG_DRAIN") == "1")

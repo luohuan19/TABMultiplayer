@@ -35,6 +35,9 @@ def clone(prefix, program, scratch, slot):
     binary.mkdir(parents=True)
     for name in PROGRAM:
         shutil.copyfile(program / name, binary / name)
+    if slot == 0 and os.environ.get('TABMP_PROBE_SERVER_GC') == '1':
+        with (binary / (PROGRAM[0] + '.config')).open('xb') as config:
+            config.write(b'<configuration><runtime><gcServer enabled="true" /></runtime></configuration>')
     copy = base / 'prefix'
     subprocess.run(['cp', '-a', '--reflink=auto', '--', prefix, copy], check=True)
     if (copy / 'dosdevices/c:').resolve() != copy / 'drive_c':

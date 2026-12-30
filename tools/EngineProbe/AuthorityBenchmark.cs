@@ -87,6 +87,23 @@ internal static class AuthorityBenchmark
 
 public sealed partial class Session
 {
+    // Map loading can leave a large transient graph for the first full GC.
+    // Only run at the boundary before admission, never in a simulation tick.
+    static void CollectAfterNativeLoad()
+    {
+        if (!ReplayClock.Native || !ReplayClock.Optimize) return;
+        if (Environment.GetEnvironmentVariable("TABMP_PROBE_SERVER_GC") == "1")
+            Log.Info($"LOAD GC server={System.Runtime.GCSettings.IsServerGC}");
+        if (Environment.GetEnvironmentVariable("TABMP_PROBE_COLLECT_LOAD") != "1") return;
+        const long MiB = 1024L * 1024;
+        long before = GC.GetTotalMemory(false) / MiB;
+        if (before < 1024) return;
+        long start = Stopwatch.GetTimestamp();
+        GC.Collect();
+        long elapsed = (Stopwatch.GetTimestamp() - start) * 1000 / Stopwatch.Frequency;
+        Log.Info($"LOAD GC beforeMiB={before} afterMiB={GC.GetTotalMemory(false) / MiB} elapsedMs={elapsed}");
+    }
+
     // Use the same unpaced Driver and the two frame calls used by the server.
     // Only the transport and the arrival schedule are replaced by the journal.
     internal void RunAuthorityBenchmark(DXGame game, long limit)
@@ -111,6 +128,7 @@ public sealed partial class Session
             if (view != null || live != null || spectator != null || baseline != 0)
                 throw new InvalidOperationException("Native publication needs a dedicated optimized run");
             nativeWorld = new NativeWorld(game, Checksum.Take(-1), true);
+            CollectAfterNativeLoad();
             AuthorityBenchmark.Sorted = AuthorityBenchmark.Skipped = 0; // timed ticks only
         }
         using var fanout = AuthorityBenchmark.NativeSeats > 0

@@ -1,4 +1,27 @@
-"""Queue original physics callbacks without a wrapper delegate per write."""
+"""Queue original physics callbacks and specialize synchronous GOG writeback."""
+
+from pathlib import Path
+import shutil
+
+
+def install_writeback(physics):
+    path = physics / 'PhysicsStep.cs'
+    code = path.read_text(encoding='utf-8')
+    loop = '''		for (int i = 0; i < bodies.Count; i++)
+		{
+			DXPhysicBody b = bodies[i];
+			if (b.Handle != IntPtr.Zero && b.GameEntity != null && b.GameEntity.PhysicalType != DXBodyType.Static)
+			{
+				b.OnNewPositionComputed();
+			}
+		}'''
+    if code.count(loop) != 1:
+        raise ValueError('Unexpected physics writeback loop')
+    path.write_text(code.replace(loop, '''		if (BodyWriteback.Enabled)
+			BodyWriteback.Apply(bodies);
+		else
+''' + '\n'.join('\t' + line for line in loop.splitlines())), encoding='utf-8')
+    shutil.copyfile(Path(__file__).with_name('BodyWriteback.cs'), physics / 'BodyWriteback.cs')
 
 
 def apply(lab):

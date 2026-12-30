@@ -55,6 +55,9 @@ internal sealed partial class NativeWorld
     byte[] unpackBuffer = Array.Empty<byte>();
     readonly MemoryStream output = new MemoryStream(65536);
     MemoryStream packedScratch;
+    // Encode once per tick, before fanout. The existing receiver understands
+    // the same length-prefixed Deflate payload at any decoded size.
+    readonly bool compactDeltas = Environment.GetEnvironmentVariable("TABMP_PROBE_COMPACT_DELTAS") == "1";
     readonly BinaryWriter frameWriter;
     readonly Dictionary<Type, int> tags = new();
     readonly List<Actor> moving = new();
@@ -623,14 +626,15 @@ internal sealed partial class NativeWorld
         return bytes;
     }
 
-    // Large starts and waves can exceed an individual packet. Compression is
-    // lossless and bounded in both directions. Regular frames avoid Deflate.
+    // A direct room sends a copy per seat. At six seats and 30 TPS, 8 KiB
+    // already costs 11.8 Mbit/s before headers. Keep small updates raw.
     byte[] Pack(MemoryStream plain, bool full, out int worldBytes, byte[] standard = null,
                        long tick = 0, ulong hash = 0, byte[] receipts = null)
     {
         if (plain.Length > MaxRaw) throw new InvalidDataException("Native frame exceeds raw budget");
         var encoded = plain;
-        if (plain.Length > 128 * 1024)
+        bool required = plain.Length > 128 * 1024;
+        if (required || (compactDeltas && !full && plain.Length > 8 * 1024))
         {
             // A burst of large deltas used to regrow the deflate output
             // buffer for each tick. Borrow it only on the authority thread.
@@ -644,7 +648,7 @@ internal sealed partial class NativeWorld
                 zip.Write(plain.GetBuffer(), 0, (int)plain.Length);
             if (compressed.Length > (full ? NativePacket.MaxCheckpointBytes : MaxWire))
                 throw new InvalidDataException($"Native frame exceeds packet budget ({compressed.Length})");
-            encoded = compressed;
+            if (required || compressed.Length < plain.Length) encoded = compressed;
             if (!full && compressed.Capacity <= MaxRetainedRaw) packedScratch = compressed;
         }
         worldBytes = (int)encoded.Length;

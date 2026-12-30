@@ -131,7 +131,8 @@ class ReceiptTests(unittest.TestCase):
         peak = 'AUTH SLOW ticks=300 tick=127 totalUs=140040 logicUs=90000 deferredUs=100 publishUs=5000 ' + phases
         pace = ('AUTH PACE ticks=300 end20=187 us20=1169000 low20=12 count20=251 '
                 'end100=201 us100=5217000 low100=3 count100=171 end300=0 us300=0 low300=0 count300=0')
-        numeric[4:4] = [average, peak, pace]
+        physics = 'AUTH PHYSICS ticks=300 steps=120 preUs=130 solveUs=300 postUs=150'
+        numeric[4:4] = [average, physics, peak, pace]
         # Serve flushes the last 60 completed samples after the final ACKs.
         numeric[-1:-1] = [line.replace('ticks=300', 'ticks=360').replace('tick=127', 'tick=359')
                           for line in (timing, average, peak)]
@@ -145,6 +146,7 @@ class ReceiptTests(unittest.TestCase):
                    publication.replace('captureOwnerFrames=299', 'captureOwnerFrames=private'),
                    events + ' private', events.replace('effects=7', 'effects=private'),
                    timing + ' private', timing.replace('logicUs=53102', 'logicUs=private'),
+                   physics + ' private', physics.replace('steps=120', 'steps=0'),
                    average + ' private', peak.replace('tick=127', 'tick=private'),
                    pace + ' private', pace.replace('end100=201', 'end100=private'),
                    pace.replace(' count300=0', ''), pace.replace('low20=12', 'low20=-1'),
@@ -158,6 +160,7 @@ class ReceiptTests(unittest.TestCase):
         report = room_timing.summary(result.read_text(encoding='utf-8-sig').splitlines())
         self.assertIn('低于 20 TPS 的窗口 12/311 个', report)
         self.assertIn('低于 20 TPS 的窗口 0/31 个', report)
+        self.assertIn('120 次同步物理步，每步平均准备 0.13 ms、求解 0.30 ms、位置回写 0.15 ms', report)
         self.assertNotIn(b'private', result.read_bytes())
         peers = [self.save('one', client()), self.save('two', client(2, returned=True))]
         self.assertTrue(verify_native.compare(result, peers, min_ticks=360, require_fps=80))

@@ -539,6 +539,7 @@ static partial class Program
         NativePacketTests.Run();
         NativeFanoutTests.Run();
         NativeReturnTests.Run();
+        NativeLeaveTests.Run();
         NativeDrainRecoveryTests.Run();
         NativeRecoveryTests.Run();
         NativeSocialTests.Run();

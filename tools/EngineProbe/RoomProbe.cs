@@ -194,7 +194,11 @@ namespace TABMP.MP
         internal const int HelloSize = 68, NonceSize = 32, MacSize = 32;
         internal const int MinLoadMs = 30000;
         internal enum Step : byte { Challenge = 1, Client = 2, Result = 3, Recovery = 4 }
-        internal enum Status { Ready, Occupied, Expired, TooLate, Version, Parameters, LobbyReturn, Releasing }
+        internal enum Status
+        {
+            Ready, Occupied, Expired, TooLate, Version, Parameters, LobbyReturn, Releasing,
+            LateJoin, Guest, GuestLobbyReturn
+        }
         internal const int RecoveryGraceMs = 12000;
         internal const string NativeResumeDeclined = "自动重连未通过验证。";
         internal const string ReturnHint = "房主可在管理窗口点击“重返房间”，队友可在加入窗口点击“重返上局”。";
@@ -498,7 +502,7 @@ namespace TABMP.MP
         internal static Guid Authenticate(Stream stream, Guid token, int slot, int players, long ticks,
                                           Guid module, ulong seed, byte[] world, int timeoutMs,
                                           Action<string> stage = null, bool returning = false, Action lobbyReturn = null,
-                                          bool nativeResume = false)
+                                          bool nativeResume = false, Action lateJoin = null, Action releasable = null)
         {
             if (token == Guid.Empty || module == Guid.Empty || players < 1 || players > 6 ||
                 slot < 1 || slot > players || !ValidLimit(ticks) || (world != null && world.Length != 32))
@@ -541,6 +545,19 @@ namespace TABMP.MP
                 throw new InvalidDataException("无法验证房间确认消息。");
             switch (result)
             {
+                // Only the signed game result can select a checkpoint in place
+                // of tick zero, or enable a guest's explicit seat release.
+                case Status.LateJoin when slot > 1 && !returning && !nativeResume && world != null && lateJoin != null:
+                    lateJoin();
+                    releasable?.Invoke();
+                    return RecoveryKey(token, hello, nonce, seed, world);
+                case Status.Guest when slot > 1 && !nativeResume && world != null:
+                    releasable?.Invoke();
+                    return RecoveryKey(token, hello, nonce, seed, world);
+                case Status.GuestLobbyReturn when slot > 1 && returning && world != null && lobbyReturn != null:
+                    lobbyReturn();
+                    releasable?.Invoke();
+                    return RecoveryKey(token, hello, nonce, seed, world);
                 case Status.Releasing when returning && world == null:
                     throw new SeatReleasing();
                 case Status.LobbyReturn when returning && world != null && lobbyReturn != null:

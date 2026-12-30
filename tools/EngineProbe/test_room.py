@@ -61,6 +61,31 @@ class RoomTest(TestCase):
         self.assertEqual(output.getvalue(), 'TAKEN  2\nTAKEN  1\n')
         self.assertFalse(pending)
 
+    def test_live_guest_feed_has_no_host_and_only_includes_issued_tickets(self):
+        cloud = self.root / 'cloud'
+        cloud.mkdir()
+        host, guest = uuid4(), uuid4()
+        self.ticket(1, token=host)
+        self.ticket(2, token=guest)
+        self.ticket(3, port=45678)
+        (self.root / 'seat-4.txt').symlink_to(self.root / 'seat-1.txt')
+        def read():
+            return room.guest_snapshot(self.root, cloud, 5, 34567)
+        self.assertEqual(read(), b'L' + bytes(64))
+        (cloud / 'started').write_bytes(b'1')
+        self.assertEqual(read(), b'R' + guest.bytes + bytes(48))
+        (self.root / 'seat-2.txt').unlink()
+        self.assertEqual(read(), b'R' + bytes(64))
+        fresh = uuid4()
+        self.ticket(2, token=fresh)
+        self.assertEqual(read(), b'R' + fresh.bytes + bytes(48))
+        for mark in ('finish.request', 'finished', 'abandoned', 'cancelled'):
+            (cloud / mark).touch()
+            self.assertEqual(read(), b'F' + bytes(64))
+            (cloud / mark).unlink()
+        (cloud / 'started').write_bytes(b'0')
+        self.assertEqual(read(), b'F' + bytes(64))
+
     def test_host_can_return_while_waiting_for_another_seat(self):
         self.ticket(2)
         output = StringIO()

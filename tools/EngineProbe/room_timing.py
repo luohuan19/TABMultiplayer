@@ -15,7 +15,7 @@ TOTALS = dict(logicUs='主模拟', physicsOrdersUs='物理与指令（含基地�
 PHASES = dict(physicsUs='物理', colonyUs='基地统计', ordersUs='指令', beginUs='系统启动',
               localUs='本地对象', tilesUs='分块', sharedUs='单位和建筑', spritesUs='精灵',
               systemsUs='系统收尾', pathsUs='寻路', interpUs='插值', checksumUs='校验')
-RECORD = re.compile(r'(?:[0-9:.]+ \[INF\] \[T[0-9]+\] )?AUTH (TIMING|PHASES|SLOW|PACE) (.*)')
+RECORD = re.compile(r'(?:[0-9:.]+ \[INF\] \[T[0-9]+\] )?AUTH (TIMING|PHASES|SLOW|PACE|PHYSICS) (.*)')
 
 
 def check_pace(data, window, previous):
@@ -65,6 +65,11 @@ def read_windows(lines):
         else:
             if not windows or last != end or kind in windows[-1]:
                 raise ValueError('分项与窗口不匹配')
+            if kind == 'PHYSICS':
+                if set(data) != {'steps', 'preUs', 'solveUs', 'postUs'} or not data['steps']:
+                    raise ValueError('物理步记录不完整')
+                windows[-1][kind] = data
+                continue
             if kind == 'PACE':
                 check_pace(data, windows[-1], windows[-2].get(kind) if len(windows) > 1 else None)
                 windows[-1][kind] = data
@@ -136,6 +141,10 @@ def summary(lines):
     selected = [('中位', base), ('最慢', worst)] if len(ranked) > 1 else [('唯一可比较', worst)]
     for label, w in selected:
         out.append(f"{label}窗口 {w['start']}～{w['end'] - 1}，平均 {w['TIMING']['totalUs']/1000:.2f} ms")
+    physics = worst.get('PHYSICS')
+    if physics:
+        out.append(f"最慢窗口共 {physics['steps']} 次同步物理步，每步平均准备 {physics['preUs']/1000:.2f} ms、"
+                   f"求解 {physics['solveUs']/1000:.2f} ms、位置回写 {physics['postUs']/1000:.2f} ms（已计入物理耗时）")
     # A fine phase is part of its parent. Never add the two levels together.
     for key, labels in [('TIMING', TOTALS), ('PHASES', PHASES)]:
         if key not in worst:

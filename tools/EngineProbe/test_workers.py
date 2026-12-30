@@ -86,6 +86,13 @@ class WorkerHooks(TestCase):
         self.assertEqual(run('standard'), '')
         for elastic in ('0', '1'):
             run('capture', CLASSIFY='1', ELASTIC=elastic)
+            run('capture', CHECK_ASSIST='1', ELASTIC=elastic)
+            run('check3-off', CAPTURE_ASSIST='1', ELASTIC=elastic)
+            both = dict(CAPTURE_ASSIST='1', CHECK_ASSIST='1', ELASTIC=elastic)
+            self.assertIn('BARRIER assist checksum=1 capture=1', run('capture3', **both))
+            run('check3', **both)
+            run('check3', CHECK_ASSIST='1', ELASTIC=elastic)
+            run('capture3', CAPTURE_ASSIST='1', ELASTIC=elastic)
             run('classify', CLASSIFY='1', ELASTIC=elastic)
             run('classify3', CLASSIFY='1', ELASTIC=elastic)
             run('cells3', TILE_BALANCE='1', ELASTIC=elastic)
@@ -93,6 +100,9 @@ class WorkerHooks(TestCase):
                 run(mode, CLASSIFY='1', ELASTIC=elastic)
         run('cells3-off', CLASSIFY='1', ELASTIC='1')
         run('cells4', TILE_BALANCE='1', ELASTIC='1')
+        run('check3-off', ELASTIC='1')
+        run('check4', CHECK_ASSIST='1', ELASTIC='1')
+        run('capture4', CAPTURE_ASSIST='1', ELASTIC='1')
         run('classify-off', CLASSIFY='0', ELASTIC='1')
         run('classify3-off', CLASSIFY='0', ELASTIC='1')
         run('classify2', CLASSIFY='1', ELASTIC='1')
@@ -235,14 +245,60 @@ namespace TABMP {
                 if (done != prior + 5 || calls != 3) throw new Exception("Owner leaked into later generation");
                 return;
             }
-            if (args[0].StartsWith("classify") || args[0].StartsWith("routes") || args[0].StartsWith("cells")) {
+            if (args[0] == "capture3" || args[0] == "capture4") {
+                int workers = args[0] == "capture3" ? 3 : 4;
+                Thread owner = Thread.CurrentThread;
+                var phase = TilePhase.WaitPhase.Capture;
+                for (int round = 0; round < 5; round++) {
+                    ReplayClock.Optimize = round != 3;
+                    int count = round == 2 ? 7 : 8;
+                    bool enabled = workers == 3 && count >= 8 && ReplayClock.Optimize;
+                    bool fail = enabled && round == 1;
+                    var blocks = new int[count];
+                    int assisted = 0, writes = 0;
+                    using var ready = new CountdownEvent(workers);
+                    using var release = new ManualResetEventSlim(false);
+                    try {
+                        TilePhase.ParallelFor(count, i => {
+                            if (Interlocked.Increment(ref blocks[i]) != 1)
+                                throw new Exception("Duplicate visual job");
+                            if (Thread.CurrentThread == owner) {
+                                if (!enabled || writes != 1 || i < workers)
+                                    throw new Exception("Owner claimed too early");
+                                assisted++;
+                                release.Set();
+                                if (fail) throw new ApplicationException("visual");
+                            } else if (i < workers) {
+                                // Hold the first job on each worker so the owner
+                                // always has a remaining block after writing.
+                                ready.Signal();
+                                if (!release.Wait(5000)) throw new Exception("Workers stuck");
+                            }
+                        }, workers, phase, captureOwner: () => {
+                            if (!ready.Wait(5000)) throw new Exception("Workers missed overlap");
+                            writes++;
+                            if (!enabled) release.Set();
+                        });
+                        if (fail) throw new Exception("Visual failure swallowed");
+                    } catch (InvalidOperationException e) when (fail && e.InnerException?.Message == "visual") {}
+                    if (writes != 1 || (assisted > 0) != enabled) throw new Exception("Incorrect owner work");
+                    foreach (int n in blocks) if (n != 1) throw new Exception("Unfinished visual job");
+                }
+                TilePhase.ParallelFor(17, i => {
+                    if (Thread.CurrentThread == owner) throw new Exception("Assisted without overlap");
+                }, workers, phase);
+                return;
+            }
+            if (args[0].StartsWith("classify") || args[0].StartsWith("routes") ||
+                args[0].StartsWith("cells") || args[0].StartsWith("check")) {
                 bool routes = args[0].StartsWith("routes");
                 bool cells = args[0].StartsWith("cells");
+                bool check = args[0].StartsWith("check");
                 int workers = args[0].Contains("3") ? 3 : args[0].Contains("2") ? 2 : 4;
                 bool enabled = routes ? workers == 3 : cells ? args[0] == "cells3" :
-                    args[0] == "classify" || args[0] == "classify3";
+                    check ? args[0] == "check3" : args[0] == "classify" || args[0] == "classify3";
                 var selected = routes ? TilePhase.WaitPhase.Routes :
-                    cells ? TilePhase.WaitPhase.Cells : TilePhase.WaitPhase.Classify;
+                    cells ? TilePhase.WaitPhase.Cells : check ? TilePhase.WaitPhase.Checksum : TilePhase.WaitPhase.Classify;
                 int threshold = routes || cells ? 4 : 8;
                 Thread owner = Thread.CurrentThread;
                 for (int round = 0; round < 200; round++) {

@@ -54,6 +54,8 @@ class ChecksumPass(TestCase):
             prepare_checksum.apply(root)
             self.assertEqual(prepare_checksum._job(path.read_text(), '_fillChunk'), old_fill)
             self.assertEqual(prepare_checksum._job(driver.read_text(), '_classify'), old_pass)
+            self.assertIn('ShortCheck.Stripe > 0 ? TilePhase.WaitPhase.Checksum : TilePhase.WaitPhase.Default',
+                          path.read_text())
             # Save validation may bypass publication after building a snapshot.
             # All hash computation and the entire tick history stay unchanged.
             prepared = path.read_text().split('Array.Sort(array, 0, num, _byId);')[1]
@@ -140,11 +142,17 @@ static class SimContext {
 }
 static class TilePhase {
     public const int Threads = 4;
-    public enum WaitPhase { Default, Classify }
+    public enum WaitPhase { Default, Classify, Checksum }
+    public static int BalancedScans;
     public static Action After;
     public static void ParallelFor(int count, Action<int> job, int threads, WaitPhase phase = WaitPhase.Default) {
         if (phase == WaitPhase.Classify && (!Checksum.ShortCheck.ReadPlain || !ReplayClock.Optimize))
             throw new InvalidOperationException();
+        if (phase == WaitPhase.Checksum) {
+            if (!Checksum.ShortCheck.Enabled || !Checksum.ShortCheck.ReadPlain || Checksum.ShortCheck.Stripe <= 0)
+                throw new InvalidOperationException("Unbalanced checksum assistance");
+            BalancedScans++;
+        }
         Parallel.For(0, count, job);
         var once = After;
         After = null;
@@ -173,6 +181,8 @@ static class Driver {
     static void Compare(List<DXEntity> list, bool reuse) {
         Engine.All = list;
         long hits = Checksum.ShortCheck.Hits, fallback = Checksum.ShortCheck.Fallback;
+        long packed = Checksum.ShortCheck.Packed;
+        int scans = TilePhase.BalancedScans;
         InTick = true;
         var actual = Checksum.Take(SimContext.Tick);
         var rows = actual.Rows;
@@ -183,6 +193,7 @@ static class Driver {
         bool active = Environment.GetEnvironmentVariable("TABMP_PROBE_SHORT_CHECK") == "1" && ReplayClock.Optimize;
         Check(Checksum.ShortCheck.Hits == hits + (active && reuse ? 1 : 0));
         Check(Checksum.ShortCheck.Fallback == fallback + (active && !reuse ? 1 : 0));
+        Check(TilePhase.BalancedScans - scans == Checksum.ShortCheck.Packed - packed);
     }
     static void Main() {
         var list = Enumerable.Range(0, 68001).Select(i => new DXEntity { ID = (ulong)i }).ToList();

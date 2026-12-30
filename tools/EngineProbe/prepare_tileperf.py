@@ -98,8 +98,14 @@ def apply(lab):
 		// Explicit reverse and shuffle diagnostics also run on one worker.
 		_colonistJob = !near && count > 1 && ReplayClock.Optimize && IsColonist != null
 			? FindColonistJob(count, residents, ref jobs) : -1;''')
-    p = _replace(p, 'ParallelFor(count, _tileJob, threads, near ?',
-                 'ParallelFor(jobs, _tileJob, threads, near ?')
+    p = _replace(p, 'ParallelFor(count, _tileJob, threads, near ?', '''if (!near && ReplayClock.Optimize && BalanceTiles && residents != null &&
+			jobs >= 4 && jobs <= UnitCosts.Limit && UnitCosts.Enabled)
+		{
+			UnitCosts.Schedule(jobs);
+			ParallelFor(jobs, UnitCosts.Measured, threads, WaitPhase.Shared);
+		}
+		else ParallelFor(jobs, _tileJob, threads, near ?''')
+    p = _replace(p, 'private static int _colonistJob;', 'private static int _colonistJob;\n' + UNIT_COSTS)
 
     # All jobs in a worker generation are complete before the coordinator
     # drains the lists. Keep a worker-local diagnostic count even on failure.
@@ -121,6 +127,75 @@ def apply(lab):
 
     driver.write_text(d, encoding='utf-8')
     phase.write_text(p, encoding='utf-8')
+
+
+UNIT_COSTS = '''
+	// Reorder only independent jobs in an already compacted colour. The
+	// owner of a resident group still processes its members by original
+	// rank. Timing never enters entity order, ID assignment or commit.
+	private static class UnitCosts
+	{
+		internal const int Limit = 96;
+		internal static readonly bool Enabled =
+			Environment.GetEnvironmentVariable("TABMP_PROBE_UNIT_COSTS") == "1";
+		internal static readonly Action<int> Measured = Run;
+		private static readonly long[] history = new long[2 * 4096];
+		private static readonly long[] weights = new long[Limit];
+		private static bool reported;
+
+		// The resident job has its own history, even if its representative
+		// moves to the front or the same tile becomes independent later.
+		private static int Key(int rank, bool group) => _run[rank].Key + (group ? 4096 : 0);
+
+		internal static void Schedule(int jobs)
+		{
+			if (!reported)
+			{
+				reported = true;
+				Log.Info("UNIT COSTS enabled");
+			}
+			int group = _colonistJob < 0 ? -1 : _runOrder[_colonistJob];
+			for (int i = 0; i < jobs; ++i)
+			{
+				int rank = _runOrder[i];
+				long weight = history[Key(rank, rank == group)];
+				if (weight == 0)
+				{
+					// Cold estimate: one microsecond per entity. Use the
+					// combined count for a serial resident job.
+					int count = _run[rank].Count;
+					if (rank == group)
+						for (int j = 0; j < _t; ++j)
+							if (j != rank && _run[j].HasColonist) count += _run[j].Count;
+					weight = count * Stopwatch.Frequency / 1000000;
+				}
+				int place = i;
+				while (place > 0 && weights[place - 1] < weight)
+				{
+					_runOrder[place] = _runOrder[place - 1];
+					weights[place] = weights[place - 1];
+					--place;
+				}
+				_runOrder[place] = rank;
+				weights[place] = weight;
+			}
+			if (group >= 0) _colonistJob = Array.IndexOf(_runOrder, group, 0, jobs);
+		}
+
+		private static void Run(int i)
+		{
+			int key = Key(_runOrder[i], i == _colonistJob);
+			long start = Stopwatch.GetTimestamp();
+			_tileJob(i);
+			long elapsed = Stopwatch.GetTimestamp() - start;
+			// Unique tile keys in this colour, followed by the normal
+			// publication barrier. Limit the effect of an isolated stall.
+			long previous = history[key];
+			history[key] = previous == 0 ? elapsed :
+				previous + (Math.Min(elapsed, 3 * previous) - previous) / 4;
+		}
+	}
+'''
 
 
 COLONIST_TILES = '''internal static Func<DXEntity, bool> IsColonist;

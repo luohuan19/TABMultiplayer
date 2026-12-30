@@ -59,11 +59,12 @@ def apply(lab):
             'Action<DXEntity> update, int threads, bool near = false)')
     replace('ParallelFor(count, _tileJob, threads);',
             'ParallelFor(count, _tileJob, threads, near ? WaitPhase.Near : WaitPhase.Shared);')
-    replace('_next = 0;', '''// Only independent classifier and cell reads, and private
-		// finders can borrow the coordinator. No gameplay callbacks.
+    replace('_next = 0;', '''// Only independent reads and private finders can borrow
+		// the coordinator here. No gameplay callbacks.
 		// Reserve block zero before allowing any worker to claim a block.
 		bool assist = ReplayClock.Optimize && (
 			(phase == WaitPhase.Classify && count >= 8 && _assistClassify) ||
+			(phase == WaitPhase.Checksum && count >= 8 && _assistChecksum) ||
 			(phase == WaitPhase.Cells && count >= 4 && BalanceTiles) ||
 			(phase == WaitPhase.Routes && count >= 4 && _workers.Length == 3));
 		_next = assist ? 1 : 0;''')
@@ -89,7 +90,18 @@ def apply(lab):
 			// The publisher owns both streams. Its work is independent of
 			// every visual block, and must not escape a live worker generation.
 			if (timing != null) assistStart = Stopwatch.GetTimestamp();
-			try { captureOwner(); }
+			try
+			{
+				captureOwner();
+				// Let workers start at block zero while the owner writes
+				// motion and grid data. Then claim only unstarted blocks.
+				if (authority && _assistCapture && count >= 8)
+				{
+					int block;
+					while ((block = Interlocked.Increment(ref _next) - 1) < count)
+						body(block);
+				}
+			}
 			catch (Exception ex) { coordinatorFailure = ex; }
 			if (timing != null) assistEnd = Stopwatch.GetTimestamp();
 		}
@@ -142,8 +154,8 @@ def apply(lab):
 
 
 TIMING = r'''private static long _spinTicks = Stopwatch.Frequency / 2000;
-	public enum WaitPhase { Default, Shared, Near, Capture, Classify, Routes, Cells }
-	private static bool _assistClassify;
+	public enum WaitPhase { Default, Shared, Near, Capture, Classify, Routes, Cells, Checksum }
+	private static bool _assistClassify, _assistChecksum, _assistCapture;
 	internal static bool BalanceTiles { get; private set; }
 	private static long _coordinatorTicks, _nearCoordinatorTicks, _sharedCoordinatorTicks;
 	private static long _captureSpinTicks, _roundSpinTicks;
@@ -206,6 +218,10 @@ TIMING = r'''private static long _spinTicks = Stopwatch.Frequency / 2000;
 			throw new InvalidOperationException("Invalid TABMP_PROBE_ELASTIC");
 		_elastic = elastic == "1";
 		_assistClassify = (n == 3 || n == 4) && Environment.GetEnvironmentVariable("TABMP_PROBE_CLASSIFY") == "1";
+		_assistChecksum = n == 3 && Environment.GetEnvironmentVariable("TABMP_PROBE_CHECK_ASSIST") == "1";
+		_assistCapture = n == 3 && Environment.GetEnvironmentVariable("TABMP_PROBE_CAPTURE_ASSIST") == "1";
+		if (_assistChecksum || _assistCapture)
+			Log.Info($"BARRIER assist checksum={(_assistChecksum ? 1 : 0)} capture={(_assistCapture ? 1 : 0)}");
 		BalanceTiles = n == 3 && Environment.GetEnvironmentVariable("TABMP_PROBE_TILE_BALANCE") == "1";
 		string measure = Environment.GetEnvironmentVariable("TABMP_PROBE_BARRIER");
 		if (!string.IsNullOrEmpty(measure) && measure != "1" && measure != "0")

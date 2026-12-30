@@ -40,6 +40,18 @@ class SceneryHooks(TestCase):
         self.assertIn('if (_eventOnUpdateEnt(e) != null)', engine)
         self.assertIn('parallel scenery cached=', self.profiler.read_text())
 
+    def test_merge_is_private_and_has_one_successful_drain(self):
+        prepare_localperf.apply(self.lab)
+        driver = self.driver.read_text()
+        self.assertIn('ReuseLocalBuffers && ReplayClock.Optimize', driver)
+        self.assertIn('Append(_shared, source, count);', driver)
+        self.assertNotIn('Append(ents,', driver)
+        start = driver.index('if (reuseLocalBuffers && num2 >= 32)')
+        body = driver[start:driver.index('continue;', start)]
+        self.assertLess(body.index('if (!SharedMerge.TryAppend'), body.index('_shared.AddRange(run)'))
+        self.assertEqual(body.count('Array.Clear(array, 0, num2)'), 1)
+        self.assertLess(body.index('_shared.AddRange(run)'), body.index('Array.Clear('))
+
     def test_failed_patch_does_not_change_other_files(self):
         before = (self.engine.read_bytes(), self.driver.read_bytes())
         self.profiler.write_text('')
@@ -63,10 +75,16 @@ class SceneryHooks(TestCase):
         (project / 'Test.csproj').write_text(
             '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
             '<OutputType>Exe</OutputType><NuGetAudit>false</NuGetAudit></PropertyGroup></Project>')
+        # .NET 8 exercises the regular fallback. Test the CLR 4 implementation
+        # on its matching field layout too, plus a deliberately missing field.
+        gate = 'Environment.Version.Major != 4 || type.Assembly.GetName().Name != "mscorlib"'
+        self.assertIn(gate, classifier)
+        classifier = classifier.replace(gate, 'Mode == "runtime" && (' + gate + ')').replace(
+            'type.GetField("_items", flags)', 'type.GetField(Mode == "missing" ? "_missing" : "_items", flags)')
         (project / 'Test.cs').write_text(HARNESS.replace('// PLAIN', plain).replace('// PASS', classifier + merge)
                                         .replace('// CHECKSUM', row + fill))
-        for flag in ('0', '1'):
-            env = dict(os.environ, TABMP_PROBE_LOCAL_MERGE=flag)
+        for flag, mode in (('0', 'runtime'), ('1', 'runtime'), ('1', 'missing'), ('1', 'bulk')):
+            env = dict(os.environ, TABMP_PROBE_LOCAL_MERGE=flag, TEST_MERGE=mode)
             subprocess.run(['dotnet', 'run', '--configuration', 'Release'], cwd=project,
                            env=env, check=True, timeout=90)
 
@@ -130,7 +148,40 @@ class Driver {
     static void Run(List<DXEntity> world) {
         local.Clear(); _shared.Clear(); LocalPassParallel(world, world.Count);
     }
+    static string Mode => Environment.GetEnvironmentVariable("TEST_MERGE");
+    static void CheckMerge() {
+        var original = _shared;
+        _shared = new List<DXEntity>(4) { new Army() };
+        var chunk = new DXEntity[] { new Army(), new Army(), new Army(), new Army() };
+        var first = _shared[0];
+        var iterator = _shared.GetEnumerator();
+        Check(!SharedMerge.TryAppend(chunk, 4)); // insufficient capacity
+        Check(_shared.Count == 1 && _shared[0] == first && iterator.MoveNext());
+        bool bulk = Mode == "bulk";
+        Check(SharedMerge.TryAppend(chunk, 3) == bulk);
+        if (bulk) {
+            Check(_shared.Count == 4 && _shared[0] == first && _shared.Skip(1).SequenceEqual(chunk.Take(3)));
+            bool invalidated = false;
+            try { iterator.MoveNext(); } catch (InvalidOperationException) { invalidated = true; }
+            Check(invalidated);
+            _shared.Clear();
+            // Invalid input must propagate. Never retry after a partial write.
+            bool failed = false;
+            try { SharedMerge.TryAppend(Array.Empty<DXEntity>(), 1); }
+            catch (ArgumentException) { failed = true; }
+            Check(failed && _shared.Count == 0);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int k = 0; k < 1024; k++) {
+                _shared.Clear();
+                Check(SharedMerge.TryAppend(chunk, chunk.Length));
+            }
+            Check(GC.GetAllocatedBytesForCurrentThread() == before);
+            Check(_shared.SequenceEqual(chunk));
+        } else Check(_shared.Count == 1 && _shared[0] == first && !iterator.MoveNext());
+        _shared = original;
+    }
     static void Main() {
+        CheckMerge();
         var list = Enumerable.Range(0, 4130).Select(i => new DXEntity { Height = i }).ToList();
         Run(list);
         Check(_plainTypes == null && list[4100].LastH == 4100);
@@ -198,10 +249,11 @@ class Driver {
             Check(_chunkShared.All(chunk => chunk.All(e => e == null)));
             Check(_chunkLocal.All(chunk => chunk.All(e => e == null)));
         }
-        // A replacement array invalidates a cached range of identical length.
+        // Growth uses AddRange and caches its segment. A warmed bulk merge
+        // ignores stale segments and reads the current worker array directly.
         _chunkShared[3] = null;
         Run(wave);
-        if (reuse) Check(!ReferenceEquals(fullRun, _sharedRuns[3]));
+        if (reuse) Check(ReferenceEquals(fullRun, _sharedRuns[3]) == (Mode == "bulk"));
         Check(_shared.SequenceEqual(wave.Where(e => e is Army && e.ID != 99)));
     }
 }

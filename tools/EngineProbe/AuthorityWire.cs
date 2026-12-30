@@ -31,6 +31,7 @@ internal static class AuthorityWire
     const int Magic = 0x02424154; // TAB, experiment 2
     internal const byte DisplayAlive = 7; // 6 is NativeSocial.Message
     const byte TimedInput = 8;
+    internal const byte LeaveSeat = 9;
     const int MaxQueuedMs = 600000;
     static readonly Stopwatch inputClock = Stopwatch.StartNew();
     const byte Input = 1, Verified = 2, VerifiedWithEcho = 3, VoteAlive = 4, Finished = 5;
@@ -40,6 +41,7 @@ internal static class AuthorityWire
     const long PauseHeader = long.MinValue + 3;
     const long EndHeader = long.MinValue + 4;
     const long ManualPauseHeader = long.MinValue + 6; // +5 is NativeSocial.Header
+    internal const long LeaveHeader = long.MinValue + 7;
     const long CandidatesHeader = long.MinValue + 1;
     // During one 10 s read timeout, allow five 2 s heartbeats plus
     // immediate progress updates while the other five seats vote.
@@ -97,12 +99,13 @@ internal static class AuthorityWire
     }
 
     internal static Guid JoinSeat(Stream stream, Guid ticket, ulong seed, byte[] start, long ticks,
-                                  int slot, int players, Action lobbyReturn = null)
+                                  int slot, int players, Action lobbyReturn = null,
+                                  Action lateJoin = null, Action releasable = null)
     {
         if (start == null) throw new InvalidDataException("Missing starting world");
         Guid key = RoomProbe.Authenticate(stream, ticket, slot, players, ticks,
             typeof(AuthorityWire).Module.ModuleVersionId, seed, start, 10000,
-            returning: lobbyReturn != null, lobbyReturn: lobbyReturn);
+            returning: lobbyReturn != null, lobbyReturn: lobbyReturn, lateJoin: lateJoin, releasable: releasable);
         stream.ReadTimeout = stream.WriteTimeout = 10000;
         return key;
     }
@@ -119,7 +122,7 @@ internal static class AuthorityWire
         internal Peer Generation;
         NativeReturns returns;
         Guid[] lobbyKeys;
-        bool lobbyReturn, recall;
+        bool lobbyReturn, recall, lateJoin;
         byte[] hello, nonce, world;
         ulong seed;
         Guid ticket, module;
@@ -166,7 +169,9 @@ internal static class AuthorityWire
             if (lobbyReturn && (lobbyKeys == null || lobbyKeys[Index] == Guid.Empty))
                 throw new InvalidDataException("No previous admission");
             ticket = lobbyReturn ? lobbyKeys[Index] :
-                returns == null ? tickets[Index] : returns.Select(Index, Joining, out Generation, out Returning);
+                returns == null ? tickets[Index] : returns.Select(Index, Joining, out Generation, out Returning, out lateJoin);
+            if (ticket == Guid.Empty || (lateJoin && recall))
+                throw new InvalidDataException("Unavailable guest seat");
             if (recall && !lobbyReturn && !Returning)
                 throw new InvalidDataException("Seat still connected");
             players = r.ReadInt32();
@@ -181,7 +186,7 @@ internal static class AuthorityWire
 
         internal Guid RecoveryKey => RoomProbe.RecoveryKey(ticket, hello, nonce, seed, world);
 
-        internal bool Confirm(Peer[] peers, long limit, long remainingMs, bool reconnect = false)
+        internal bool Confirm(Peer[] peers, long limit, long remainingMs, bool reconnect = false, bool openLobby = false)
         {
             var stream = Socket.GetStream();
             byte[] proof = Exact(new BinaryReader(stream), RoomProbe.MacSize);
@@ -196,7 +201,7 @@ internal static class AuthorityWire
             else if (returns != null && recall && !Joining && Returning && !Generation.Ending &&
                      Generation.Reconnecting && Generation.Failure == null)
                 status = RoomProbe.Status.Releasing;
-            else if (returns != null ? !returns.Available(Index, Generation, Returning) :
+            else if (returns != null ? !returns.Available(Index, Generation, Returning, ticket) :
                 reconnect ? (!Joining || peers[Index]?.Failure != null) : peers[Index] != null) status = RoomProbe.Status.Occupied;
             // A guest stays assigned even after a lobby disconnect. Only
             // that process's persisted return credential can reclaim it.
@@ -205,14 +210,20 @@ internal static class AuthorityWire
                      Index != 0 && lobbyKeys[Index] != Guid.Empty)) status = RoomProbe.Status.Occupied;
             else if (!Joining && remainingMs < RoomProbe.MinLoadMs) status = RoomProbe.Status.TooLate;
             bool reserved = Joining && Returning && status == RoomProbe.Status.Ready &&
-                            returns.BeginConfirmation(Index, Generation, Socket);
+                            returns.BeginConfirmation(Index, Generation, Socket, ticket);
             if (Joining && Returning && status == RoomProbe.Status.Ready && !reserved)
                 status = RoomProbe.Status.Occupied;
             try
             {
                 var w = new BinaryWriter(stream);
-                var result = Joining && lobbyReturn && status == RoomProbe.Status.Ready ?
-                    RoomProbe.Status.LobbyReturn : status;
+                var result = status;
+                if (Joining && status == RoomProbe.Status.Ready)
+                {
+                    bool guest = Index > 0 && (openLobby || (Returning && returns.DropIn));
+                    result = lateJoin ? RoomProbe.Status.LateJoin :
+                        lobbyReturn ? (guest ? RoomProbe.Status.GuestLobbyReturn : RoomProbe.Status.LobbyReturn) :
+                        guest ? RoomProbe.Status.Guest : RoomProbe.Status.Ready;
+                }
                 w.Write((int)result);
                 w.Write(RoomProbe.Mac(ticket, RoomProbe.Step.Result, hello, nonce, seed, world, result));
             }
@@ -232,7 +243,7 @@ internal static class AuthorityWire
                                    long limit, Action<int> admitted, int timeoutMs = RoomMs,
                                    bool recover = false, CancellationToken? listening = null,
                                    Action checkLobby = null, Action hostLeft = null, bool native = false,
-                                   NativeReturns returns = null, Action<int> guestLeft = null)
+                                   NativeReturns returns = null, Action<int> guestLeft = null, Func<bool, bool> startEarly = null)
     {
         const int maxPending = MaxPlayers * 4;
         var pending = new List<Greeting>(maxPending);
@@ -242,6 +253,9 @@ internal static class AuthorityWire
         {
             bool reconnect = listening.HasValue;
             Guid[] lobbyKeys = native && recover && !reconnect ? new Guid[peers.Length] : null;
+            if (startEarly != null && lobbyKeys == null)
+                throw new InvalidOperationException("Early start requires a recoverable native lobby");
+            long? drainUntil = null;
             // No reader or game tick has started. Release only the dead
             // socket, retaining the original assignment for a fresh process.
             void ReleaseDisconnected()
@@ -260,10 +274,30 @@ internal static class AuthorityWire
             }
             while (count < peers.Length && listening?.IsCancellationRequested != true)
             {
-                if (!reconnect && clock.ElapsedMilliseconds >= timeoutMs) throw new TimeoutException("Room expired");
-                if (!reconnect) checkLobby?.Invoke();
-                ReleaseDisconnected();
-                while (pending.Count < maxPending && listener.Pending())
+                if (!reconnect && !drainUntil.HasValue)
+                {
+                    if (clock.ElapsedMilliseconds >= timeoutMs) throw new TimeoutException("Room expired");
+                    checkLobby?.Invoke();
+                    ReleaseDisconnected();
+                    // The host has committed the start. Let already accepted
+                    // greetings finish the lobby handshake, including guests
+                    // currently waiting for their challenge to cross the wire.
+                    // Stop accepting new sockets here: the same listener will
+                    // serve its backlog as live admissions. A silent client
+                    // cannot hold the host for the full greeting timeout.
+                    if (startEarly != null && startEarly(peers[0] != null) && peers[0] != null)
+                        drainUntil = clock.ElapsedMilliseconds + 1500;
+                }
+                if (drainUntil.HasValue && (pending.Count == 0 || clock.ElapsedMilliseconds >= drainUntil.Value))
+                {
+                    // A disconnected lobby guest retains their personal
+                    // credential. Only a never-admitted slot is unassigned.
+                    for (int j = 1; j < peers.Length; ++j)
+                        if (peers[j] == null)
+                            peers[j] = Peer.Offline((byte)(j + 1), limit, peers.Length, tickets[j], lobbyKeys[j]);
+                    return;
+                }
+                while (!drainUntil.HasValue && pending.Count < maxPending && listener.Pending())
                 {
                     var socket = listener.AcceptTcpClient();
                     try { pending.Add(new Greeting(socket, clock.ElapsedMilliseconds)); }
@@ -283,7 +317,8 @@ internal static class AuthorityWire
                                 entry.Challenge(tickets, seed, initial, returns, lobbyKeys);
                                 continue;
                             }
-                            accepted = entry.Confirm(peers, limit, reconnect ? RoomMs : timeoutMs - clock.ElapsedMilliseconds, reconnect);
+                            accepted = entry.Confirm(peers, limit, reconnect || drainUntil.HasValue ? RoomMs : timeoutMs - clock.ElapsedMilliseconds,
+                                                     reconnect, openLobby: startEarly != null);
                         }
                     }
                     catch (Exception e) when (e is IOException || e is InvalidDataException || e is SocketException)
@@ -313,7 +348,7 @@ internal static class AuthorityWire
                     count++;
                     if (count == peers.Length)
                     {
-                        ReleaseDisconnected();
+                        if (!drainUntil.HasValue) ReleaseDisconnected();
                         if (count == peers.Length) break;
                     }
                 }
@@ -538,7 +573,7 @@ internal static class AuthorityWire
                                             Action<int, int, int, uint> voteWait = null, Action<byte[]> offer = null,
                                             Action<uint> saving = null, Action<uint> paused = null, bool allowFinish = false,
                                             NativeSocial.Inbox social = null, bool native = false,
-                                            Action<uint> manualPause = null)
+                                            Action<uint> manualPause = null, Action leave = null)
     {
         long header = r.ReadInt64();
         while (header < 0)
@@ -551,6 +586,14 @@ internal static class AuthorityWire
                 offer(candidates);
                 header = r.ReadInt64();
                 break;
+            }
+            if (header == LeaveHeader)
+            {
+                if (!room || !native || tick <= 0 || leave == null)
+                    throw new InvalidDataException("Unexpected seat release");
+                leave();
+                hash = 0;
+                return null;
             }
             if (header == EndHeader)
             {
@@ -682,12 +725,16 @@ internal static class AuthorityWire
         internal bool Native => nativeSizes != null;
         internal readonly NativeSocial.Source Social;
         const long SocialTick = -2;
+        const long LeaveTick = -3;
         int socialQueued;
         internal bool Ending => Interlocked.Read(ref finishing) != 0 || Interlocked.Read(ref published) == limit - 1;
         readonly TcpClient socket;
         readonly Stream stream;
         internal readonly Guid RecoveryKey;
         internal readonly Guid LobbyCredential;
+        internal readonly Guid UnassignedTicket;
+        internal volatile bool Vacant;
+        internal Action<int, Peer> ReleaseGuest;
         internal bool Reconnecting => (stream as ResumeStream)?.Recovering == true;
         internal int Recoveries => (stream as ResumeStream)?.Restored ?? 0;
         internal bool Reconnect(TcpClient replacement) =>
@@ -719,6 +766,27 @@ internal static class AuthorityWire
             }
         }
 
+        // Offline slots follow the same failed-peer path as a dropped
+        // connection. They never have a socket, reader, writer or fake ACK.
+        internal static Peer Offline(byte player, long ticks, int players, Guid ticket, Guid credential) =>
+            new Peer(player, ticks, players, ticket, credential);
+
+        Peer(byte player, long ticks, int players, Guid ticket, Guid credential)
+        {
+            if (player <= 1 || player > players || ticket == Guid.Empty)
+                throw new InvalidDataException("Invalid offline guest");
+            room = true;
+            slot = player;
+            this.players = players;
+            limit = Bound(ticks);
+            nativeSizes = Array.Empty<int>();
+            heartbeats = new BlockingCollection<uint>(NativeVoteWindow);
+            LobbyCredential = credential;
+            UnassignedTicket = credential == Guid.Empty ? ticket : Guid.Empty;
+            Vacant = credential == Guid.Empty;
+            failure = credential == Guid.Empty ? "Vacant guest" : "Lobby guest offline";
+        }
+
         internal Peer(TcpClient client, byte player, long ticks, bool room = false, int players = MaxPlayers,
                       Guid recoveryKey = default, bool native = false, Guid lobbyCredential = default)
         {
@@ -743,6 +811,7 @@ internal static class AuthorityWire
 
         internal void Start()
         {
+            if (socket == null) return;
             new Thread(() => Run(Read)) { IsBackground = true }.Start();
             new Thread(() => Run(Write)) { IsBackground = true }.Start();
         }
@@ -784,6 +853,17 @@ internal static class AuthorityWire
             {
                 byte message = r.ReadByte();
                 if (ReturnExpired()) return;
+                if (message == LeaveSeat)
+                {
+                    // A normal network interruption never releases the slot.
+                    // Finish any queued frames before acknowledging departure.
+                    if (slot <= 1 || !room || !Native || ReleaseGuest == null || VerifiedTick < 0)
+                        throw new InvalidDataException("Unexpected guest departure");
+                    if (Ending) continue; // A natural end still needs its ordinary final receipt.
+                    if (!QueueFrame(BitConverter.GetBytes(LeaveHeader), true, LeaveTick))
+                        throw new InvalidDataException("Frame queue full");
+                    return;
+                }
                 if (message == DisplayAlive && Native && room)
                 {
                     long latest = Interlocked.Read(ref published);
@@ -890,6 +970,11 @@ internal static class AuthorityWire
                 if (Failure != null) return;
                 if (Native && stream is ResumeStream link) link.WritePacket(frame.Data, frame.Tick);
                 else stream.Write(frame.Data, 0, frame.Data.Length);
+                if (frame.Tick == LeaveTick)
+                {
+                    ReleaseGuest(slot - 1, this);
+                    return;
+                }
                 if (frame.Tick == SocialTick) Volatile.Write(ref socialQueued, 0);
                 // A concurrently queued reply can no longer be read after
                 // the client has received the final authoritative frame.
@@ -936,6 +1021,16 @@ internal static class AuthorityWire
         }
 
         internal void RejectMayorVote() => Fail("Invalid mayor vote");
+        internal void GuestDeparted()
+        {
+            lock (inputGate)
+            {
+                Fail("Guest left the room");
+                // Any later admission belongs to a new person, including
+                // when their first checkpoint fails and they have to retry.
+                lastRequest = 0;
+            }
+        }
 
         internal void ExpireStart()
         {
@@ -1107,7 +1202,7 @@ internal static class AuthorityWire
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            if (Interlocked.Exchange(ref disposed, 1) != 0 || socket == null) return;
             frames.CompleteAdding();
             while (frames.TryTake(out _)) { }
             socket.Close();

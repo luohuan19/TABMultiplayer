@@ -19,7 +19,8 @@ internal sealed class NativeRecall
     static readonly string[] Files = { "header.txt", "session.zxsav", "session.zxcheck", "start.bin", "grid.bin" };
     static NativeRecall current;
     internal static bool IsReturn => current != null && current.parent != Guid.Empty;
-    internal static bool Enabled => Environment.GetEnvironmentVariable("TABMP_NATIVE_ROOM") != "0";
+    internal static bool Embedded { get; set; }
+    internal static bool Enabled => Embedded || Environment.GetEnvironmentVariable("TABMP_NATIVE_ROOM") != "0";
 
     Guid module, generation, parent, host;
     byte[] digests;
@@ -215,6 +216,12 @@ internal sealed class NativeRecall
             // A clean finish can race the update lock or a launcher exit.
             // Never offer a completed run, or one whose start files are gone.
             Check(!File.Exists(Path.Combine(start, "verified.txt")));
+            string departure = Path.Combine(start, "left.txt");
+            if (File.Exists(departure))
+            {
+                using var input = new BinaryReader(Open(departure, 8));
+                Check(Encoding.ASCII.GetString(input.ReadBytes(8)) == "kept");
+            }
             long size = 0;
             for (int i = 0; i < Files.Length; ++i)
             {

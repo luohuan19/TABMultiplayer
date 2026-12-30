@@ -1396,10 +1396,11 @@ internal sealed partial class MainForm : Form
 		{
 		}
 		panel.Controls.Add(pictureBox);
-		int num = 120;
-		(string, string)[] array = new(string, string)[5]
+		int num = 116;
+		(string, string)[] array = new(string, string)[6]
 		{
 			("play", Txt.Play),
+			("cloud", Txt.CloudRoom),
 			("game", Txt.GameSetup),
 			("options", Txt.Options),
 			("diag", Txt.Diagnostics),
@@ -1414,7 +1415,7 @@ internal sealed partial class MainForm : Form
 			{
 				Text = "   " + item2,
 				Location = new Point(0, num),
-				Size = new Size(210, 44),
+				Size = new Size(210, 40),
 				FlatStyle = FlatStyle.Flat,
 				TextAlign = ContentAlignment.MiddleLeft,
 				ForeColor = Theme.Text,
@@ -1431,7 +1432,7 @@ internal sealed partial class MainForm : Form
 			};
 			panel.Controls.Add(button);
 			_nav[item] = button;
-			num += 46;
+			num += 41;
 		}
 		AddPreferences(panel);
 		panel.Controls.Add(Theme.L("TABMP " + TABMP.ModInfo.DisplayVersion, 22, 712, Theme.Small, Theme.Sub));
@@ -1449,6 +1450,7 @@ internal sealed partial class MainForm : Form
 		base.Controls.Add(_content);
 		base.Controls.Add(panel);
 		_pages["play"] = BuildPlay();
+		_pages["cloud"] = new Panel { BackColor = Theme.Bg };
 		_pages["game"] = BuildGameSetup();
 		ShiftUp(_pages["game"], 22);   // 0.14.8: no subtitle
 		_pages["options"] = BuildOptions();
@@ -1481,7 +1483,8 @@ internal sealed partial class MainForm : Form
 			}
 		};
 		_timer.Start();
-		base.FormClosing += delegate
+		// The cloud page can cancel closing while a game or transfer is active.
+		base.FormClosed += delegate
 		{
 			_timer.Dispose();
 			SaveSettings();
@@ -1571,6 +1574,7 @@ internal sealed partial class MainForm : Form
 	/// <summary>Shows a page and refreshes what it shows (firewall or lobby, game setup, runs).</summary>
 	private void Show(string key)
 	{
+		if (key == "cloud") OpenCloudRoom();
 		ActivePage = key;
 		foreach (KeyValuePair<string, Panel> page in _pages)
 		{
@@ -1908,7 +1912,7 @@ internal sealed partial class MainForm : Form
 		BuildRouteControls(panel, firstDirectControl);
 		Button cloudRoom = Theme.Btn(Txt.CloudRoom, 248, 18, 136, 30);
 		Theme.Tip.SetToolTip(cloudRoom, Txt.CloudRoomHint);
-		cloudRoom.Click += delegate { OpenCloudRoom(); };
+		cloudRoom.Click += delegate { Show("cloud"); };
 		panel.Controls.Add(cloudRoom);
 		return panel;
 		Panel Sub(string title, int y, int h)
@@ -1921,47 +1925,62 @@ internal sealed partial class MainForm : Form
 		}
 	}
 
-	/// <summary>The cloud client has its own Mod build and must run in a separate process.</summary>
+	// Only the optional WinForms UI is loaded here. The game's private
+	// launcher and its cloud Mod still run in their own process.
+	private Control _cloudPage;
+
 	private void OpenCloudRoom()
 	{
-		string directory = Path.Combine(_modDir, "CloudRoom");
-		string launcher = Path.Combine(directory, "JoinRoom.exe");
-		if (!File.Exists(launcher))
+		if (_cloudPage != null) return;
+		Panel page = _pages["cloud"];
+		string file = Path.GetFullPath(Path.Combine(_modDir, "CloudRoom", "JoinRoom.exe"));
+		string error = Txt.MissingCloudRoom;
+		if (File.Exists(file))
 		{
-			MessageBox.Show(this, Txt.MissingCloudRoom, Txt.CloudRoom, MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
-			return;
-		}
-		try
-		{
-			var start = new ProcessStartInfo(launcher)
+			try
 			{
-				WorkingDirectory = directory,
-				UseShellExecute = false
-			};
-			// Read the current selection on click. The About page can change it.
-			if (GameFolder.IsGameDir(_gameDir))
-			{
-				string path = GameFolder.Normalize(_gameDir);
-				if (path.EndsWith(":")) path += "\\.";
-				start.Arguments = "--game-dir \"" + path + "\"";
+				var plugin = Assembly.LoadFrom(file);
+				if (!string.Equals(plugin.Location, file, StringComparison.OrdinalIgnoreCase))
+					throw new InvalidOperationException(Txt.MissingCloudRoom);
+				Type type = plugin.GetType("CloudRoomPage", throwOnError: true);
+				var control = (Control)Activator.CreateInstance(type, this,
+					new Func<Dictionary<string, string>>(RoomPreferences), new Action<Control>(Theme.CloudControls));
+				control.Dock = DockStyle.Fill;
+				page.Controls.Clear();
+				page.Controls.Add(control);
+				_cloudPage = control;
+				return;
 			}
-			SaveSettings();
-			CloudOptions(start, _s, _info.SaveDir);
-			string map = string.Join(" · ", _gTheme.Text, _gDur.Text, _gPop.Text);
-			if (_s.MapScale > 1.0)
-				map += " · " + string.Join(" · ", _gZSpread.Text, _gZTypes.Text, _gZExtras.Text);
-			start.EnvironmentVariables["TABMP_CLOUD_MAP_TEXT"] = map;
-			using Process client = Process.Start(start);
+			catch (Exception ex)
+			{
+				error = Txt.CloudRoomFailed + "\n" + ex.GetBaseException().Message;
+			}
 		}
-		catch (Exception error)
-		{
-			MessageBox.Show(this, Txt.CloudRoomFailed + "\n\n" + error.Message, Txt.CloudRoom,
-				MessageBoxButtons.OK, MessageBoxIcon.Exclamation);
-		}
+		page.Controls.Clear();
+		page.Controls.Add(Theme.L(Txt.CloudRoom, S(28), S(20), Theme.H1));
+		page.Controls.Add(Theme.L(error, S(30), S(76), Theme.Body, Theme.Warn, S(680)));
 	}
 
-	// The adjacent launcher is a separate process. Only the active role's
-	// password belongs in its private environment, never the full config.
+	private Dictionary<string, string> RoomPreferences()
+	{
+		SaveSettings();
+		// Keep the settings in memory. Do not mutate process-wide environment
+		// or forward unrelated variables to the optional cloud component.
+		var start = new ProcessStartInfo();
+		CloudOptions(start, _s, _info.SaveDir);
+		var values = new Dictionary<string, string>(StringComparer.Ordinal);
+		foreach (string key in start.EnvironmentVariables.Keys)
+			if (key.StartsWith("TABMP_CLOUD_", StringComparison.Ordinal))
+				values[key] = start.EnvironmentVariables[key];
+		string map = string.Join(" · ", _gTheme.Text, _gDur.Text, _gPop.Text);
+		if (_s.MapScale > 1.0)
+			map += " · " + string.Join(" · ", _gZSpread.Text, _gZTypes.Text, _gZExtras.Text);
+		values["TABMP_CLOUD_MAP_TEXT"] = map;
+		values["TABMP_CLOUD_GAME"] = GameFolder.IsGameDir(_gameDir) ? Path.GetFullPath(_gameDir) : "";
+		return values;
+	}
+
+	// Only the active role's password belongs in the cloud settings.
 	internal static void CloudOptions(ProcessStartInfo start, LauncherSettings settings, string saveDir)
 	{
 		var config = new Config();
